@@ -312,6 +312,18 @@ fn map_blend(
     }
 }
 
+fn spirv_words(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect(),
+    )
+}
+
 fn decode_spirv(bytes: &[u8]) -> Option<naga::Module> {
     // shaderc emits debug instructions such as OpLine; naga's SPIR-V frontend
     // does not accept them. They carry no execution semantics, so strip them.
@@ -385,9 +397,9 @@ fn strip_spirv_debug_info(bytes: &[u8]) -> Vec<u8> {
             return bytes.to_vec();
         }
 
-        // OpSourceContinued, OpSource, OpSourceExtension, OpName, OpMemberName,
-        // OpString, OpLine, OpNoLine, OpModuleProcessed.
-        let is_debug = matches!(opcode, 2..=8 | 317 | 330);
+        // naga's SPIR-V frontend rejects OpLine. Keep all other debug info so
+        // instruction IDs remain valid.
+        let is_debug = matches!(opcode, 8 | 317);
         if !is_debug {
             output.extend_from_slice(&words[index..index + word_count]);
         }
@@ -596,24 +608,25 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     for shader in shader_specs {
         let module = match shader.data {
             ShaderData::SpirV(bytes) => {
-                if let Some(module) = decode_spirv(&bytes) {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Renderpearl already gives us Vulkan SPIR-V. Feed it to wgpu
+                // directly instead of routing it through an extra parser.
+                let direct = spirv_words(&strip_spirv_debug_info(&bytes)).and_then(|words| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         wm.gpu
                             .device
                             .create_shader_module(wgpu::ShaderModuleDescriptor {
                                 label: Some(&format!("{name} shader")),
-                                source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+                                source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
                             })
-                    })) {
-                        Ok(module) => module,
-                        Err(_) => {
-                            log::error!("failed to create SPIR-V shader module for {name}");
-                            return std::ptr::null_mut();
-                        }
-                    }
+                    }))
+                    .ok()
+                });
+
+                if let Some(module) = direct {
+                    module
                 } else if let Some(source) = spirv_glsl_source(&bytes) {
-                    // Combined image samplers are rejected by naga's SPIR-V frontend;
-                    // fall back to re-shimming the embedded GLSL source.
+                    // Some modules use features the SPIR-V frontend cannot ingest.
+                    // Re-shim their embedded GLSL as a compatibility path.
                     let source =
                         crate::shader_shim::resolve_includes(&source, &*wm.mc.resource_provider);
                     let shimmed =
