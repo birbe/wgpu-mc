@@ -33,7 +33,8 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
         for (BackendRenderPipeline.CreateInfo.Shader shader : info.shaders()) {
             writer.u32(shader.module().type() == ShaderType.VERTEX ? 0 : 1);
             writer.string(shader.entryPoint());
-            ByteBuffer spv = shader.module().spv();
+            ByteBuffer spv = shader.module().spv().duplicate();
+            spv.rewind();
             ShaderSourceCache.Entry glsl = ShaderSourceCache.get(spv);
             if (glsl != null) {
                 writer.u8(1);

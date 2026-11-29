@@ -7,6 +7,9 @@ plugins {
 version = project.mod_version
 group = project.maven_group
 
+def isArm64Linux = System.getProperty("os.name").toLowerCase().contains("linux") &&
+        System.getProperty("os.arch") in ["aarch64", "arm64"]
+
 repositories {
     // Add repositories to retrieve artifacts from in here.
     // You should only use this when depending on other mods because
@@ -16,9 +19,26 @@ repositories {
     // Loom normally forces all org.lwjgl artifacts to Maven Central, but 26.3
     // uses Mojang's patched LWJGL build which only exists on Mojang's maven.
     // Loom skips its override if a repository with this exact name is present.
-    maven {
-        name = 'MavenCentralLWJGL'
-        url = 'https://libraries.minecraft.net'
+    //
+    // Mojang's repository has no linux-arm64 natives. On arm64 use Maven
+    // Central's standard LWJGL artifacts instead.
+    if (!isArm64Linux) {
+        maven {
+            name = 'MavenCentralLWJGL'
+            url = 'https://libraries.minecraft.net'
+        }
+    }
+    mavenCentral()
+}
+
+configurations.configureEach {
+    resolutionStrategy.eachDependency { details ->
+        if (isArm64Linux &&
+                details.requested.group == "org.lwjgl" &&
+                details.requested.name == "lwjgl-freetype" &&
+                details.requested.version == "3.4.3-mojang-2.15.0") {
+            details.useVersion("3.4.3")
+        }
     }
 }
 

@@ -65,6 +65,8 @@ pub unsafe extern "C" fn drop_surface(wm: &WmRenderer) {
 
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
 pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
+    let _ = env_logger::builder().parse_default_env().try_init();
+
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),

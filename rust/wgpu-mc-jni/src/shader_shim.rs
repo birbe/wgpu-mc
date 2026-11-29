@@ -13,7 +13,58 @@ use glsl::syntax::{ExternalDeclaration, Preprocessor, PreprocessorVersion, Shade
 use glsl::transpiler::glsl::show_translation_unit;
 use glsl::visitor::HostMut;
 
+use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
+
 use crate::preprocessing::{MatrixPatcher, RemovePointSize, UniformAnnotator, shim_samplers};
+
+/// Resolve `#include <minecraft:foo.glsl>` directives using Minecraft's shader
+/// include files. SPIR-V's OpSource keeps these directives even though the compiled
+/// module already has them expanded.
+pub fn resolve_includes(source: &str, resource_provider: &dyn ResourceProvider) -> String {
+    fn resolve(source: &str, resource_provider: &dyn ResourceProvider, depth: usize) -> String {
+        if depth > 16 {
+            return source.to_string();
+        }
+
+        let mut output = String::new();
+        for line in source.lines() {
+            let trimmed = line.trim();
+            let include = trimmed
+                .strip_prefix("#include")
+                .or_else(|| trimmed.strip_prefix("#moj_import"))
+                .map(str::trim);
+            let Some(include) = include else {
+                output.push_str(line);
+                output.push('\n');
+                continue;
+            };
+            let include = include
+                .strip_prefix('<')
+                .and_then(|value| value.strip_suffix('>'))
+                .or_else(|| {
+                    include
+                        .strip_prefix('"')
+                        .and_then(|value| value.strip_suffix('"'))
+                });
+            let Some(include) = include else {
+                output.push_str(line);
+                output.push('\n');
+                continue;
+            };
+            let (namespace, file) = include.split_once(':').unwrap_or(("minecraft", include));
+            let resource = ResourcePath::from(format!("{namespace}:shaders/include/{file}"));
+            match resource_provider.get_string(&resource) {
+                Some(included) => {
+                    output.push_str(&resolve(&included, resource_provider, depth + 1))
+                }
+                None => log::warn!("missing shader include {}", resource.0),
+            }
+        }
+        output
+    }
+
+    resolve(source, resource_provider, 0)
+}
 
 /// Shim one stage. `uniform_map` maps shimmed GLSL uniform names to `(set, binding)`.
 pub fn shim_stage(
@@ -22,7 +73,14 @@ pub fn shim_stage(
     stage: naga::ShaderStage,
     uniform_map: &HashMap<String, (u32, u32)>,
 ) -> Result<String, String> {
-    let source = format!("{directives}\n{source}");
+    // SPIR-V's OpSource retains `#extension` directives, which cyntax does not
+    // understand. They only affect GLSL compilation, not the shimmed AST.
+    let source_without_extensions = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("#extension"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!("{directives}\n{source_without_extensions}");
     let preprocessed = cyntax::preprocess_str(&source, &[]);
 
     let mut shader =

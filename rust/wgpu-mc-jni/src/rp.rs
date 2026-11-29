@@ -9,6 +9,8 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::io::{Cursor, Read};
 
+use byteorder::{LittleEndian, ReadBytesExt};
+
 use wgpu_mc::WmRenderer;
 use wgpu_mc::wgpu;
 
@@ -183,55 +185,19 @@ pub struct RpRenderPass {
     index_format: wgpu::IndexFormat,
 }
 
-fn read_u8(cursor: &mut Cursor<&[u8]>) -> u8 {
-    let mut b = [0; 1];
-    cursor.read_exact(&mut b).unwrap();
-    b[0]
-}
-
 fn read_bool(cursor: &mut Cursor<&[u8]>) -> bool {
-    read_u8(cursor) != 0
-}
-
-fn read_u16(cursor: &mut Cursor<&[u8]>) -> u16 {
-    let mut b = [0; 2];
-    cursor.read_exact(&mut b).unwrap();
-    u16::from_le_bytes(b)
-}
-
-fn read_u32(cursor: &mut Cursor<&[u8]>) -> u32 {
-    let mut b = [0; 4];
-    cursor.read_exact(&mut b).unwrap();
-    u32::from_le_bytes(b)
-}
-
-fn read_u64(cursor: &mut Cursor<&[u8]>) -> u64 {
-    let mut b = [0; 8];
-    cursor.read_exact(&mut b).unwrap();
-    u64::from_le_bytes(b)
-}
-
-fn read_f32(cursor: &mut Cursor<&[u8]>) -> f32 {
-    let mut b = [0; 4];
-    cursor.read_exact(&mut b).unwrap();
-    f32::from_le_bytes(b)
-}
-
-fn read_f64(cursor: &mut Cursor<&[u8]>) -> f64 {
-    let mut b = [0; 8];
-    cursor.read_exact(&mut b).unwrap();
-    f64::from_le_bytes(b)
+    cursor.read_u8().unwrap() != 0
 }
 
 fn read_string(cursor: &mut Cursor<&[u8]>) -> String {
-    let len = read_u32(cursor) as usize;
+    let len = cursor.read_u32::<LittleEndian>().unwrap() as usize;
     let mut bytes = vec![0; len];
     cursor.read_exact(&mut bytes).unwrap();
     String::from_utf8(bytes).unwrap()
 }
 
 fn read_bytes(cursor: &mut Cursor<&[u8]>) -> Vec<u8> {
-    let len = read_u32(cursor) as usize;
+    let len = cursor.read_u32::<LittleEndian>().unwrap() as usize;
     let mut bytes = vec![0; len];
     cursor.read_exact(&mut bytes).unwrap();
     bytes
@@ -347,13 +313,91 @@ fn map_blend(
 }
 
 fn decode_spirv(bytes: &[u8]) -> Option<naga::Module> {
-    match naga::front::spv::parse_u8_slice(bytes, &Default::default()) {
+    // shaderc emits debug instructions such as OpLine; naga's SPIR-V frontend
+    // does not accept them. They carry no execution semantics, so strip them.
+    let stripped = strip_spirv_debug_info(bytes);
+    match naga::front::spv::parse_u8_slice(&stripped, &Default::default()) {
         Ok(module) => Some(module),
         Err(e) => {
             log::error!("failed to parse SPIR-V: {e}");
             None
         }
     }
+}
+
+fn spirv_glsl_source(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let words = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect::<Vec<_>>();
+
+    let mut index = 5;
+    while index < words.len() {
+        let word_count = (words[index] >> 16) as usize;
+        let opcode = words[index] & 0xffff;
+        if word_count == 0 || index + word_count > words.len() {
+            return None;
+        }
+        // OpSource: language, version, optional file id, optional source string.
+        if opcode == 3 && word_count > 4 && matches!(words[index + 1], 1 | 2) {
+            let source_words = &words[index + 4..index + word_count];
+            let mut source = source_words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .take_while(|byte| *byte != 0)
+                .collect::<Vec<u8>>();
+            if !source.is_empty() {
+                if source.ends_with(&[0]) {
+                    source.pop();
+                }
+                if let Ok(source) = String::from_utf8(source) {
+                    return Some(source);
+                }
+            }
+        }
+        index += word_count;
+    }
+    None
+}
+
+fn strip_spirv_debug_info(bytes: &[u8]) -> Vec<u8> {
+    const HEADER_WORDS: usize = 5;
+    if bytes.len() < HEADER_WORDS * 4 || bytes.len() % 4 != 0 {
+        return bytes.to_vec();
+    }
+
+    let words = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let mut output = Vec::with_capacity(words.len());
+    output.extend_from_slice(&words[..HEADER_WORDS]);
+
+    let mut index = HEADER_WORDS;
+    while index < words.len() {
+        let word_count = (words[index] >> 16) as usize;
+        let opcode = words[index] & 0xffff;
+        if word_count == 0 || index + word_count > words.len() {
+            // Malformed input: let naga produce the useful error.
+            return bytes.to_vec();
+        }
+
+        // OpSourceContinued, OpSource, OpSourceExtension, OpName, OpMemberName,
+        // OpString, OpLine, OpNoLine, OpModuleProcessed.
+        let is_debug = matches!(opcode, 2..=8 | 317 | 330);
+        if !is_debug {
+            output.extend_from_slice(&words[index..index + word_count]);
+        }
+        index += word_count;
+    }
+
+    output
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<u8>>()
 }
 
 enum ShaderData {
@@ -379,37 +423,44 @@ pub unsafe extern "C" fn rp_compile_pipeline(
 ) -> *mut c_void {
     let spec = unsafe { std::slice::from_raw_parts(spec, spec_len) };
     let mut c = Cursor::new(spec);
-    assert_eq!(read_u32(&mut c), PIPELINE_MAGIC);
-    let _version = read_u16(&mut c);
+    assert_eq!(c.read_u32::<LittleEndian>().unwrap(), PIPELINE_MAGIC);
+    let _version = c.read_u16::<LittleEndian>().unwrap();
     let name = read_string(&mut c);
 
-    let shader_count = read_u32(&mut c);
+    let shader_count = c.read_u32::<LittleEndian>().unwrap();
     let mut shader_specs: Vec<ShaderSpec> = Vec::with_capacity(shader_count as usize);
     for _ in 0..shader_count {
-        let stage = match read_u32(&mut c) {
+        let stage = match c.read_u32::<LittleEndian>().unwrap() {
             0 => naga::ShaderStage::Vertex,
             1 => naga::ShaderStage::Fragment,
             other => panic!("unsupported shader stage {other}"),
         };
         let entry = read_string(&mut c);
-        let kind = read_u8(&mut c);
+        let kind = c.read_u8().unwrap();
         let data = if kind == 1 {
             ShaderData::Glsl {
                 source: read_string(&mut c),
                 directives: read_string(&mut c),
             }
         } else {
-            ShaderData::SpirV(read_bytes(&mut c))
+            let bytes = read_bytes(&mut c);
+            match spirv_glsl_source(&bytes) {
+                Some(source) => ShaderData::Glsl {
+                    source,
+                    directives: String::new(),
+                },
+                None => ShaderData::SpirV(bytes),
+            }
         };
         shader_specs.push(ShaderSpec { stage, entry, data });
     }
 
-    let vbo_count = read_u32(&mut c);
+    let vbo_count = c.read_u32::<LittleEndian>().unwrap();
     let mut vertex_layouts = Vec::with_capacity(vbo_count as usize);
     for _ in 0..vbo_count {
-        let slot = read_u32(&mut c);
-        let stride = read_u32(&mut c);
-        let step_rate = read_u32(&mut c);
+        let slot = c.read_u32::<LittleEndian>().unwrap();
+        let stride = c.read_u32::<LittleEndian>().unwrap();
+        let step_rate = c.read_u32::<LittleEndian>().unwrap();
         vertex_layouts.push((
             slot,
             wgpu::VertexBufferLayout {
@@ -424,14 +475,14 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         ));
     }
 
-    let attrib_count = read_u32(&mut c);
+    let attrib_count = c.read_u32::<LittleEndian>().unwrap();
     let mut attribs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(attrib_count as usize);
     for _ in 0..attrib_count {
         attribs.push((
-            read_u32(&mut c),
-            read_u32(&mut c),
-            read_u32(&mut c),
-            read_u32(&mut c),
+            c.read_u32::<LittleEndian>().unwrap(),
+            c.read_u32::<LittleEndian>().unwrap(),
+            c.read_u32::<LittleEndian>().unwrap(),
+            c.read_u32::<LittleEndian>().unwrap(),
         ));
     }
 
@@ -459,7 +510,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         slots[slot as usize] = Some(layout);
     }
 
-    let uniform_count = read_u32(&mut c);
+    let uniform_count = c.read_u32::<LittleEndian>().unwrap();
     let mut uniform_names = Vec::with_capacity(uniform_count as usize);
     let mut uniform_kinds = Vec::with_capacity(uniform_count as usize);
     let mut bgl_entries = Vec::new();
@@ -467,13 +518,13 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     let mut next_binding = 0u32;
     for _ in 0..uniform_count {
         uniform_names.push(read_string(&mut c));
-        let kind = match read_u32(&mut c) {
+        let kind = match c.read_u32::<LittleEndian>().unwrap() {
             0 => UniformKind::Uniform,
             1 => UniformKind::TexelBuffer,
             2 => UniformKind::Sampler,
             other => panic!("unsupported uniform kind {other}"),
         };
-        let _format = read_u32(&mut c);
+        let _format = c.read_u32::<LittleEndian>().unwrap();
         uniform_kinds.push(kind);
         match kind {
             UniformKind::Uniform => {
@@ -555,74 +606,93 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                 let Some(module) = decode_spirv(&bytes) else {
                     return std::ptr::null_mut();
                 };
-                wm.gpu
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(&format!("{name} shader")),
-                        source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-                    })
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    wm.gpu
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(&format!("{name} shader")),
+                            source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+                        })
+                })) {
+                    Ok(module) => module,
+                    Err(_) => {
+                        log::error!("failed to create SPIR-V shader module for {name}");
+                        return std::ptr::null_mut();
+                    }
+                }
             }
             ShaderData::Glsl { source, directives } => {
-                let shimmed = match crate::shader_shim::shim_stage(
-                    &source,
-                    &directives,
-                    shader.stage,
-                    &uniform_map,
-                ) {
-                    Ok(shimmed) => shimmed,
-                    Err(error) => {
+                let source =
+                    crate::shader_shim::resolve_includes(&source, &*wm.mc.resource_provider);
+                let shimmed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::shader_shim::shim_stage(&source, &directives, shader.stage, &uniform_map)
+                })) {
+                    Ok(Ok(shimmed)) => shimmed,
+                    Ok(Err(error)) => {
                         log::error!("failed to shim shader for {name}: {error}");
                         return std::ptr::null_mut();
                     }
+                    Err(_) => {
+                        log::error!("shader shim panicked for {name}");
+                        return std::ptr::null_mut();
+                    }
                 };
-                wm.gpu
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(&format!("{name} shader")),
-                        source: wgpu::ShaderSource::Glsl {
-                            shader: Cow::Owned(shimmed),
-                            stage: shader.stage,
-                            defines: &[],
-                        },
-                    })
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    wm.gpu
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(&format!("{name} shader")),
+                            source: wgpu::ShaderSource::Glsl {
+                                shader: Cow::Owned(shimmed),
+                                stage: shader.stage,
+                                defines: &[],
+                            },
+                        })
+                })) {
+                    Ok(module) => module,
+                    Err(_) => {
+                        log::error!("failed to create GLSL shader module for {name}");
+                        return std::ptr::null_mut();
+                    }
+                }
             }
         };
         shader_modules.push((shader.stage, shader.entry, module));
     }
 
-    let push_size = read_u32(&mut c);
+    let push_size = c.read_u32::<LittleEndian>().unwrap();
     let has_depth = read_bool(&mut c);
     let depth_state = if has_depth {
         Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(read_bool(&mut c)),
-            depth_compare: Some(map_compare(read_u32(&mut c))),
+            depth_compare: Some(map_compare(c.read_u32::<LittleEndian>().unwrap())),
             stencil: Default::default(),
             bias: wgpu::DepthBiasState {
-                constant: read_f32(&mut c) as i32,
-                slope_scale: read_f32(&mut c),
+                constant: c.read_f32::<LittleEndian>().unwrap() as i32,
+                slope_scale: c.read_f32::<LittleEndian>().unwrap(),
                 clamp: 0.0,
             },
         })
     } else {
         None
     };
-    let polygon = map_polygon(read_u32(&mut c));
+    let polygon = map_polygon(c.read_u32::<LittleEndian>().unwrap());
     let cull = read_bool(&mut c);
-    let target_count = read_u32(&mut c);
+    let target_count = c.read_u32::<LittleEndian>().unwrap();
     let mut color_targets: Vec<Option<wgpu::ColorTargetState>> =
         Vec::with_capacity(target_count as usize);
     for _ in 0..target_count {
-        let format = RpFormat(read_u32(&mut c)).texture();
-        let write_mask = map_write_mask(read_u32(&mut c));
+        let format = RpFormat(c.read_u32::<LittleEndian>().unwrap()).texture();
+        let write_mask = map_write_mask(c.read_u32::<LittleEndian>().unwrap());
         let blend = if read_bool(&mut c) {
             Some(map_blend(
-                read_u32(&mut c),
-                read_u32(&mut c),
-                read_u32(&mut c),
-                read_u32(&mut c),
-                read_u32(&mut c),
-                read_u32(&mut c),
+                c.read_u32::<LittleEndian>().unwrap(),
+                c.read_u32::<LittleEndian>().unwrap(),
+                c.read_u32::<LittleEndian>().unwrap(),
+                c.read_u32::<LittleEndian>().unwrap(),
+                c.read_u32::<LittleEndian>().unwrap(),
+                c.read_u32::<LittleEndian>().unwrap(),
             ))
         } else {
             None
@@ -633,7 +703,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
             write_mask,
         }));
     }
-    let topology = map_topology(read_u32(&mut c));
+    let topology = map_topology(c.read_u32::<LittleEndian>().unwrap());
 
     let bind_group_layout =
         wm.gpu
@@ -675,33 +745,49 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     };
 
     let make = |depth_stencil: Option<wgpu::DepthStencilState>| {
-        wm.gpu
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&name),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: vertex_module,
-                    entry_point: Some(vertex_entry),
-                    compilation_options: Default::default(),
-                    buffers: &slots,
-                },
-                primitive: primitive.clone(),
-                depth_stencil: depth_stencil.clone(),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: fragment_module,
-                    entry_point: Some(fragment_entry),
-                    compilation_options: Default::default(),
-                    targets: &color_targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wm.gpu
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&name),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: vertex_module,
+                        entry_point: Some(vertex_entry),
+                        compilation_options: Default::default(),
+                        buffers: &slots,
+                    },
+                    primitive: primitive.clone(),
+                    depth_stencil: depth_stencil.clone(),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: fragment_module,
+                        entry_point: Some(fragment_entry),
+                        compilation_options: Default::default(),
+                        targets: &color_targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        }))
+        .ok()
     };
 
-    let with_depth = depth_state.as_ref().map(|s| make(Some(s.clone())));
-    let without_depth = Some(make(None));
+    // A pipeline without its own depth state still has to be usable in Minecraft's
+    // main pass, which has a Depth32Float attachment. Build a no-op depth variant.
+    let depth_compatible = depth_state.clone().unwrap_or(wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(wgpu::CompareFunction::Always),
+        stencil: Default::default(),
+        bias: Default::default(),
+    });
+    let with_depth = make(Some(depth_compatible));
+    let without_depth = make(None);
+    if with_depth.is_none() && without_depth.is_none() {
+        log::error!("failed to create any render pipeline for {name}");
+        return std::ptr::null_mut();
+    }
 
     Box::into_raw(Box::new(RpPipeline {
         name,
@@ -728,21 +814,21 @@ pub unsafe extern "C" fn rp_create_render_pass(
 ) -> *mut c_void {
     let spec = unsafe { std::slice::from_raw_parts(spec, spec_len) };
     let mut c = Cursor::new(spec);
-    assert_eq!(read_u32(&mut c), PASS_MAGIC);
-    let _version = read_u16(&mut c);
+    assert_eq!(c.read_u32::<LittleEndian>().unwrap(), PASS_MAGIC);
+    let _version = c.read_u16::<LittleEndian>().unwrap();
 
-    let color_count = read_u32(&mut c);
+    let color_count = c.read_u32::<LittleEndian>().unwrap();
     let mut color_attachments: Vec<Option<wgpu::RenderPassColorAttachment>> =
         Vec::with_capacity(color_count as usize);
     for _ in 0..color_count {
-        let view = read_u64(&mut c) as usize as *const wgpu::TextureView;
+        let view = c.read_u64::<LittleEndian>().unwrap() as usize as *const wgpu::TextureView;
         let has_clear = read_bool(&mut c);
         let (r, g, b, a) = if has_clear {
             (
-                read_f32(&mut c),
-                read_f32(&mut c),
-                read_f32(&mut c),
-                read_f32(&mut c),
+                c.read_f32::<LittleEndian>().unwrap(),
+                c.read_f32::<LittleEndian>().unwrap(),
+                c.read_f32::<LittleEndian>().unwrap(),
+                c.read_f32::<LittleEndian>().unwrap(),
             )
         } else {
             (0.0, 0.0, 0.0, 0.0)
@@ -775,9 +861,13 @@ pub unsafe extern "C" fn rp_create_render_pass(
     let has_depth = read_bool(&mut c);
     let mut has_depth_attachment = false;
     let depth_attachment = if has_depth {
-        let view = read_u64(&mut c) as usize as *const wgpu::TextureView;
+        let view = c.read_u64::<LittleEndian>().unwrap() as usize as *const wgpu::TextureView;
         let has_clear = read_bool(&mut c);
-        let clear = if has_clear { read_f64(&mut c) } else { 0.0 };
+        let clear = if has_clear {
+            c.read_f64::<LittleEndian>().unwrap()
+        } else {
+            0.0
+        };
         if view.is_null() {
             None
         } else {

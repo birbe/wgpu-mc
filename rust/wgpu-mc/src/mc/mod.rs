@@ -314,9 +314,18 @@ impl MinecraftState {
         block_states
             .into_iter()
             .for_each(|(block_name, block_state)| {
-                let blockstates: schemas::BlockStates =
-                    serde_json::from_str(&self.resource_provider.get_string(block_state).unwrap())
-                        .unwrap();
+                let Some(blockstate_json) = self.resource_provider.get_string(block_state) else {
+                    log::warn!("missing blockstate asset {}", block_state.0);
+                    return;
+                };
+                let blockstates: schemas::BlockStates = match serde_json::from_str(&blockstate_json)
+                {
+                    Ok(blockstates) => blockstates,
+                    Err(error) => {
+                        log::warn!("invalid blockstate asset {}: {error}", block_state.0);
+                        return;
+                    }
+                };
 
                 let block = match &blockstates {
                     schemas::BlockStates::Variants { variants } => {

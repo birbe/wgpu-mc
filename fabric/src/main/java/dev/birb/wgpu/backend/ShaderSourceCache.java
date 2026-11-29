@@ -34,6 +34,7 @@ public final class ShaderSourceCache {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             ByteBuffer copy = spv.duplicate();
+            copy.rewind();
             byte[] bytes = new byte[copy.remaining()];
             copy.get(bytes);
             return HexFormat.of().formatHex(digest.digest(bytes));
