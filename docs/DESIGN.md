@@ -89,9 +89,9 @@ texture only for standalone/demo use.
 
 ### Section data
 
-Use Panama's direct array access. Do not copy `BitStorage` / `PackedIntegerArray` data
-into Rust-owned storage. The Rust mesher takes a borrowed view (`&[u64]` or equivalent)
-valid for the duration of the meshing job. The same applies to palette and light arrays.
+Do not copy `BitStorage` / `PackedIntegerArray` data into Rust-owned storage. The Rust
+mesher takes a borrowed view (`&[u64]` or equivalent) valid for the duration of the
+meshing job. The same applies to palette and light arrays.
 
 Proposed shape:
 
@@ -107,8 +107,50 @@ struct SectionSnapshot<'a> {
 }
 ```
 
-The Java side exposes the arrays through Panama for the duration of the bake call.
-Ownership and lifetime are explicit; no slab-backed copies.
+Important: `MemorySegment.ofArray(...)` is rejected by default downcalls on JDK 25
+(`IllegalArgumentException: Heap segment not allowed`). It works with
+`Linker.Option.critical(true)`, but a critical region must not be held for a long
+meshing job. Options:
+
+- JNI `GetPrimitiveArrayCritical` for the bake call (direct pointer, explicit
+  release); this is the current preference because the bridge already keeps JNI for
+  `create_device`.
+- `Linker.Option.critical(true)` for short calls only.
+- Copy the (small) section arrays into a native staging buffer if the critical window
+  proves too long.
+
+The ABI should make the choice explicit, not hide a copy.
+
+### Tint and block-state callbacks
+
+Do not call back into Java per face or per blockstate lookup. Push bulk data once:
+
+- Block-state registry: Java sends the global state-id table and the per-state tint
+  index/color data.
+- Biome tint: Java sends per-section biome samples plus the biome color table, or a
+  precomputed per-section tint array.
+- The engine reads these tables during meshing.
+
+This removes `helperGetBlockColor` / `helperSetBlockStateIndex`-style callbacks and
+keeps the hot meshing path entirely native.
+
+### Terrain coexistence
+
+Keep Java terrain for comparison during the transition. Add a keybind (for example
+`F6`) that toggles a flag:
+
+- `engine terrain on`: skip Java's chunk-section submission and call the engine
+  terrain path.
+- `engine terrain off`: run Minecraft's normal terrain path.
+
+The engine should be fed section data regardless of the toggle so switching is
+instant.
+
+### Push constants
+
+Manifest uses named structs for readability, but the bridge/backend ABI passes raw
+bytes because wgpu's `set_immediates` is byte-oriented. Named fields are compiled to
+offsets at manifest load; runtime code only sees `&[u8]`.
 
 ## Data-driven shader pipeline
 

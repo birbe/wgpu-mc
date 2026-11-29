@@ -126,15 +126,23 @@ Minecraft's GLSL is compiled by `GlslCompiler` to Vulkan-style SPIR-V. A
 sampler binding type; naga 30.0.2 fails to parse the `OpLoad` of a combined sampler
 (`InvalidId` in a minimal glslang test). Options:
 
-1. **GLSL shim before compilation** (preferred for host shaders): intercept the
-   shader source and split `sampler2D` into separate texture/sampler bindings, as the
-   old engine did. Keeps naga as the SPIR-V consumer.
+1. **Reuse the existing GLSL sampler splitter** (preferred for host shaders):
+   capture the GLSL source that Minecraft's `GlslCompiler` is about to compile,
+   preprocess it, run `shim_samplers` + `RewriteFetches`, then compile the shimmed
+   GLSL in the bridge. The frontend keeps its original `RenderPipeline` metadata
+   (one combined-sampler uniform); the backend expands that one uniform into a
+   texture binding and a sampler binding when building the wgpu layout.
 2. **SPIR-V rewrite pass**: split combined sampler variables and rewrite
    `OpImageSample*` operands. More self-contained, more work.
 3. **Vulkan-only passthrough**: does not solve wgpu's bind group layout limitation.
 
 Engine-owned shaders should use separate texture/sampler bindings from the start, so
 this only affects host pipelines.
+
+The splitter path needs a small host-side capture hook (mixin `PipelineBuilder` or
+`GlslCompiler`) so the bridge can retrieve the original GLSL and the active defines.
+The shimmed GLSL gets explicit bindings that match the backend's expanded layout.
+This is the path we intend to take for Minecraft-owned pipelines.
 
 ## Runtime API
 
@@ -170,11 +178,20 @@ recording, and shaderpack parsing. Split it:
 
 This keeps the graph spec stable while the backend changes.
 
+## Push constants
+
+Decision: named structs in the manifest, raw bytes at the ABI/runtime boundary.
+
+- Authors get field names and offsets in `pipelines.yaml`.
+- The loader compiles the struct to `(offset, size, type)` and validates it against
+  shader reflection.
+- `set_immediates`/the bridge ABI always passes `&[u8]`; no per-field native calls.
+- This can be changed later without touching shaders.
+
 ## Open questions
 
 - Manifest format: YAML vs. a Rust builder that serializes to a compact binary.
   YAML is better for humans; the binary spec is better for the bridge ABI.
 - Whether host pipelines should be registered in the same library as engine pipelines.
-- Whether push constants are a named struct or raw bytes in the manifest.
 - How to represent texture arrays/paged atlases in the manifest (one array, or
   multiple pages).
