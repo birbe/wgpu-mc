@@ -443,14 +443,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                 directives: read_string(&mut c),
             }
         } else {
-            let bytes = read_bytes(&mut c);
-            match spirv_glsl_source(&bytes) {
-                Some(source) => ShaderData::Glsl {
-                    source,
-                    directives: String::new(),
-                },
-                None => ShaderData::SpirV(bytes),
-            }
+            ShaderData::SpirV(read_bytes(&mut c))
         };
         shader_specs.push(ShaderSpec { stage, entry, data });
     }
@@ -603,22 +596,61 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     for shader in shader_specs {
         let module = match shader.data {
             ShaderData::SpirV(bytes) => {
-                let Some(module) = decode_spirv(&bytes) else {
-                    return std::ptr::null_mut();
-                };
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    wm.gpu
-                        .device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(&format!("{name} shader")),
-                            source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-                        })
-                })) {
-                    Ok(module) => module,
-                    Err(_) => {
-                        log::error!("failed to create SPIR-V shader module for {name}");
-                        return std::ptr::null_mut();
+                if let Some(module) = decode_spirv(&bytes) {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        wm.gpu
+                            .device
+                            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                                label: Some(&format!("{name} shader")),
+                                source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+                            })
+                    })) {
+                        Ok(module) => module,
+                        Err(_) => {
+                            log::error!("failed to create SPIR-V shader module for {name}");
+                            return std::ptr::null_mut();
+                        }
                     }
+                } else if let Some(source) = spirv_glsl_source(&bytes) {
+                    // Combined image samplers are rejected by naga's SPIR-V frontend;
+                    // fall back to re-shimming the embedded GLSL source.
+                    let source =
+                        crate::shader_shim::resolve_includes(&source, &*wm.mc.resource_provider);
+                    let shimmed =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::shader_shim::shim_stage(&source, "", shader.stage, &uniform_map)
+                        })) {
+                            Ok(Ok(shimmed)) => shimmed,
+                            Ok(Err(error)) => {
+                                log::error!("failed to shim SPIR-V shader for {name}: {error}");
+                                return std::ptr::null_mut();
+                            }
+                            Err(_) => {
+                                log::error!("SPIR-V shader shim panicked for {name}");
+                                return std::ptr::null_mut();
+                            }
+                        };
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        wm.gpu
+                            .device
+                            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                                label: Some(&format!("{name} shader")),
+                                source: wgpu::ShaderSource::Glsl {
+                                    shader: Cow::Owned(shimmed),
+                                    stage: shader.stage,
+                                    defines: &[],
+                                },
+                            })
+                    })) {
+                        Ok(module) => module,
+                        Err(_) => {
+                            log::error!("failed to create shimmed SPIR-V module for {name}");
+                            return std::ptr::null_mut();
+                        }
+                    }
+                } else {
+                    log::error!("failed to decode SPIR-V shader for {name}");
+                    return std::ptr::null_mut();
                 }
             }
             ShaderData::Glsl { source, directives } => {
