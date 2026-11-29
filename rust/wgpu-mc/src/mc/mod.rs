@@ -320,9 +320,15 @@ impl MinecraftState {
 
                 let block = match &blockstates {
                     schemas::BlockStates::Variants { variants } => {
+                        // `variants` is a HashMap, so iteration order is not stable.
+                        // Sort it: callers address variants by index (`augment`),
+                        // and non-deterministic order makes block models drift.
+                        let mut sorted_variants = variants.iter().collect::<Vec<_>>();
+                        sorted_variants.sort_by(|(a, _), (b, _)| a.cmp(b));
+
                         let meshes: IndexMap<Vec<(String, StateValue)>, Vec<Arc<ModelMesh>>> =
-                            variants
-                                .iter()
+                            sorted_variants
+                                .into_iter()
                                 .map(|(variant_id, variant)| {
                                     let key_iter = if !variant_id.is_empty() {
                                         variant_id

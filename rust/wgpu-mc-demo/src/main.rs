@@ -9,23 +9,17 @@
 //! `cargo run -p wgpu-mc-demo`
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
 use futures::executor::block_on;
 use glam::{Mat4, Vec3, ivec2, ivec3};
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use indexmap::IndexMap;
-use wgpu_mc::mc::block::{
-    BlockMeshVertex, BlockModelFace, BlockstateKey, ChunkBlockState, ModelMesh,
-};
-use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, RenderLayer, bake_section};
+use wgpu_mc::mc::Scene;
+use wgpu_mc::mc::block::{BlockstateKey, ChunkBlockState};
+use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, bake_section};
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
-use wgpu_mc::mc::{Block, BlockManager, Scene};
 use wgpu_mc::render::graph::{RenderGraph, ResourceBacking};
-use wgpu_mc::render::pipeline::BLOCK_TEXTURES;
 use wgpu_mc::render::shaderpack::ShaderPackConfig;
 use wgpu_mc::wgpu::{self, BufferBindingType};
 use wgpu_mc::{Gpu, WmRenderer};
@@ -36,15 +30,28 @@ struct DemoResources;
 
 impl ResourceProvider for DemoResources {
     fn get_bytes(&self, id: &ResourcePath) -> Option<Vec<u8>> {
+        let (namespace, path) = id.0.split_once(':').unwrap_or(("minecraft", &id.0));
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("res")
-            .join("wgpu_mc");
-        let relative = id.0.strip_prefix("wgpu_mc:").unwrap_or(&id.0);
-        std::fs::read(base.join(relative)).ok()
+            .join(if namespace == "wgpu_mc" {
+                "wgpu_mc"
+            } else {
+                "assets"
+            });
+        let base = if namespace == "wgpu_mc" {
+            base
+        } else {
+            base.join(namespace)
+        };
+        std::fs::read(base.join(path)).ok()
     }
 }
 
-struct Terrain;
+struct Terrain {
+    grass: u16,
+    dirt: u16,
+    stone: u16,
+}
 
 impl BlockStateProvider for Terrain {
     fn get_state(&self, pos: glam::IVec3) -> ChunkBlockState {
@@ -53,12 +60,18 @@ impl BlockStateProvider for Terrain {
         }
 
         let height = height_at(pos.x, pos.z);
-        if pos.y < height {
-            let block = if pos.y == height - 1 { 0 } else { 1 };
-            ChunkBlockState::State(BlockstateKey { block, augment: 0 })
-        } else {
-            ChunkBlockState::Air
+        if pos.y >= height {
+            return ChunkBlockState::Air;
         }
+
+        let block = if pos.y == height - 1 {
+            self.grass
+        } else if pos.y >= height - 4 {
+            self.dirt
+        } else {
+            self.stone
+        };
+        ChunkBlockState::State(BlockstateKey { block, augment: 0 })
     }
 
     fn get_light_level(&self, _pos: glam::IVec3) -> LightLevel {
@@ -69,8 +82,13 @@ impl BlockStateProvider for Terrain {
         false
     }
 
-    fn get_block_color(&self, _pos: glam::IVec3, _tint_index: i32) -> u32 {
-        0xffffffff
+    fn get_block_color(&self, _pos: glam::IVec3, tint_index: i32) -> u32 {
+        // Grass tint (packed as 0x00BBGGRR, matching Vertex::new).
+        if tint_index != -1 {
+            0x0059bd91
+        } else {
+            0xffffffff
+        }
     }
 }
 
@@ -80,81 +98,6 @@ fn height_at(x: i32, z: i32) -> i32 {
         + (z as f32 * 0.28).cos() * 2.0
         + (x as f32 + z as f32).sin() * 0.8;
     h.clamp(1.0, 15.0) as i32
-}
-
-fn demo_cube(sprite_layer: u32) -> ModelMesh {
-    let face = |normal: Vec3, a: Vec3, b: Vec3, c: Vec3, d: Vec3| BlockModelFace {
-        vertices: [a, b, c, d].map(|position| BlockMeshVertex {
-            position,
-            tex_coords: [0, 0],
-        }),
-        normal,
-        tint_index: -1,
-        sprite_layer,
-    };
-    let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
-
-    ModelMesh {
-        south: vec![face(
-            Vec3::Z,
-            p(0.0, 0.0, 1.0),
-            p(1.0, 0.0, 1.0),
-            p(1.0, 1.0, 1.0),
-            p(0.0, 1.0, 1.0),
-        )],
-        north: vec![face(
-            -Vec3::Z,
-            p(0.0, 0.0, 0.0),
-            p(1.0, 0.0, 0.0),
-            p(1.0, 1.0, 0.0),
-            p(0.0, 1.0, 0.0),
-        )],
-        east: vec![face(
-            Vec3::X,
-            p(1.0, 0.0, 0.0),
-            p(1.0, 0.0, 1.0),
-            p(1.0, 1.0, 1.0),
-            p(1.0, 1.0, 0.0),
-        )],
-        west: vec![face(
-            -Vec3::X,
-            p(0.0, 0.0, 0.0),
-            p(0.0, 0.0, 1.0),
-            p(0.0, 1.0, 1.0),
-            p(0.0, 1.0, 0.0),
-        )],
-        up: vec![face(
-            Vec3::Y,
-            p(0.0, 1.0, 0.0),
-            p(1.0, 1.0, 0.0),
-            p(1.0, 1.0, 1.0),
-            p(0.0, 1.0, 1.0),
-        )],
-        down: vec![face(
-            -Vec3::Y,
-            p(0.0, 0.0, 0.0),
-            p(1.0, 0.0, 0.0),
-            p(1.0, 0.0, 1.0),
-            p(0.0, 0.0, 1.0),
-        )],
-        any: vec![],
-        cull: 0,
-        layer: RenderLayer::Solid,
-    }
-}
-
-fn checker_bytes(a: Rgba<u8>, b: Rgba<u8>) -> Vec<u8> {
-    let mut image = RgbaImage::new(16, 16);
-    for y in 0..16 {
-        for x in 0..16 {
-            image.put_pixel(x, y, if (x / 4 + y / 4) % 2 == 0 { a } else { b });
-        }
-    }
-    let mut output = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(image)
-        .write_to(&mut output, ImageFormat::Png)
-        .expect("failed to encode demo texture");
-    output.into_inner()
 }
 
 fn write_matrix(graph: &RenderGraph, wm: &WmRenderer, name: &str, matrix: Mat4) {
@@ -206,32 +149,31 @@ fn main() {
     let wm = WmRenderer::new(gpu, Arc::new(DemoResources));
     wm.init();
 
-    // Upload two tiny generated sprites into the engine's block texture array.
-    let block_textures = wm
+    // Use the real Minecraft blockstates/models/textures unpacked by build.rs.
+    let blockstates = [
+        (
+            "minecraft:grass_block",
+            ResourcePath::from("minecraft:blockstates/grass_block.json"),
+        ),
+        (
+            "minecraft:dirt",
+            ResourcePath::from("minecraft:blockstates/dirt.json"),
+        ),
+        (
+            "minecraft:stone",
+            ResourcePath::from("minecraft:blockstates/stone.json"),
+        ),
+    ];
+    let manager = wm
         .mc
-        .texture_manager
-        .textures
-        .get()
-        .expect("texture manager not initialised")
-        .get(BLOCK_TEXTURES)
-        .expect("block texture array missing");
-    let grass = ResourcePath::from("demo:grass");
-    let stone = ResourcePath::from("demo:stone");
-    let grass_bytes = checker_bytes(Rgba([80, 160, 70, 255]), Rgba([55, 120, 55, 255]));
-    let stone_bytes = checker_bytes(Rgba([145, 145, 145, 255]), Rgba([105, 105, 105, 255]));
-    block_textures.allocate([(&grass, &grass_bytes), (&stone, &stone_bytes)]);
-    block_textures.upload(&wm);
-
-    // Build a tiny two-material block manager.
-    let mut blocks = IndexMap::new();
-    for (name, layer) in [("demo:grass", 0u32), ("demo:stone", 1u32)] {
-        let mut variants = IndexMap::new();
-        variants.insert(Vec::new(), vec![Arc::new(demo_cube(layer))]);
-        blocks.insert(name.to_string(), Block::Variants(variants));
-    }
-    wm.mc
-        .block_manager
-        .store(Arc::new(Some(Arc::new(BlockManager { blocks }))));
+        .build_blocks(&wm, blockstates.iter().map(|(name, path)| (*name, path)));
+    let index_of = |name: &str| -> u16 { manager.blocks.get_full(name).unwrap().0 as u16 };
+    let terrain = Terrain {
+        grass: index_of("minecraft:grass_block"),
+        dirt: index_of("minecraft:dirt"),
+        stone: index_of("minecraft:stone"),
+    };
+    wm.mc.block_manager.store(Arc::new(Some(Arc::new(manager))));
 
     let mut scene = Scene::new(
         &wm,
@@ -244,10 +186,17 @@ fn main() {
     scene.camera_section_pos = ivec2(0, 0);
 
     let bake_start = Instant::now();
-    bake_section(ivec3(0, 0, 0), &wm, &Terrain);
+    bake_section(ivec3(0, 0, 0), &wm, &terrain);
     wm.submit_chunk_updates(&mut scene);
+    let quads = scene
+        .section_storage
+        .iter()
+        .flat_map(|(_, section)| section.layers.iter())
+        .filter_map(|layer| layer.as_ref())
+        .map(|range| (range.index_range.len() / 6) as u32)
+        .sum::<u32>();
     println!(
-        "baked {} section(s) in {:?}",
+        "baked {} section(s), {quads} quads in {:?}",
         scene.section_storage.iter().count(),
         bake_start.elapsed()
     );
@@ -276,8 +225,8 @@ fn main() {
     let graph = RenderGraph::new(&wm, config, resources, None, None);
 
     let view = Mat4::look_at_rh(
-        Vec3::new(30.0, 24.0, 34.0),
-        Vec3::new(8.0, 6.0, 8.0),
+        Vec3::new(28.0, 32.0, 34.0),
+        Vec3::new(8.0, 4.0, 8.0),
         Vec3::Y,
     );
     let projection = Mat4::perspective_rh(45f32.to_radians(), 1.0, 0.1, 300.0);
@@ -390,7 +339,6 @@ fn main() {
         .expect("readback buffer was not mapped");
     let pixels = mapped.to_vec();
     drop(mapped);
-    drop(slice);
     readback.unmap();
 
     // The readback is BGRA; the clear color is RGB(140,184,235).

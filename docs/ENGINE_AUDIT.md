@@ -26,6 +26,7 @@ later entries note what has been fixed.
 | GLSL shim passed an empty vertex-input map | Fixed by using a uniform-only annotator |
 | No terrain pipeline in `graph.yaml` | Fixed (terrain entry added; runtime to verify) |
 | Section feed and chunk-update drain missing | Added via `SectionCompilerMixin`, one critical payload, and `render_engine_into_pass` |
+| Blockstate variant order came from a `HashMap`, so the same block could bake a different model between runs | Fixed by sorting variants before assigning `augment` indices |
 | `CLASSLOADER` / `WgpuResourceProvider` missing | Fixed |
 | Matrices stored but never uploaded | Fixed for `setMatrix`; host camera hook still needed |
 | Atlas upload row pitch and `uv_map` clear bug | Atlas removed outright |
@@ -67,17 +68,17 @@ Remaining:
 - `mc/chunk.rs` and `mc/block.rs` still carry both world data and meshing; split
   into `world`, `terrain`, and `entity` modules.
 - `preprocessing.rs` still contains old visitors; keep only what `shader_shim` uses.
-- `wgpu-mc-demo` is now an offscreen smoke test that bakes a synthetic section;
-  it does not record the terrain draw yet.
+- `wgpu-mc-demo` is now a standalone offscreen terrain viewer. It loads real
+  vanilla blockstates/models/textures, bakes a heightmap section, records the
+  real terrain draw, and writes `terrain_viewer.png`.
 - Unused dependencies were pruned from `wgpu-mc`.
 
 ## Next cleanup sequence
 
-1. Extend the smoke test to record the baked terrain into an offscreen pass.
-2. Hook 26.3 camera/projection state into `WgpuNative.setMatrix`.
-3. Finish the single-owner migration (Scene is now plain; the chunk queue and texture map are lock-free).
-4. Freeze `TextureManager` into an immutable `Arc<TextureSet>` (the map is `OnceLock`; the arrays still have a builder mutex).
-5. Split terrain vertices into separate position/UV/light streams.
-6. Replace the 100 MB chunk buffer with a measured growable/segmented strategy.
-7. Split `graph.rs`/`chunk.rs`/`block.rs` into the target module layout.
-8. Revisit entity rendering.
+1. Hook 26.3 camera/projection state into `WgpuNative.setMatrix`.
+2. Finish the single-owner migration (Scene is now plain; the chunk queue and texture map are lock-free).
+3. Freeze `TextureManager` into an immutable `Arc<TextureSet>` (the map is `OnceLock`; the arrays still have a builder mutex).
+4. Split terrain vertices into separate position/UV/light streams.
+5. Replace the 100 MB chunk buffer with a measured growable/segmented strategy.
+6. Split `graph.rs`/`chunk.rs`/`block.rs` into the target module layout.
+7. Revisit entity rendering.

@@ -256,8 +256,9 @@ It remains unmerged and is not wired into `Scene` or the Java bridge.
   meshing reads it without a lock.
 - `WmArena` was deleted.
 - Atlas code was deleted; `TextureArray` is in use with fixed 64px layers.
-- The demo crate is now a standalone offscreen terrain viewer: it builds synthetic
-  block materials and a 16x16 heightmap, bakes the section with the CPU mesher,
+- The demo crate is now a standalone offscreen terrain viewer: it loads real
+  vanilla blockstates/models/textures, generates a 16x16 heightmap, bakes the
+  section with the CPU mesher,
   renders it through the real terrain graph, and writes `terrain_viewer.png`.
   It runs on llvmpipe and Venus (Venus aborts during teardown, after writing the frame).
 - Terrain vertices use the explicit 16-byte struct above.
