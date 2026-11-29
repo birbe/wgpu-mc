@@ -237,7 +237,9 @@ Possible shape:
 - Hybrid fallback: GPU fast path for full cubes, CPU meshing for complex models until
   the model table is GPU-resident.
 
-This work is isolated in a git worktree and reports back before merging.
+This work is isolated in `experiment/gpu-meshing`; the full report and measured
+llvmpipe numbers are in [`GPU_MESHING_EXPERIMENT.md`](GPU_MESHING_EXPERIMENT.md).
+It remains unmerged and is not wired into `Scene` or the Java bridge.
 
 ## Build status
 
