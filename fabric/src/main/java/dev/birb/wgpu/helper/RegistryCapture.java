@@ -22,6 +22,22 @@ public final class RegistryCapture {
     private RegistryCapture() {
     }
 
+    /**
+     * Captures the already-populated built-in block registry.
+     *
+     * Mixing into {@code Registry} is not allowed because it is an interface; the
+     * registry is complete by the time the render backend is created, so iterate it
+     * directly. This is idempotent and can be retried if called during early boot.
+     */
+    public static synchronized void captureAll() {
+        if (!ENTRIES.isEmpty()) {
+            return;
+        }
+        for (Block block : BuiltInRegistries.BLOCK) {
+            capture(block);
+        }
+    }
+
     public static synchronized void capture(Block block) {
         String blockName = BuiltInRegistries.BLOCK.getKey(block).toString();
         for (BlockState state : block.getStateDefinition().getPossibleStates()) {
@@ -43,6 +59,7 @@ public final class RegistryCapture {
     }
 
     public static synchronized String payload() {
+        captureAll();
         StringBuilder builder = new StringBuilder(ENTRIES.size() * 48);
         for (Entry entry : ENTRIES) {
             builder.append(entry.globalId())
