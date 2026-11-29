@@ -46,8 +46,11 @@ pub unsafe extern "C" fn configure_surface(
             width,
             height,
             present_mode: match present_mode {
-                0 => wgpu::PresentMode::Fifo,
-                _ => unimplemented!(),
+                0 => wgpu::PresentMode::Immediate,
+                1 => wgpu::PresentMode::Mailbox,
+                2 => wgpu::PresentMode::Fifo,
+                3 => wgpu::PresentMode::FifoRelaxed,
+                _ => wgpu::PresentMode::Fifo,
             },
             desired_maximum_frame_latency: 0,
             alpha_mode: Default::default(),
