@@ -8,7 +8,7 @@ use std::slice;
 
 use glam::ivec3;
 use jni::JNIEnv;
-use jni::objects::{AutoElements, JByteArray, JClass, JIntArray, ReleaseMode};
+use jni::objects::{JByteArray, JClass, ReleaseMode};
 use jni::sys::{jint, jsize};
 use jni_fn::jni_fn;
 use wgpu_mc::mc::block::{BlockstateKey, ChunkBlockState};
@@ -18,7 +18,7 @@ use crate::RENDERER;
 
 struct SimpleSectionProvider<'a> {
     palette: Vec<BlockstateKey>,
-    indices: &'a [jint],
+    indices: &'a [u8],
     light: &'a [u8],
 }
 
@@ -28,10 +28,12 @@ impl BlockStateProvider for SimpleSectionProvider<'_> {
             return ChunkBlockState::Air;
         }
         let index = ((pos.y << 8) | (pos.z << 4) | pos.x) as usize;
-        let Some(local) = self.indices.get(index).copied() else {
+        let offset = index * 4;
+        let Some(local) = self.indices.get(offset..offset + 4) else {
             return ChunkBlockState::Air;
         };
-        let Some(key) = self.palette.get(local as usize).copied() else {
+        let local = u32::from_le_bytes(local.try_into().unwrap()) as usize;
+        let Some(key) = self.palette.get(local).copied() else {
             return ChunkBlockState::Air;
         };
         if key == *crate::AIR {
@@ -63,48 +65,46 @@ pub fn bakeSectionSimple(
     x: jint,
     y: jint,
     z: jint,
-    palette: JIntArray,
-    indices: JIntArray,
-    light: JByteArray,
+    payload: JByteArray,
 ) {
     let Some(wm) = RENDERER.get() else {
         return;
     };
 
-    // TODO: use a single critical region / combined native buffer so these arrays
-    // are not copied. The mesher contract is already borrowed; this is the last
-    // remaining copy in the section path.
-    let palette_raw: Vec<jint> = {
-        let elements = unsafe {
-            env.get_array_elements(&palette, ReleaseMode::NoCopyBack)
-                .unwrap()
-        };
-        elements.iter().copied().collect()
+    // One critical region for the complete section payload. The provider borrows
+    // these slices for the duration of the synchronous bake call.
+    let payload = unsafe {
+        env.get_array_elements_critical(&payload, ReleaseMode::NoCopyBack)
+            .unwrap()
     };
-    let indices_raw: Vec<jint> = {
-        let elements = unsafe {
-            env.get_array_elements(&indices, ReleaseMode::NoCopyBack)
-                .unwrap()
-        };
-        elements.iter().copied().collect()
-    };
-    let light_raw: Vec<u8> = {
-        let elements = unsafe {
-            env.get_array_elements(&light, ReleaseMode::NoCopyBack)
-                .unwrap()
-        };
-        elements.iter().map(|b| *b as u8).collect()
-    };
+    let bytes = unsafe { slice::from_raw_parts(payload.as_ptr() as *const u8, payload.len()) };
+    if bytes.len() < 12 {
+        return;
+    }
 
-    let palette: Vec<BlockstateKey> = palette_raw
-        .iter()
-        .map(|id| crate::registry::state_key(*id as u32).unwrap_or(*crate::AIR))
+    let palette_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let index_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let light_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+
+    let palette_start = 12;
+    let indices_start = palette_start + palette_len * 4;
+    let light_start = indices_start + index_count * 4;
+    if light_start + light_count > bytes.len() {
+        return;
+    }
+
+    let palette: Vec<BlockstateKey> = bytes[palette_start..indices_start]
+        .chunks_exact(4)
+        .map(|chunk| {
+            let id = u32::from_le_bytes(chunk.try_into().unwrap());
+            crate::registry::state_key(id).unwrap_or(*crate::AIR)
+        })
         .collect();
 
     let provider = SimpleSectionProvider {
         palette,
-        indices: &indices_raw,
-        light: &light_raw,
+        indices: &bytes[indices_start..light_start],
+        light: &bytes[light_start..light_start + light_count],
     };
 
     bake_section(ivec3(x, y, z), wm, &provider);

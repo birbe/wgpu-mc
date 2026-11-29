@@ -254,13 +254,16 @@ This work is isolated in a git worktree and reports back before merging.
   meshing reads it without a lock.
 - `WmArena` was deleted.
 - Atlas code was deleted; `TextureArray` is in use with fixed 64px layers.
-- The demo crate is now an offscreen engine smoke test (not required to run yet).
+- The demo crate is now an offscreen engine smoke test: it initialises the engine,
+  builds a synthetic block model + section, bakes it, drains the chunk queue, and
+  clears an offscreen target. It supports llvmpipe and does not need Minecraft.
 - Terrain vertices use the explicit 16-byte struct above.
 
 ## Open decisions
 
-- Section ABI: replace the temporary section-array copies with one critical/native
-  buffer.
+- Section ABI: the bake call now uses one JNI critical payload buffer (palette,
+  indices, light); no per-array copies remain. The next step is GPU-resident section
+  data for the meshing experiment.
 - Entity capture path for 26.3 `SubmitNode` / `ModelFeatureRenderer`.
 - OIT integration once the engine owns transparency.
 - Texture-array paging policy for very large resource packs.

@@ -553,6 +553,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3621,6 +3630,7 @@ dependencies = [
  "arrayvec",
  "bytemuck",
  "cargo-lock",
+ "crossbeam-channel",
  "glam",
  "image",
  "indexmap",
@@ -3648,7 +3658,9 @@ dependencies = [
  "env_logger",
  "fs_extra",
  "futures",
+ "glam",
  "glsl",
+ "indexmap",
  "log",
  "parking_lot",
  "reqwest",

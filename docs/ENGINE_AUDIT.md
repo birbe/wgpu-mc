@@ -25,7 +25,7 @@ later entries note what has been fixed.
 | Pipeline uniform names were missing from the Java spec | Fixed |
 | GLSL shim passed an empty vertex-input map | Fixed by using a uniform-only annotator |
 | No terrain pipeline in `graph.yaml` | Fixed (terrain entry added; runtime to verify) |
-| Section feed and chunk-update drain missing | Added via `SectionCompilerMixin` and `render_engine_into_pass` |
+| Section feed and chunk-update drain missing | Added via `SectionCompilerMixin`, one critical payload, and `render_engine_into_pass` |
 | `CLASSLOADER` / `WgpuResourceProvider` missing | Fixed |
 | Matrices stored but never uploaded | Fixed for `setMatrix`; host camera hook still needed |
 | Atlas upload row pitch and `uv_map` clear bug | Atlas removed outright |
@@ -40,8 +40,8 @@ later entries note what has been fixed.
   replaced with `ArcSwap<Option<Arc<BlockManager>>>` frozen after registry bake.
 - `Mutex<Receiver>` for chunk updates remains; replace with a render-thread-owned
   receiver or bounded mailbox.
-- `Scene.section_storage`/`camera_section_pos`/`entity_instances` still use locks;
-  target is plain frame-thread state.
+- `Scene.section_storage` and `entity_instances` still use locks; camera position is
+  now an `ArcSwap`. Target is plain frame-thread state.
 - `TextureManager.textures` still has one `RwLock`; can freeze into an immutable
   `Arc<TextureSet>` after load.
 - Benchmark before adding worker threads; the current access pattern is mostly
@@ -67,13 +67,13 @@ Remaining:
 - `mc/chunk.rs` and `mc/block.rs` still carry both world data and meshing; split
   into `world`, `terrain`, and `entity` modules.
 - `preprocessing.rs` still contains old visitors; keep only what `shader_shim` uses.
-- `wgpu-mc-demo` is now an offscreen smoke-test skeleton; it is not a working
-  renderer yet.
+- `wgpu-mc-demo` is now an offscreen smoke test that bakes a synthetic section;
+  it does not record the terrain draw yet.
 - Unused dependencies were pruned from `wgpu-mc`.
 
 ## Next cleanup sequence
 
-1. Replace section-array copies with one critical/native buffer.
+1. Extend the smoke test to record the baked terrain into an offscreen pass.
 2. Hook 26.3 camera/projection state into `WgpuNative.setMatrix`.
 3. Make `Scene` single-owner and drain chunk updates without a receiver mutex.
 4. Freeze `TextureManager` into an immutable `Arc<TextureSet>`.

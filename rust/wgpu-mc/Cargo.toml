@@ -21,6 +21,7 @@ serde_json = "1.0.62"
 linked-hash-map = { version = "0.5.6", features = ["serde_impl"] }
 serde_derive = "1.0"
 parking_lot = "0.12.1"
+crossbeam-channel = "0.5"
 arc-swap = "1.4.0"
 indexmap = { version = "2.0", features = ["std"] }
 minecraft-assets = { git = "https://github.com/wgpu-mc/minecraft-assets.git", rev = "cf7f49" }

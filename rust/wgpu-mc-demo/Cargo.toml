@@ -13,6 +13,8 @@ bytemuck = { version = "1.13", features = ["derive"] }
 env_logger = "0.11"
 log = "0.4.17"
 serde_yaml = "0.9.13"
+indexmap = "2"
+glam = "0.29"
 parking_lot = "0.12.1"
 glsl = { git = "https://github.com/wgpu-mc/glsl.git" }
 cyntax = { git = "https://github.com/wgpu-mc/cyntax.git", rev="20c1b1f12d7406809c126f3d9ed843b5f08729c3" }

@@ -41,7 +41,7 @@ See the [render::entity] module for an example of rendering an example entity.
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 
 use glam::IVec3;
 use mc::Scene;
@@ -83,18 +83,18 @@ pub struct WmRenderer {
     pub gpu: Arc<Gpu>,
     pub bind_group_layouts: Arc<HashMap<String, BindGroupLayout>>,
     pub mc: MinecraftState,
-    pub chunk_update_queue: (Sender<ChunkUpdateData>, Mutex<Receiver<ChunkUpdateData>>),
+    pub chunk_update_queue: (Sender<ChunkUpdateData>, Receiver<ChunkUpdateData>),
 }
 
 impl WmRenderer {
     pub fn new(display: Arc<Gpu>, resource_provider: Arc<dyn ResourceProvider>) -> WmRenderer {
         let mc = MinecraftState::new(&display, resource_provider);
-        let (sender, receiver) = channel();
+        let (sender, receiver) = unbounded();
         Self {
             bind_group_layouts: Arc::new(create_bind_group_layouts(&display.device)),
             gpu: display,
             mc,
-            chunk_update_queue: (sender, Mutex::new(receiver)),
+            chunk_update_queue: (sender, receiver),
         }
     }
 
@@ -110,8 +110,7 @@ impl WmRenderer {
 
 
     pub fn submit_chunk_updates(&self, scene: &Scene) {
-        let receiver = self.chunk_update_queue.1.lock();
-        let updates = receiver.try_iter();
+        let updates = self.chunk_update_queue.1.try_iter();
 
         updates.for_each(|(pos, layers)| {
             let mut storage = scene.section_storage.write();

@@ -464,7 +464,7 @@ impl RenderGraph {
 
         pass.set_index_buffer(scene.chunk_buffer.buffer.slice(..), IndexFormat::Uint32);
 
-        let camera_pos = *scene.camera_section_pos.read();
+        let camera_pos = **scene.camera_section_pos.load();
         let sections = scene.section_storage.read();
 
         for (pos, section) in sections.iter() {
@@ -605,8 +605,8 @@ impl RenderGraph {
                         wgpu::IndexFormat::Uint32,
                     );
 
-                    let sections = scene.section_storage.write();
-                    let camera_pos = *scene.camera_section_pos.read();
+                    let sections = scene.section_storage.read();
+                    let camera_pos = **scene.camera_section_pos.load();
                     for (pos, section) in sections.iter() {
                         let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
                         let a: Vec3<f32> =

@@ -71,13 +71,19 @@ public class SectionCompilerMixin {
             }
         }
 
-        WgpuNative.bakeSectionSimple(
-                sectionPos.x(),
-                sectionPos.y(),
-                sectionPos.z(),
-                palette,
-                indices,
-                light
-        );
+        java.nio.ByteBuffer payload = java.nio.ByteBuffer.allocate(12 + paletteSize * 4 + 4096 * 4 + 4096)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        payload.putInt(paletteSize);
+        payload.putInt(4096);
+        payload.putInt(4096);
+        for (int i = 0; i < paletteSize; i++) {
+            payload.putInt(palette[i]);
+        }
+        for (int index : indices) {
+            payload.putInt(index);
+        }
+        payload.put(light);
+
+        WgpuNative.bakeSectionSimple(sectionPos.x(), sectionPos.y(), sectionPos.z(), payload.array());
     }
 }

@@ -904,7 +904,7 @@ pub extern "C" fn set_scene_camera_pos(scene: *mut std::ffi::c_void, x: i32, z: 
         return;
     }
     let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
-    *scene.camera_section_pos.write() = glam::ivec2(x, z);
+    scene.camera_section_pos.store(std::sync::Arc::new(glam::ivec2(x, z)));
 }
 
 #[unsafe(no_mangle)]

@@ -193,7 +193,7 @@ pub struct RenderEffectsData {
 
 pub struct Scene {
     pub section_storage: RwLock<SectionStorage>,
-    pub camera_section_pos: RwLock<IVec2>,
+    pub camera_section_pos: ArcSwap<IVec2>,
     pub chunk_buffer: Arc<BindableBuffer>,
 
     pub indirect_buffer: Arc<wgpu::Buffer>,
@@ -217,7 +217,7 @@ impl Scene {
         let buffer_size = 100000000u64;
         Self {
             section_storage: RwLock::new(SectionStorage::new((buffer_size / 4) as u32)),
-            camera_section_pos: RwLock::new(ivec2(0, 0)),
+            camera_section_pos: ArcSwap::from_pointee(ivec2(0, 0)),
             chunk_buffer: Arc::new(BindableBuffer::new_deferred(
                 wm,
                 buffer_size,
