@@ -6,7 +6,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
-import java.util.HashMap;
 
 public class WgpuNative {
 
@@ -22,8 +21,6 @@ public class WgpuNative {
             throw new IllegalStateException(e);
         }
     }
-
-    private static final HashMap<Object, Long> idLists = new HashMap<>();
 
     /**
      * Loads a native library from the resources of this Jar

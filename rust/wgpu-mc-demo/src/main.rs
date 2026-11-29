@@ -5,6 +5,7 @@
 //! offscreen target. The next steps will add synthetic block models, a section bake,
 //! and a real terrain draw.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::executor::block_on;
@@ -14,8 +15,9 @@ use wgpu_mc::mc::block::{BlockMeshVertex, BlockModelFace, BlockstateKey, ChunkBl
 use wgpu_mc::mc::chunk::{bake_section, BlockStateProvider, LightLevel, RenderLayer};
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
 use wgpu_mc::mc::{Block, BlockManager};
+use wgpu_mc::render::graph::{RenderGraph, ResourceBacking};
 use wgpu_mc::render::shaderpack::ShaderPackConfig;
-use wgpu_mc::wgpu;
+use wgpu_mc::wgpu::{self, BufferBindingType};
 use wgpu_mc::{Gpu, WmRenderer};
 
 struct DemoResources;
@@ -28,7 +30,7 @@ impl ResourceProvider for DemoResources {
         }
         if let Some(rest) = id.0.strip_prefix("wgpu_mc:") {
             let fallback = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../fabric/src/main/resources/assets/wgpu_mc")
+                .join("../../fabric/src/main/resources/assets/wgpu_mc")
                 .join(rest);
             return std::fs::read(fallback).ok();
         }
@@ -106,6 +108,7 @@ fn main() {
     .expect("no wgpu adapter");
 
     let info = adapter.get_info();
+    let is_vulkan = info.backend == wgpu::Backend::Vulkan;
     println!("adapter: {} ({:?})", info.name, info.backend);
 
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -162,6 +165,27 @@ fn main() {
         },
     );
 
+    let mut resources = HashMap::new();
+    for name in ["@mat4_model", "@mat4_view", "@mat4_perspective"] {
+        let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(name),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        resources.insert(
+            name.to_string(),
+            ResourceBacking::Buffer(Arc::new(buffer), BufferBindingType::Uniform),
+        );
+    }
+
+    let graph = if is_vulkan {
+        Some(RenderGraph::new(&wm, config, resources, None, None))
+    } else {
+        println!("skipping terrain graph on non-Vulkan backend");
+        None
+    };
+
     let target = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("smoke target"),
         size: wgpu::Extent3d {
@@ -177,6 +201,7 @@ fn main() {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = scene.depth_texture.read().create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut encoder = wm
         .gpu
@@ -185,8 +210,8 @@ fn main() {
             label: Some("smoke encoder"),
         });
     {
-        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("smoke clear"),
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("smoke terrain"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
@@ -201,11 +226,21 @@ fn main() {
                     store: wgpu::StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(graph) = &graph {
+            graph.render_terrain_into_pass(&mut pass, &scene);
+        }
     }
     wm.gpu.queue.submit([encoder.finish()]);
 

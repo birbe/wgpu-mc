@@ -19,12 +19,6 @@ public class WgpuMcMod implements ClientModInitializer {
             KeyMapping.Category.MISC
     );
 
-    public static boolean ENTITIES_UPLOADED = false;
-    public static boolean MAY_INJECT_PART_IDS = false;
-
-    public static long TIME_SPENT_ENTITIES = 0;
-    public static long ENTRIES = 0;
-
     @Override
     public void onInitializeClient() {
         KeyMappingHelper.registerKeyMapping(ENGINE_TERRAIN_TOGGLE);
