@@ -57,6 +57,7 @@ public class WgpuSurface implements GpuSurfaceBackend {
     @Override
     public void configure(GpuSurface.Configuration config) throws SurfaceException {
         this.device.ensureScene(config.width(), config.height());
+        WM.resize_scene(this.device.getScene(), config.width(), config.height());
         WM.configure_surface(
                 device.getWm(),
                 config.width(),

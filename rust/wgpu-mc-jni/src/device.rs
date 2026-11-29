@@ -989,3 +989,15 @@ pub extern "C" fn reload_scene_storage(scene: *mut std::ffi::c_void, width: i32)
     scene.section_storage.clear();
     scene.section_storage.set_width(width);
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn resize_scene(scene: *mut std::ffi::c_void, width: u32, height: u32) {
+    if scene.is_null() {
+        return;
+    }
+    let Some(wm) = RENDERER.get() else {
+        return;
+    };
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    scene.resize_depth_texture(wm, width.max(1), height.max(1));
+}
