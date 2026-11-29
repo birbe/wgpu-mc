@@ -3631,6 +3631,8 @@ dependencies = [
  "bytemuck",
  "cargo-lock",
  "crossbeam-channel",
+ "env_logger",
+ "futures",
  "glam",
  "image",
  "indexmap",

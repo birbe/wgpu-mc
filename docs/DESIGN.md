@@ -239,6 +239,12 @@ Possible shape:
 
 This work is isolated in a git worktree and reports back before merging.
 
+Prototype status: the `gpu_mesh` feature in `rust/wgpu-mc/src/gpu_mesh` now has a
+fixed-slot section store, `SectionMeta` neighbour grid, full-cube compute meshing,
+per-layer indirect commands, and a headless smoke test. See
+[`GPU_MESHING_EXPERIMENT.md`](GPU_MESHING_EXPERIMENT.md) for layouts, measurements,
+failure cases, and next steps. It is not wired into `Scene` or the Java bridge.
+
 ## Build status
 
 - JDK 25 installed.

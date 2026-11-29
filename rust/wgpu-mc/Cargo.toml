@@ -7,6 +7,8 @@ edition = "2024"
 [features]
 default = []
 tracing = []
+# Experimental GPU-side section meshing. Off by default; see src/gpu_mesh.
+gpu_mesh = []
 
 [dependencies]
 # if you upgrade this, also change WmRenderer::get_backend_description in wgpu-mc/src/lib.rs
@@ -33,6 +35,12 @@ itertools = "0.13"
 
 [dev-dependencies]
 serde_norway = "0.9.42"
+futures = "0.3"
+env_logger = "0.11"
+
+[[example]]
+name = "gpu_mesh_smoke"
+required-features = ["gpu_mesh"]
 
 [build-dependencies]
 cargo-lock = "10.0.1"

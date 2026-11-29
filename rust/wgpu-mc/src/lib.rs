@@ -58,6 +58,8 @@ use crate::render::pipeline::{BLOCK_TEXTURES, ENTITY_TEXTURES, create_bind_group
 
 pub mod mc;
 pub mod render;
+#[cfg(feature = "gpu_mesh")]
+pub mod gpu_mesh;
 pub mod texture;
 pub mod util;
 
