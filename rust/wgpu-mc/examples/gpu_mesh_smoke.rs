@@ -97,6 +97,7 @@ fn main() {
         trace: Default::default(),
     }))
     .expect("failed to create device");
+    println!("device created");
 
     // State 0 is air, state 1 is a white full cube, state 2 has a different tint.
     // All textures are carried as sprite layers, but this smoke shader does not
@@ -110,6 +111,7 @@ fn main() {
         ],
     );
 
+    println!("block table created");
     let mut store = match GpuSectionStore::new(&device, 16) {
         Ok(store) => store,
         Err(error) => {
@@ -133,6 +135,7 @@ fn main() {
         }
     }
     let upload_time = upload_start.elapsed();
+    println!("sections uploaded in {:?}", upload_time);
 
     let mesher_start = Instant::now();
     let mesher = match GpuMesher::new(
@@ -152,6 +155,7 @@ fn main() {
         }
     };
     let mesher_time = mesher_start.elapsed();
+    println!("mesher created in {:?}", mesher_time);
 
     let view = Mat4::look_at_rh(
         Vec3::new(58.0, 48.0, 66.0),
@@ -193,7 +197,15 @@ fn main() {
         label: Some("gpu_mesh smoke encoder"),
     });
     let mesh_start = Instant::now();
-    mesher.record_mesh(&mut encoder, &queue);
+    let skip_mesh = std::env::var_os("SMOKE_SKIP_MESH").is_some();
+    let skip_draw = std::env::var_os("SMOKE_SKIP_DRAW").is_some();
+    if !skip_mesh {
+        eprintln!("recording mesh");
+        mesher.record_mesh(&mut encoder, &queue);
+        eprintln!("mesh recorded");
+    } else {
+        eprintln!("skipping mesh dispatch");
+    }
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gpu_mesh smoke render"),
@@ -216,7 +228,11 @@ fn main() {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        mesher.record_draws(&mut pass);
+        if !skip_draw {
+            mesher.record_draws(&mut pass);
+        } else {
+            eprintln!("skipping draw");
+        }
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -240,8 +256,10 @@ fn main() {
         },
     );
     queue.submit([encoder.finish()]);
+    eprintln!("submitted");
     let submit_time = mesh_start.elapsed();
 
+    eprintln!("reading commands");
     let commands = mesher
         .read_commands(&device, &queue)
         .expect("failed to read indirect commands");
@@ -250,6 +268,7 @@ fn main() {
         commands[0], commands[1], commands[2]
     );
 
+    eprintln!("commands read");
     let expected_quads = 6 * BLOCKS_PER_AXIS * BLOCKS_PER_AXIS;
     assert_eq!(
         commands[0].vertex_count,
@@ -259,6 +278,7 @@ fn main() {
     assert_eq!(commands[1].vertex_count, 0);
     assert_eq!(commands[2].vertex_count, 0);
 
+    eprintln!("mapping readback");
     let slice = readback.slice(..);
     let (sender, receiver) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
