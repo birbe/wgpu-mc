@@ -38,9 +38,9 @@ so it's up to you to provide them to wgpu-mc.
 See the [render::entity] module for an example of rendering an example entity.
  */
 
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::HashMap;
 use std::sync::Arc;
-use crossbeam_channel::{unbounded, Receiver, Sender};
 
 use glam::IVec3;
 use mc::Scene;
@@ -52,8 +52,8 @@ use wgpu::{BindGroupLayout, Surface};
 
 use crate::mc::MinecraftState;
 use crate::mc::resource::ResourceProvider;
-use crate::render::texture_array::TextureArray;
 use crate::render::pipeline::{BLOCK_TEXTURES, ENTITY_TEXTURES, create_bind_group_layouts};
+use crate::render::texture_array::TextureArray;
 
 pub mod mc;
 pub mod render;
@@ -105,8 +105,6 @@ impl WmRenderer {
 
         let _ = self.mc.texture_manager.textures.set(textures);
     }
-
-
 
     pub fn submit_chunk_updates(&self, scene: &mut Scene) {
         let updates = self.chunk_update_queue.1.try_iter();

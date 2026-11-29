@@ -163,7 +163,6 @@ impl TextureAndView {
             view_dimension: wgpu::TextureViewDimension::D2Array,
         })
     }
-
 }
 
 ///Represents a texture that has been uploaded to GPU and has an associated `BindGroup`

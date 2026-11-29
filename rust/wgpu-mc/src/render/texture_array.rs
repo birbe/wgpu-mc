@@ -118,8 +118,8 @@ impl TextureArray {
             let height = image.height() as usize;
             for y in 0..height {
                 let src = &image.as_raw()[y * width * 4..(y + 1) * width * 4];
-                let dst = &mut padded[y * LAYER_SIZE as usize * 4
-                    ..y * LAYER_SIZE as usize * 4 + width * 4];
+                let dst = &mut padded
+                    [y * LAYER_SIZE as usize * 4..y * LAYER_SIZE as usize * 4 + width * 4];
                 dst.copy_from_slice(src);
             }
 

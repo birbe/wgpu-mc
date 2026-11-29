@@ -410,7 +410,12 @@ impl RenderGraph {
             resources,
         };
 
-        let textures = wm.mc.texture_manager.textures.get().expect("textures not initialised");
+        let textures = wm
+            .mc
+            .texture_manager
+            .textures
+            .get()
+            .expect("textures not initialised");
 
         let block_textures = textures.get(BLOCK_TEXTURES).unwrap();
 
@@ -434,11 +439,7 @@ impl RenderGraph {
     ///
     /// This is the integration step A hook: Minecraft owns the pass/attachments,
     /// while wgpu-mc owns the terrain pipeline, meshes, and draw list.
-    pub fn render_terrain_into_pass(
-        &self,
-        pass: &mut wgpu::RenderPass,
-        scene: &Scene,
-    ) {
+    pub fn render_terrain_into_pass(&self, pass: &mut wgpu::RenderPass, scene: &Scene) {
         let Some(bound_pipeline) = self.pipelines.get("terrain") else {
             return;
         };
@@ -506,19 +507,21 @@ impl RenderGraph {
 
             let depth_view = pipeline_config.depth.as_ref().and_then(|depth_texture| {
                 if depth_texture == "@texture_depth" {
-                    Some(scene.depth_texture.create_view(
-                        &wgpu::TextureViewDescriptor {
-                            label: None,
-                            format: Some(wgpu::TextureFormat::Depth32Float),
-                            dimension: Some(wgpu::TextureViewDimension::D2),
-                            usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
-                            aspect: Default::default(),
-                            base_mip_level: 0,
-                            mip_level_count: None,
-                            base_array_layer: 0,
-                            array_layer_count: None,
-                        },
-                    ))
+                    Some(
+                        scene
+                            .depth_texture
+                            .create_view(&wgpu::TextureViewDescriptor {
+                                label: None,
+                                format: Some(wgpu::TextureFormat::Depth32Float),
+                                dimension: Some(wgpu::TextureViewDimension::D2),
+                                usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+                                aspect: Default::default(),
+                                base_mip_level: 0,
+                                mip_level_count: None,
+                                base_array_layer: 0,
+                                array_layer_count: None,
+                            }),
+                    )
                 } else {
                     match self.resources.get(depth_texture) {
                         Some(ResourceBacking::Texture2D(view)) => Some(view.view.clone()),
@@ -528,20 +531,21 @@ impl RenderGraph {
             });
             let will_clear_depth = should_clear_depth;
             should_clear_depth = false;
-            let depth_attachment = depth_view
-                .as_ref()
-                .map(|depth_view| RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(Operations {
-                        load: if will_clear_depth {
-                            LoadOp::Clear(1.0)
-                        } else {
-                            LoadOp::Load
-                        },
-                        store: StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                });
+            let depth_attachment =
+                depth_view
+                    .as_ref()
+                    .map(|depth_view| RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(Operations {
+                            load: if will_clear_depth {
+                                LoadOp::Clear(1.0)
+                            } else {
+                                LoadOp::Load
+                            },
+                            store: StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    });
 
             let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: None,

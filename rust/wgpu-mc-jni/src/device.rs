@@ -1,25 +1,27 @@
 use crate::rp;
-use futures::executor::block_on;
 use crate::{
-    BLITTER, CLASSLOADER, CLEAR_COLOR_PIPELINE, MinecraftResourceManagerAdapter, RENDERER,
+    BLITTER, CLEAR_COLOR_PIPELINE, MinecraftResourceManagerAdapter, RENDERER,
 };
-use jni::objects::{JClass, WeakRef};
+use futures::executor::block_on;
+use jni::objects::JClass;
 use jni::sys::jlong;
-use jni::{JNIEnv, JavaVM};
+use jni::JNIEnv;
 use jni_fn::jni_fn;
 use parking_lot::Mutex;
+#[allow(unused_imports)]
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
 use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 use std::iter;
-use std::num::{NonZero, NonZeroIsize};
+use std::num::NonZero;
+#[allow(unused_imports)]
+use std::num::NonZeroIsize;
 use std::sync::Arc;
-use wgpu_mc::wgpu::util::{BufferInitDescriptor, DeviceExt, StagingBelt, TextureBlitterBuilder};
+use wgpu_mc::wgpu::util::{BufferInitDescriptor, DeviceExt, StagingBelt};
 use wgpu_mc::wgpu::{
-    self, BufferAddress, Color, CurrentSurfaceTexture, Extent3d, IndexFormat, Limits, Operations,
-    Origin3d, PresentMode, ShaderSource, SurfaceTexture, TexelCopyBufferInfo,
+    self, Extent3d, Limits, Operations, Origin3d, SurfaceTexture, TexelCopyBufferInfo,
     TexelCopyBufferLayout, TexelCopyTextureInfo,
 };
 use wgpu_mc::{Gpu, WmRenderer};
@@ -81,7 +83,9 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
 
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
-        required_features: wgpu::Features::DEPTH_CLIP_CONTROL | wgpu::Features::IMMEDIATES | wgpu::Features::CLEAR_TEXTURE,
+        required_features: wgpu::Features::DEPTH_CLIP_CONTROL
+            | wgpu::Features::IMMEDIATES
+            | wgpu::Features::CLEAR_TEXTURE,
         required_limits: Limits {
             max_bind_groups: adapter.limits().max_bind_groups,
             ..adapter.limits()
@@ -120,85 +124,97 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
 
     let wm = WmRenderer::new(Arc::new(gpu), resource_provider);
 
-    let blit_shader = wm.gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("../res/blit.wgsl"))),
-    });
+    let blit_shader = wm
+        .gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("../res/blit.wgsl"))),
+        });
 
-    let blit_layout = wm.gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[
-            Some(wm.bind_group_layouts.get("texture_sampler").unwrap())
-        ],
-        immediate_size: 0,
-    });
+    let blit_layout = wm
+        .gpu
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(wm.bind_group_layouts.get("texture_sampler").unwrap())],
+            immediate_size: 0,
+        });
 
-    let clear_layout = wm.gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[],
-        immediate_size: 4,
-    });
+    let clear_layout = wm
+        .gpu
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[],
+            immediate_size: 4,
+        });
 
-    let blitter = wm.gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: None,
-        layout: Some(&blit_layout),
-        vertex: wgpu::VertexState {
-            module: &blit_shader,
-            entry_point: None,
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &blit_shader,
-            entry_point: None,
-            compilation_options: Default::default(),
-            targets: &[
-                Some(wgpu::ColorTargetState {
+    let blitter = wm
+        .gpu
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&blit_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Bgra8Unorm,
                     blend: None,
                     write_mask: Default::default(),
-                })
-            ],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
-    let clear_shader = wm.gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("../res/clear.wgsl"))),
-    });
-    
-    let clear_color_pipeline = wm.gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: None,
-        layout: Some(&clear_layout),
-        vertex: wgpu::VertexState {
-            module: &clear_shader,
-            entry_point: None,
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &clear_shader,
-            entry_point: None,
-            compilation_options: Default::default(),
-            targets: &[
-                Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: Default::default(),
-                })
-            ],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
+    let clear_shader = wm
+        .gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("../res/clear.wgsl"))),
+        });
+
+    let clear_color_pipeline =
+        wm.gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&clear_layout),
+                vertex: wgpu::VertexState {
+                    module: &clear_shader,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &clear_shader,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: Default::default(),
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
 
     let sampler = wm.gpu.device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("wgpu-mc blitter"),
@@ -214,7 +230,7 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
         anisotropy_clamp: 1,
         border_color: None,
     });
-    
+
     drop(CLEAR_COLOR_PIPELINE.set(clear_color_pipeline));
     drop(BLITTER.set((blitter, sampler)));
 
@@ -267,7 +283,7 @@ pub unsafe extern "C" fn create_surface(wm: &WmRenderer, display: u64, window: u
 
     #[cfg(not(windows))]
     let surface = {
-        use raw_window_handle::{XcbDisplayHandle, XlibDisplayHandle, XlibWindowHandle};
+        use raw_window_handle::{XlibDisplayHandle, XlibWindowHandle};
 
         use std::ptr::NonNull;
 
@@ -297,7 +313,14 @@ pub extern "C" fn create_command_encoder(wm: &WmRenderer) -> Box<wgpu::CommandEn
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn create_texture_view(wm: &WmRenderer, texture: &wgpu::Texture, usage: u32, base_mip: u32, mips: u32, array_count: u32) -> Box<wgpu::TextureView> {
+pub extern "C" fn create_texture_view(
+    wm: &WmRenderer,
+    texture: &wgpu::Texture,
+    usage: u32,
+    base_mip: u32,
+    mips: u32,
+    array_count: u32,
+) -> Box<wgpu::TextureView> {
     let is_cube = (usage & 16) != 0;
 
     let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -313,7 +336,11 @@ pub extern "C" fn create_texture_view(wm: &WmRenderer, texture: &wgpu::Texture, 
         base_mip_level: base_mip,
         mip_level_count: Some(mips),
         base_array_layer: 0,
-        array_layer_count: if array_count == 0 { None } else { Some(array_count) },
+        array_layer_count: if array_count == 0 {
+            None
+        } else {
+            Some(array_count)
+        },
     });
 
     Box::new(texture_view)
@@ -321,34 +348,37 @@ pub extern "C" fn create_texture_view(wm: &WmRenderer, texture: &wgpu::Texture, 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn clear_depth_texture(encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
-    encoder.clear_texture(texture, &wgpu::ImageSubresourceRange {
-        aspect: Default::default(),
-        base_mip_level: 0,
-        mip_level_count: None,
-        base_array_layer: 0,
-        array_layer_count: None,
-    });
+    encoder.clear_texture(
+        texture,
+        &wgpu::ImageSubresourceRange {
+            aspect: Default::default(),
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+        },
+    );
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn clear_color_texture(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, col: u32) {
-    let mut pass = encoder.begin_render_pass(
-        &wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[
-                Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Default::default(),
-                })
-            ],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        }
-    );
+pub extern "C" fn clear_color_texture(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    col: u32,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Default::default(),
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
 
     let col = col.min(u32::MAX - 1);
 
@@ -392,9 +422,20 @@ pub unsafe extern "C" fn create_staging_belt(wm: &WmRenderer) -> Box<StagingBelt
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn belt_allocate(belt: &mut StagingBelt, size: u64, alignment: u64) -> Box<BeltAllocation> {
-    let allocation = belt.allocate(NonZero::new(size).unwrap(), NonZero::new(alignment).unwrap());
-    Box::new((allocation.buffer().clone(), allocation.offset(), allocation.size()))
+pub unsafe extern "C" fn belt_allocate(
+    belt: &mut StagingBelt,
+    size: u64,
+    alignment: u64,
+) -> Box<BeltAllocation> {
+    let allocation = belt.allocate(
+        NonZero::new(size).unwrap(),
+        NonZero::new(alignment).unwrap(),
+    );
+    Box::new((
+        allocation.buffer().clone(),
+        allocation.offset(),
+        allocation.size(),
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -411,13 +452,13 @@ pub unsafe extern "C" fn write_to_buffer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn flush_encoder(
-    wm: &WmRenderer,
-    encoder: &mut wgpu::CommandEncoder
-) {
-    let encoder = std::mem::replace(encoder, wm.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: None,
-    }));
+pub unsafe extern "C" fn flush_encoder(wm: &WmRenderer, encoder: &mut wgpu::CommandEncoder) {
+    let encoder = std::mem::replace(
+        encoder,
+        wm.gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None }),
+    );
 
     wm.gpu.queue.submit([encoder.finish()]);
 }
@@ -445,19 +486,15 @@ pub unsafe extern "C" fn copy_texture_to_buffer(
     x: u32,
     y: u32,
     width: u32,
-    height: u32
+    height: u32,
 ) {
-      let src_info = wgpu::TexelCopyTextureInfo {
+    let src_info = wgpu::TexelCopyTextureInfo {
         texture: &source,
         mip_level: mip,
-        origin: Origin3d {
-            x: x,
-            y: y,
-            z: 0,
-        },
+        origin: Origin3d { x: x, y: y, z: 0 },
         aspect: wgpu::TextureAspect::All,
     };
-    let destination = wgpu::TexelCopyBufferInfo{
+    let destination = wgpu::TexelCopyBufferInfo {
         buffer: dest,
         layout: TexelCopyBufferLayout {
             offset,
@@ -465,13 +502,28 @@ pub unsafe extern "C" fn copy_texture_to_buffer(
             rows_per_image: Some(height),
         },
     };
-    let copy_size = Extent3d { width, height, depth_or_array_layers: 1 };
+    let copy_size = Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
 
     encoder.copy_texture_to_buffer(src_info, destination, copy_size);
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn copy_texture_to_texture(encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture, destination: &wgpu::Texture, mip: u32, dest_x: u32, dest_y: u32, src_x: u32, src_y: u32, width: u32, height: u32)  {
+pub unsafe extern "C" fn copy_texture_to_texture(
+    encoder: &mut wgpu::CommandEncoder,
+    source: &wgpu::Texture,
+    destination: &wgpu::Texture,
+    mip: u32,
+    dest_x: u32,
+    dest_y: u32,
+    src_x: u32,
+    src_y: u32,
+    width: u32,
+    height: u32,
+) {
     let src_info = wgpu::TexelCopyTextureInfo {
         texture: &source,
         mip_level: mip,
@@ -485,11 +537,15 @@ pub unsafe extern "C" fn copy_texture_to_texture(encoder: &mut wgpu::CommandEnco
     let dest_info = wgpu::TexelCopyTextureInfo {
         texture: &destination,
         mip_level: mip,
-        origin: Origin3d { x: dest_x, y: dest_y, z: 0 },
+        origin: Origin3d {
+            x: dest_x,
+            y: dest_y,
+            z: 0,
+        },
         aspect: wgpu::TextureAspect::All,
     };
 
-    let extent = Extent3d{
+    let extent = Extent3d {
         width,
         height,
         depth_or_array_layers: 1,
@@ -498,14 +554,38 @@ pub unsafe extern "C" fn copy_texture_to_texture(encoder: &mut wgpu::CommandEnco
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn create_sampler(wm: &WmRenderer, address_mode_u: u32, address_mode_v: u32, min_filter: u32, mag_filter: u32, _max_anisotropy: f32, _max_lod: f64) -> Box<wgpu::Sampler> {
+pub extern "C" fn create_sampler(
+    wm: &WmRenderer,
+    address_mode_u: u32,
+    address_mode_v: u32,
+    min_filter: u32,
+    mag_filter: u32,
+    _max_anisotropy: f32,
+    _max_lod: f64,
+) -> Box<wgpu::Sampler> {
     Box::new(wm.gpu.device.create_sampler(&wgpu::SamplerDescriptor {
         label: None,
-        address_mode_u: if address_mode_u == 0 { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge },
-        address_mode_v: if address_mode_v == 0 { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge },
+        address_mode_u: if address_mode_u == 0 {
+            wgpu::AddressMode::Repeat
+        } else {
+            wgpu::AddressMode::ClampToEdge
+        },
+        address_mode_v: if address_mode_v == 0 {
+            wgpu::AddressMode::Repeat
+        } else {
+            wgpu::AddressMode::ClampToEdge
+        },
         address_mode_w: wgpu::AddressMode::Repeat,
-        mag_filter: if mag_filter == 0 { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear },
-        min_filter: if min_filter == 0 { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear },
+        mag_filter: if mag_filter == 0 {
+            wgpu::FilterMode::Nearest
+        } else {
+            wgpu::FilterMode::Linear
+        },
+        min_filter: if min_filter == 0 {
+            wgpu::FilterMode::Nearest
+        } else {
+            wgpu::FilterMode::Linear
+        },
         mipmap_filter: Default::default(),
         lod_min_clamp: 0.0,
         lod_max_clamp: 0.0,
@@ -597,16 +677,11 @@ pub extern "C" fn copy_buffer_to_texture(
     let source_width_u64 = source_width as u64;
     let source_height_u64 = source_height as u64;
 
-    let texel_size = destination
-        .format()
-        .block_copy_size(None)
-        .unwrap() as u64;
+    let texel_size = destination.format().block_copy_size(None).unwrap() as u64;
 
-    let offset_texels =
-        source_x as u64 + source_y as u64 * source_width_u64;
+    let offset_texels = source_x as u64 + source_y as u64 * source_width_u64;
 
-    let source_offset =
-        buffer_start + offset_texels * texel_size;
+    let source_offset = buffer_start + offset_texels * texel_size;
 
     let src_row_bytes = source_width_u64 * texel_size;
 
@@ -622,11 +697,9 @@ pub extern "C" fn copy_buffer_to_texture(
     let mut valid_rows = 0u32;
 
     for row in 0..source_height_u64 {
-        let src_row_offset =
-            source_offset + row * src_row_bytes;
+        let src_row_offset = source_offset + row * src_row_bytes;
 
-        let dst_row_offset =
-            row * aligned_row_bytes;
+        let dst_row_offset = row * aligned_row_bytes;
 
         let src_end = src_row_offset + src_row_bytes;
         if src_row_offset >= buffer_size || src_end > buffer_size {
@@ -711,7 +784,6 @@ pub extern "C" fn write_to_texture(
             depth_or_array_layers: 1,
         },
     );
-
 }
 
 #[unsafe(no_mangle)]
@@ -725,7 +797,6 @@ pub extern "C" fn blit_from_texture(
     texture_view: &wgpu::TextureView,
     surface_texture: &SurfaceTexture,
 ) {
-
     let (blitter, sampler) = BLITTER.get().unwrap();
 
     let mut encoder = wm
@@ -749,17 +820,15 @@ pub extern "C" fn blit_from_texture(
 
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("wgpu-mc blit pass"),
-        color_attachments: &[
-            Some(wgpu::RenderPassColorAttachment {
-                view: &surface_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        ],
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &surface_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -777,7 +846,7 @@ pub extern "C" fn blit_from_texture(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
-            }
+            },
         ],
     });
 
@@ -803,7 +872,11 @@ pub extern "C" fn create_buffer_init(
 
     let diff = data.len().next_multiple_of(16) - data.len();
 
-    let padded_data: Vec<u8> = data.iter().copied().chain(iter::repeat(0).take(diff)).collect();
+    let padded_data: Vec<u8> = data
+        .iter()
+        .copied()
+        .chain(iter::repeat(0).take(diff))
+        .collect();
 
     let mut wgpu_usage_flags = wgpu::BufferUsages::empty();
     wgpu_usage_flags.set(wgpu::BufferUsages::MAP_READ, usage & 1 != 0);
@@ -832,7 +905,7 @@ pub extern "C" fn create_texture(
     depth_or_layers: u32,
     usage: u32,
     name: *const c_char,
-    mips: u32
+    mips: u32,
 ) -> Box<wgpu::Texture> {
     let mut wgpu_usage_flags = wgpu::TextureUsages::empty();
 

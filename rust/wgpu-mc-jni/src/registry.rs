@@ -12,11 +12,11 @@ use jni::objects::{JClass, JString};
 use jni_fn::jni_fn;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
+use wgpu_mc::WmRenderer;
 use wgpu_mc::mc::block::BlockstateKey;
 use wgpu_mc::mc::resource::ResourcePath;
 use wgpu_mc::minecraft_assets::schemas::blockstates::multipart::StateValue;
 use wgpu_mc::render::pipeline::BLOCK_TEXTURES;
-use wgpu_mc::WmRenderer;
 
 #[derive(Clone, Debug)]
 struct BulkState {
@@ -26,7 +26,8 @@ struct BulkState {
 }
 
 static BULK_STATES: Lazy<RwLock<Vec<BulkState>>> = Lazy::new(|| RwLock::new(Vec::new()));
-static STATE_KEYS: Lazy<RwLock<HashMap<u32, BlockstateKey>>> = Lazy::new(|| RwLock::new(HashMap::new()));
+static STATE_KEYS: Lazy<RwLock<HashMap<u32, BlockstateKey>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 static AIR_GLOBAL_ID: OnceLock<u32> = OnceLock::new();
 
 pub fn state_key(global_id: u32) -> Option<BlockstateKey> {
@@ -124,14 +125,23 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
         .map(|(index, _, _)| index as u16)
         .unwrap_or(0);
 
-    let textures = wm.mc.texture_manager.textures.get().expect("textures not initialised");
+    let textures = wm
+        .mc
+        .texture_manager
+        .textures
+        .get()
+        .expect("textures not initialised");
     let atlas = textures.get(BLOCK_TEXTURES).unwrap();
     let mut keys = STATE_KEYS.write();
     keys.clear();
 
     for state in &states {
         let key_iter = parse_state_key(&state.state_key);
-        let Some((index, _)) = manager.blocks.get_full(&state.block_name).map(|(i, _, _)| (i, ())) else {
+        let Some((index, _)) = manager
+            .blocks
+            .get_full(&state.block_name)
+            .map(|(i, _, _)| (i, ()))
+        else {
             continue;
         };
 
@@ -165,5 +175,7 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
 
     drop(keys);
     drop(textures);
-    wm.mc.block_manager.store(std::sync::Arc::new(Some(std::sync::Arc::new(manager))));
+    wm.mc
+        .block_manager
+        .store(std::sync::Arc::new(Some(std::sync::Arc::new(manager))));
 }

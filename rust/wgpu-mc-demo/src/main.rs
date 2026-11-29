@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::executor::block_on;
-use parking_lot::Mutex;
 use indexmap::IndexMap;
-use wgpu_mc::mc::block::{BlockMeshVertex, BlockModelFace, BlockstateKey, ChunkBlockState, ModelMesh};
-use wgpu_mc::mc::chunk::{bake_section, BlockStateProvider, LightLevel, RenderLayer};
+use parking_lot::Mutex;
+use wgpu_mc::mc::block::{
+    BlockMeshVertex, BlockModelFace, BlockstateKey, ChunkBlockState, ModelMesh,
+};
+use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, RenderLayer, bake_section};
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
 use wgpu_mc::mc::{Block, BlockManager};
 use wgpu_mc::render::graph::{RenderGraph, ResourceBacking};
@@ -43,7 +45,10 @@ struct DemoSection;
 impl BlockStateProvider for DemoSection {
     fn get_state(&self, pos: glam::IVec3) -> ChunkBlockState {
         if (0..16).contains(&pos.x) && (0..16).contains(&pos.z) && pos.y == 0 {
-            ChunkBlockState::State(BlockstateKey { block: 0, augment: 0 })
+            ChunkBlockState::State(BlockstateKey {
+                block: 0,
+                augment: 0,
+            })
         } else {
             ChunkBlockState::Air
         }
@@ -76,12 +81,48 @@ fn demo_cube() -> ModelMesh {
     };
     let p = |x: f32, y: f32, z: f32| glam::vec3(x, y, z);
     ModelMesh {
-        south: vec![face(glam::vec3(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), p(1.0, 0.0, 1.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))],
-        north: vec![face(glam::vec3(0.0, 0.0, -1.0), p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0))],
-        east: vec![face(glam::vec3(1.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0), p(1.0, 1.0, 1.0), p(1.0, 1.0, 0.0))],
-        west: vec![face(glam::vec3(-1.0, 0.0, 0.0), p(0.0, 0.0, 0.0), p(0.0, 0.0, 1.0), p(0.0, 1.0, 1.0), p(0.0, 1.0, 0.0))],
-        up: vec![face(glam::vec3(0.0, 1.0, 0.0), p(0.0, 1.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))],
-        down: vec![face(glam::vec3(0.0, -1.0, 0.0), p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0), p(0.0, 0.0, 1.0))],
+        south: vec![face(
+            glam::vec3(0.0, 0.0, 1.0),
+            p(0.0, 0.0, 1.0),
+            p(1.0, 0.0, 1.0),
+            p(1.0, 1.0, 1.0),
+            p(0.0, 1.0, 1.0),
+        )],
+        north: vec![face(
+            glam::vec3(0.0, 0.0, -1.0),
+            p(0.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 1.0, 0.0),
+            p(0.0, 1.0, 0.0),
+        )],
+        east: vec![face(
+            glam::vec3(1.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 0.0, 1.0),
+            p(1.0, 1.0, 1.0),
+            p(1.0, 1.0, 0.0),
+        )],
+        west: vec![face(
+            glam::vec3(-1.0, 0.0, 0.0),
+            p(0.0, 0.0, 0.0),
+            p(0.0, 0.0, 1.0),
+            p(0.0, 1.0, 1.0),
+            p(0.0, 1.0, 0.0),
+        )],
+        up: vec![face(
+            glam::vec3(0.0, 1.0, 0.0),
+            p(0.0, 1.0, 0.0),
+            p(1.0, 1.0, 0.0),
+            p(1.0, 1.0, 1.0),
+            p(0.0, 1.0, 1.0),
+        )],
+        down: vec![face(
+            glam::vec3(0.0, -1.0, 0.0),
+            p(0.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 0.0, 1.0),
+            p(0.0, 0.0, 1.0),
+        )],
         any: vec![],
         cull: 0,
         layer: RenderLayer::Solid,
@@ -132,8 +173,8 @@ fn main() {
     let wm = WmRenderer::new(gpu, Arc::new(DemoResources));
     wm.init();
 
-    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("res/wgpu_mc/graph.yaml");
+    let manifest_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("res/wgpu_mc/graph.yaml");
     let manifest = std::fs::read_to_string(&manifest_path)
         .unwrap_or_else(|_| panic!("{} is missing", manifest_path.display()));
     let config: ShaderPackConfig =
@@ -141,11 +182,7 @@ fn main() {
 
     println!(
         "manifest pipelines: {:?}",
-        config
-            .pipelines
-            .pipelines
-            .keys()
-            .collect::<Vec<_>>()
+        config.pipelines.pipelines.keys().collect::<Vec<_>>()
     );
 
     let mut variants = IndexMap::new();
@@ -201,7 +238,9 @@ fn main() {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let depth_view = scene.depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = scene
+        .depth_texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut encoder = wm
         .gpu

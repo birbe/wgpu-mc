@@ -127,7 +127,10 @@ fn resolve_model(
     schema
 }
 
-fn get_sprite_uv(face: &schemas::models::ElementFace, block_textures: &TextureArray) -> Option<(UV, u16)> {
+fn get_sprite_uv(
+    face: &schemas::models::ElementFace,
+    block_textures: &TextureArray,
+) -> Option<(UV, u16)> {
     let uv = face.uv.unwrap_or([0.0, 0.0, 16.0, 16.0]).map(|x| x as u16);
     block_textures
         .get_sprite(&(&face.texture.0).into())
@@ -140,10 +143,7 @@ fn get_sprite_uv(face: &schemas::models::ElementFace, block_textures: &TextureAr
                 270 => ((uv[1], tw.0 - uv[0]), (uv[3], tw.0 - uv[2])),
                 _ => unreachable!(),
             };
-            (
-                ((uvs.0.0, uvs.0.1), (uvs.1.0, uvs.1.1)),
-                sprite.layer,
-            )
+            (((uvs.0.0, uvs.0.1), (uvs.1.0, uvs.1.1)), sprite.layer)
         })
 }
 

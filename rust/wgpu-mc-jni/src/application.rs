@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
-use futures::executor::block_on;
-use jni::{JavaVM, objects::JValue};
 use once_cell::sync::OnceCell;
-use parking_lot::lock_api::{Mutex, RwLock};
+use parking_lot::lock_api::Mutex;
 use wgpu_mc::{
     WmRenderer,
     wgpu::{
@@ -46,13 +44,7 @@ pub fn load_shaders(wm: &WmRenderer) {
         ResourceBacking::Buffer(mat4_model.clone(), BufferBindingType::Uniform),
     );
 
-    let render_graph = RenderGraph::new(
-        wm,
-        shader_pack,
-        render_resources,
-        None,
-        None,
-    );
+    let render_graph = RenderGraph::new(wm, shader_pack, render_resources, None, None);
 
     match RENDER_GRAPH.get() {
         None => {

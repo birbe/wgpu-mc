@@ -8,10 +8,9 @@
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::io::{Cursor, Read};
-use std::ops::Range;
 
-use wgpu_mc::wgpu::{self, util::DeviceExt};
 use wgpu_mc::WmRenderer;
+use wgpu_mc::wgpu;
 
 const PIPELINE_MAGIC: u32 = 0x504D5750; // "PWMP"
 const PASS_MAGIC: u32 = 0x53535750; // "PWSS"
@@ -163,8 +162,15 @@ pub struct RpPipeline {
 
 #[derive(Clone)]
 enum UniformValue {
-    Buffer { buffer: wgpu::Buffer, offset: u64, size: u64 },
-    Texture { view: wgpu::TextureView, sampler: wgpu::Sampler },
+    Buffer {
+        buffer: wgpu::Buffer,
+        offset: u64,
+        size: u64,
+    },
+    Texture {
+        view: wgpu::TextureView,
+        sampler: wgpu::Sampler,
+    },
 }
 
 pub struct RpRenderPass {
@@ -443,9 +449,12 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         // Leak the small attribute list; pipelines are cached for the process lifetime.
         layout.attributes = Box::leak(attrs.into_boxed_slice());
     }
-    let max_slot = vertex_layouts.iter().map(|(slot, _)| *slot).max().unwrap_or(0);
-    let mut slots: Vec<Option<wgpu::VertexBufferLayout>> =
-        (0..=max_slot).map(|_| None).collect();
+    let max_slot = vertex_layouts
+        .iter()
+        .map(|(slot, _)| *slot)
+        .max()
+        .unwrap_or(0);
+    let mut slots: Vec<Option<wgpu::VertexBufferLayout>> = (0..=max_slot).map(|_| None).collect();
     for (slot, layout) in vertex_layouts {
         slots[slot as usize] = Some(layout);
     }
@@ -528,10 +537,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     let mut uniform_map = std::collections::HashMap::new();
     for (index, name) in uniform_names.iter().enumerate() {
         match (&uniform_kinds[index], &bindings[index]) {
-            (
-                UniformKind::Sampler,
-                BindingKind::Texture { texture, sampler },
-            ) => {
+            (UniformKind::Sampler, BindingKind::Texture { texture, sampler }) => {
                 uniform_map.insert(format!("{name}_wm_texshim"), (0, *texture));
                 uniform_map.insert(format!("{name}_wm_sampler"), (0, *sampler));
             }
@@ -549,10 +555,12 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                 let Some(module) = decode_spirv(&bytes) else {
                     return std::ptr::null_mut();
                 };
-                wm.gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(&format!("{name} shader")),
-                    source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-                })
+                wm.gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(&format!("{name} shader")),
+                        source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+                    })
             }
             ShaderData::Glsl { source, directives } => {
                 let shimmed = match crate::shader_shim::shim_stage(
@@ -567,14 +575,16 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                         return std::ptr::null_mut();
                     }
                 };
-                wm.gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(&format!("{name} shader")),
-                    source: wgpu::ShaderSource::Glsl {
-                        shader: Cow::Owned(shimmed),
-                        stage: shader.stage,
-                        defines: &[],
-                    },
-                })
+                wm.gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(&format!("{name} shader")),
+                        source: wgpu::ShaderSource::Glsl {
+                            shader: Cow::Owned(shimmed),
+                            stage: shader.stage,
+                            defines: &[],
+                        },
+                    })
             }
         };
         shader_modules.push((shader.stage, shader.entry, module));
@@ -625,13 +635,13 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     }
     let topology = map_topology(read_u32(&mut c));
 
-    let bind_group_layout = wm
-        .gpu
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(&format!("{name} bind group layout")),
-            entries: &bgl_entries,
-        });
+    let bind_group_layout =
+        wm.gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(&format!("{name} bind group layout")),
+                entries: &bgl_entries,
+            });
     let layout = wm
         .gpu
         .device
@@ -658,11 +668,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         topology,
         strip_index_format: None,
         front_face: wgpu::FrontFace::Ccw,
-        cull_mode: if cull {
-            Some(wgpu::Face::Back)
-        } else {
-            None
-        },
+        cull_mode: if cull { Some(wgpu::Face::Back) } else { None },
         unclipped_depth: false,
         polygon_mode: polygon,
         conservative: false,
@@ -827,9 +833,15 @@ pub unsafe extern "C" fn rp_bind_pipeline(pass: *mut c_void, pipeline: *mut c_vo
     // The host owns the pipeline pointer and guarantees it outlives the pass.
     pass.pipeline = Some(pipeline as *const RpPipeline);
     let selected = if pass.has_depth {
-        pipeline.with_depth.as_ref().or(pipeline.without_depth.as_ref())
+        pipeline
+            .with_depth
+            .as_ref()
+            .or(pipeline.without_depth.as_ref())
     } else {
-        pipeline.without_depth.as_ref().or(pipeline.with_depth.as_ref())
+        pipeline
+            .without_depth
+            .as_ref()
+            .or(pipeline.with_depth.as_ref())
     };
     if let Some(selected) = selected {
         pass.pass.set_pipeline(selected);
@@ -975,14 +987,11 @@ fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
             _ => panic!("uniform {index} type mismatch for {}", pipeline.name),
         }
     }
-    let bind_group = wm
-        .gpu
-        .device
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&pipeline.name),
-            layout: &pipeline.bind_group_layout,
-            entries: &entries,
-        });
+    let bind_group = wm.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(&pipeline.name),
+        layout: &pipeline.bind_group_layout,
+        entries: &entries,
+    });
     pass.pass.set_bind_group(0, &bind_group, &[]);
     pass.bind_group = Some(bind_group);
     pass.dirty = false;

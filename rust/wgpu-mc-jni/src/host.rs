@@ -1,12 +1,12 @@
 //! Small host-side entry points that do not belong to the Renderpearl adapter.
 
 use jni::JNIEnv;
-use jni::objects::{JFloatArray, JClass, ReleaseMode};
+use jni::objects::{JClass, JFloatArray, ReleaseMode};
 use jni::sys::{jfloat, jint};
 use jni_fn::jni_fn;
 use wgpu_mc::render::graph::ResourceBacking;
 
-use crate::{RENDERER, RENDER_GRAPH};
+use crate::{RENDER_GRAPH, RENDERER};
 
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
 pub fn setMatrix(mut env: JNIEnv, _class: JClass, id: jint, float_array: JFloatArray) {

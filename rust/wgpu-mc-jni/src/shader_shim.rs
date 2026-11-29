@@ -13,9 +13,7 @@ use glsl::syntax::{ExternalDeclaration, Preprocessor, PreprocessorVersion, Shade
 use glsl::transpiler::glsl::show_translation_unit;
 use glsl::visitor::HostMut;
 
-use crate::preprocessing::{
-    shim_samplers, MatrixPatcher, RemovePointSize, UniformAnnotator,
-};
+use crate::preprocessing::{MatrixPatcher, RemovePointSize, UniformAnnotator, shim_samplers};
 
 /// Shim one stage. `uniform_map` maps shimmed GLSL uniform names to `(set, binding)`.
 pub fn shim_stage(
@@ -27,8 +25,8 @@ pub fn shim_stage(
     let source = format!("{directives}\n{source}");
     let preprocessed = cyntax::preprocess_str(&source, &[]);
 
-    let mut shader = ShaderStage::parse(preprocessed)
-        .map_err(|e| format!("GLSL parse failed: {e:?}"))?;
+    let mut shader =
+        ShaderStage::parse(preprocessed).map_err(|e| format!("GLSL parse failed: {e:?}"))?;
     match stage {
         naga::ShaderStage::Vertex => {
             shader.visit_mut(&mut MatrixPatcher);
@@ -48,7 +46,9 @@ pub fn shim_stage(
         uniform_sets: uniform_map.clone(),
         active: false,
     });
-    shader.visit_mut(&mut RemovePointSize { is_point_var: false });
+    shader.visit_mut(&mut RemovePointSize {
+        is_point_var: false,
+    });
 
     shader.0.0.insert(
         0,

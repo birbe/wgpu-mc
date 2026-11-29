@@ -1,32 +1,38 @@
-use crate::preprocessing;
 use glsl::parser::Parse;
-use glsl::syntax::{ArraySpecifier, ArraySpecifierDimension, ArrayedIdentifier, Block, CompoundStatement, Declaration, Expr, ExprStatement, ExternalDeclaration, FullySpecifiedType, FunIdentifier, FunctionDefinition, FunctionParameterDeclaration, FunctionParameterDeclarator, FunctionPrototype, Identifier, InitDeclaratorList, Initializer, LayoutQualifier, LayoutQualifierSpec, NonEmpty, Preprocessor, PreprocessorVersion, ShaderStage, SimpleStatement, SingleDeclaration, Statement, StorageQualifier, TranslationUnit, TypeName, TypeQualifier, TypeQualifierSpec, TypeSpecifier, TypeSpecifierNonArray};
+use glsl::syntax::{
+    ArraySpecifier, ArraySpecifierDimension, ArrayedIdentifier, Block, CompoundStatement,
+    Declaration, Expr, ExprStatement, ExternalDeclaration, FullySpecifiedType, FunIdentifier,
+    FunctionDefinition, FunctionParameterDeclaration, FunctionParameterDeclarator,
+    FunctionPrototype, Identifier, InitDeclaratorList, Initializer, LayoutQualifier,
+    LayoutQualifierSpec, NonEmpty, Preprocessor, PreprocessorVersion, ShaderStage, SimpleStatement,
+    SingleDeclaration, Statement, StorageQualifier, TranslationUnit, TypeName, TypeQualifier,
+    TypeQualifierSpec, TypeSpecifier, TypeSpecifierNonArray,
+};
 use glsl::transpiler::glsl::{show_expr, show_translation_unit};
 use glsl::visitor::{Host, HostMut, Visit, Visitor, VisitorMut};
+use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
-use once_cell::sync::Lazy;
 
 static OPENGL_TO_WGPU_MATRIX_AST: Lazy<Statement> = Lazy::new(|| {
-    Statement::Simple(Box::new(SimpleStatement::Expression(
-        Some(
-            Expr::parse(r#"gl_Position = mat4(
+    Statement::Simple(Box::new(SimpleStatement::Expression(Some(
+        Expr::parse(
+            r#"gl_Position = mat4(
     vec4(1.0, 0.0, 0.0, 0.0),
     vec4(0.0, -1.0, 0.0, 0.0),
     vec4(0.0, 0.0, 0.5, 0.0),
     vec4(0.0, 0.0, 0.5, 1.0)
 ) * gl_Position;
-"#).unwrap()
+"#,
         )
-    )))
+        .unwrap(),
+    ))))
 });
 
 static FORCE_WHITE: Lazy<Statement> = Lazy::new(|| {
-    Statement::Simple(Box::new(SimpleStatement::Expression(
-        Some(
-            Expr::parse(r#"fragColor = vec4(1.0, 1.0, 1.0, 1.0);"#).unwrap()
-        )
-    )))
+    Statement::Simple(Box::new(SimpleStatement::Expression(Some(
+        Expr::parse(r#"fragColor = vec4(1.0, 1.0, 1.0, 1.0);"#).unwrap(),
+    ))))
 });
 
 pub struct MatrixPatcher;
@@ -35,23 +41,26 @@ pub struct ForceWhite;
 impl VisitorMut for ForceWhite {
     fn visit_function_definition(&mut self, def: &mut FunctionDefinition) -> Visit {
         if def.prototype.name.0 == "main" {
-            def.statement.statement_list.insert(def.statement.statement_list.len(), FORCE_WHITE.clone());
+            def.statement
+                .statement_list
+                .insert(def.statement.statement_list.len(), FORCE_WHITE.clone());
         }
 
         Visit::Children
     }
-
 }
 
 impl VisitorMut for MatrixPatcher {
     fn visit_function_definition(&mut self, def: &mut FunctionDefinition) -> Visit {
         if def.prototype.name.0 == "main" {
-            def.statement.statement_list.insert(def.statement.statement_list.len(), OPENGL_TO_WGPU_MATRIX_AST.clone());
+            def.statement.statement_list.insert(
+                def.statement.statement_list.len(),
+                OPENGL_TO_WGPU_MATRIX_AST.clone(),
+            );
         }
 
         Visit::Children
     }
-
 }
 
 struct VersionFixer;
@@ -95,8 +104,7 @@ impl Visitor for SamplerFinder {
         match decl.name.as_ref() {
             None => Visit::Parent,
             Some(name) => {
-                self.names
-                    .insert(name.0.clone(), decl.ty.ty.ty.clone());
+                self.names.insert(name.0.clone(), decl.ty.ty.ty.clone());
 
                 Visit::Children
             }
@@ -497,9 +505,7 @@ impl VisitorMut for SamplerBufferRewriter<'_> {
             i.visit_mut(self);
 
             let name = match &i.head.name {
-                None => {
-                    return Visit::Parent
-                },
+                None => return Visit::Parent,
                 Some(name) => &name.0,
             };
 
@@ -667,7 +673,6 @@ impl VisitorMut for IncrementingUniformAnnotator {
         Visit::Children
     }
 }
-
 
 impl VisitorMut for UniformAnnotator {
     fn visit_block(&mut self, block: &mut Block) -> Visit {
@@ -917,7 +922,7 @@ pub fn apply_layouts(
 pub struct ProcessedShaderResult {
     pub frag: String,
     pub vert: String,
-    pub sampler_types: HashMap<String, TypeSpecifierNonArray>
+    pub sampler_types: HashMap<String, TypeSpecifierNonArray>,
 }
 
 /// There is a not entirely trivial amount of work done to convert shaders from Minecraft's source into something that wgpu is okay with;
@@ -1032,7 +1037,7 @@ pub fn process_shaders(
     ProcessedShaderResult {
         frag,
         vert,
-        sampler_types
+        sampler_types,
     }
 }
 

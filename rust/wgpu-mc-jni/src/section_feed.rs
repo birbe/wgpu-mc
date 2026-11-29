@@ -9,10 +9,10 @@ use std::slice;
 use glam::ivec3;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, ReleaseMode};
-use jni::sys::{jint, jsize};
+use jni::sys::jint;
 use jni_fn::jni_fn;
 use wgpu_mc::mc::block::{BlockstateKey, ChunkBlockState};
-use wgpu_mc::mc::chunk::{bake_section, BlockStateProvider, LightLevel};
+use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, bake_section};
 
 use crate::RENDERER;
 

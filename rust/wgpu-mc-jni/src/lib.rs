@@ -1,7 +1,7 @@
 #![feature(debug_closure_helpers)]
 #![feature(ptr_metadata)]
-pub extern crate wgpu_mc;
 extern crate core;
+pub extern crate wgpu_mc;
 
 use core::slice;
 use jni::objects::{
@@ -19,9 +19,9 @@ use wgpu_mc::wgpu;
 
 mod application;
 pub mod device;
+mod host;
 mod preprocessing;
 mod registry;
-mod host;
 mod rp;
 mod section_feed;
 mod shader_shim;
