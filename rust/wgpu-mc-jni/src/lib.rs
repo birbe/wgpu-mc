@@ -60,7 +60,9 @@ mod lighting;
 mod palette;
 mod pia;
 pub mod preprocessing;
+mod registry;
 mod renderer;
+mod section_feed;
 mod rp;
 mod settings;
 mod shader_shim;
@@ -239,26 +241,25 @@ impl ResourceProvider for MinecraftResourceManagerAdapter {
 
         let path = env.new_string(&id.0).unwrap();
 
-        let bytes: JByteArray = call_static_from_class_loader(
+        let result = call_static_from_class_loader(
             &mut env,
             "dev.birb.wgpu.rust.WgpuResourceProvider",
             "getResource",
             "(Ljava/lang/String;)[B",
             &[JValue::Object(&path.into())],
         )
-        .expect(&id.0)
-        .l()
-        .expect(&id.0)
-        .into();
+        .ok()?;
 
-        println!("we good?");
+        let object = result.l().ok()?;
+        if object.is_null() {
+            return None;
+        }
+        let bytes: JByteArray = object.into();
 
         let elements: AutoElements<jbyte> =
-            unsafe { env.get_array_elements(&bytes, ReleaseMode::NoCopyBack) }.unwrap();
+            unsafe { env.get_array_elements(&bytes, ReleaseMode::NoCopyBack) }.ok()?;
 
         let size = elements.len();
-        // let vec = elements.iter().map(|&x| x as u8).collect::<Vec<_>>();
-
         Some(Vec::from(unsafe {
             slice::from_raw_parts(elements.as_ptr() as *const u8, size)
         }))

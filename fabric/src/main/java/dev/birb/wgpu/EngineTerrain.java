@@ -1,6 +1,8 @@
 package dev.birb.wgpu;
 
+import dev.birb.wgpu.backend.WgpuDevice;
 import dev.birb.wgpu.backend.WgpuRenderPass;
+import net.minecraft.client.Minecraft;
 
 /**
  * Toggles between Minecraft's own terrain path and the wgpu-mc terrain path
@@ -29,6 +31,14 @@ public final class EngineTerrain {
         if (!enabled) {
             return;
         }
+
+        Minecraft minecraft = Minecraft.getInstance();
+        WgpuDevice device = WgpuDevice.getInstance();
+        if (device != null && minecraft.player != null) {
+            var chunk = minecraft.player.chunkPosition();
+            device.updateScene(chunk.x(), chunk.z(), minecraft.options.renderDistance().get());
+        }
+
         WgpuRenderPass pass = WgpuRenderPass.current();
         if (pass != null) {
             pass.renderEngine();

@@ -15,6 +15,8 @@ use wgpu_mc::mc::entity::{BundledEntityInstances, InstanceVertex};
 use wgpu_mc::texture::BindableTexture;
 
 use crate::RENDERER;
+use crate::RENDER_GRAPH;
+use wgpu_mc::render::graph::ResourceBacking;
 use crate::application::{SHOULD_STOP, load_shaders};
 
 pub static MATRICES: Lazy<Mutex<Matrices>> = Lazy::new(|| {
@@ -67,6 +69,26 @@ pub fn setMatrix(mut env: JNIEnv, _class: JClass, id: jint, float_array: JFloatA
             MATRICES.lock().terrain_transformation = slice_4x4;
         }
         _ => {}
+    }
+
+    upload_matrix(id, &slice_4x4);
+}
+
+fn upload_matrix(id: jint, matrix: &[[f32; 4]; 4]) {
+    let (Some(graph), Some(wm)) = (RENDER_GRAPH.get(), RENDERER.get()) else {
+        return;
+    };
+    let name = match id {
+        0 => "@mat4_perspective",
+        2 => "@mat4_view",
+        3 => "@mat4_model",
+        _ => return,
+    };
+    let graph = graph.lock();
+    if let Some(ResourceBacking::Buffer(buffer, _)) = graph.resources.get(name) {
+        wm.gpu
+            .queue
+            .write_buffer(buffer, 0, bytemuck::bytes_of(matrix));
     }
 }
 

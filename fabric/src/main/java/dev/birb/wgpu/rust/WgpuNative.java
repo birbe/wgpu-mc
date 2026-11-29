@@ -50,6 +50,10 @@ public class WgpuNative {
 
     public static native long create_device();
 
+    public static native void registerBlockStates(String payload);
+
+    public static native void bakeSectionSimple(int x, int y, int z, int[] palette, int[] indices, byte[] light);
+
 
 
 }

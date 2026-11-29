@@ -46,7 +46,6 @@ public class WgpuRenderPass implements RenderPassBackend {
         RpSpecWriter writer = new RpSpecWriter();
         writer.u32(MAGIC);
         writer.u16(VERSION);
-        writer.u16(0);
         writer.u32(descriptor.colorAttachments().size());
         for (RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment : descriptor.colorAttachments()) {
             if (attachment == null) {

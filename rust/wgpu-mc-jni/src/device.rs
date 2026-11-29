@@ -9,7 +9,7 @@ use glsl::syntax::{
 };
 use glsl::transpiler::glsl::show_translation_unit;
 use glsl::visitor::HostMut;
-use jni::objects::JClass;
+use jni::objects::{JClass, WeakRef};
 use jni::sys::jlong;
 use jni::{JNIEnv, JavaVM};
 use jni_fn::jni_fn;
@@ -70,7 +70,7 @@ pub unsafe extern "C" fn drop_surface(wm: &WmRenderer) {
 }
 
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn create_device(env: JNIEnv, _: JClass) -> jlong {
+pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
@@ -108,6 +108,20 @@ pub fn create_device(env: JNIEnv, _: JClass) -> jlong {
         device,
         queue,
     };
+
+    let wgpu_native_class = env.find_class("dev/birb/wgpu/rust/WgpuNative").unwrap();
+    let class_loader = env
+        .call_static_method(
+            wgpu_native_class,
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )
+        .unwrap()
+        .l()
+        .unwrap();
+    let class_loader = env.new_weak_ref(&class_loader).unwrap().unwrap();
+    let _ = crate::CLASSLOADER.set(class_loader);
 
     let resource_provider = Arc::new(MinecraftResourceManagerAdapter {
         jvm: env.get_java_vm().unwrap(),
@@ -1406,7 +1420,28 @@ pub extern "C" fn render_engine_into_pass(
         return;
     }
     let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
+    wm.submit_chunk_updates(scene);
     if let Some(graph) = crate::RENDER_GRAPH.get() {
         graph.lock().render_terrain_into_pass(pass, scene);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn set_scene_camera_pos(scene: *mut std::ffi::c_void, x: i32, z: i32) {
+    if scene.is_null() {
+        return;
+    }
+    let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
+    *scene.camera_section_pos.write() = glam::ivec2(x, z);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn reload_scene_storage(scene: *mut std::ffi::c_void, width: i32) {
+    if scene.is_null() {
+        return;
+    }
+    let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
+    let mut storage = scene.section_storage.write();
+    storage.clear();
+    storage.set_width(width);
 }

@@ -27,7 +27,6 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
         RpSpecWriter writer = new RpSpecWriter();
         writer.u32(MAGIC);
         writer.u16(VERSION);
-        writer.u16(0);
         writer.string(info.name());
 
         writer.u32(info.shaders().size());

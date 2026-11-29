@@ -35,19 +35,40 @@ import java.util.function.Supplier;
 
 public class WgpuDevice implements GpuDeviceBackend {
 
+    private static volatile WgpuDevice INSTANCE;
+
     private final MemorySegment wm;
     private MemorySegment scene = MemorySegment.NULL;
+    private int lastViewDistance = -1;
 
     public WgpuDevice(GpuDebugOptions debugOptions) {
+        INSTANCE = this;
         this.wm = MemorySegment.ofAddress(WgpuNative.create_device());
+        WgpuNative.registerBlockStates(dev.birb.wgpu.helper.RegistryCapture.payload());
+        WM.bake_registry(this.wm);
     }
 
     public MemorySegment getWm() {
         return wm;
     }
 
+    public static WgpuDevice getInstance() {
+        return INSTANCE;
+    }
+
     public MemorySegment getScene() {
         return scene;
+    }
+
+    public void updateScene(int chunkX, int chunkZ, int viewDistance) {
+        if (this.scene == null || this.scene.address() == 0L) {
+            return;
+        }
+        WM.set_scene_camera_pos(this.scene, chunkX, chunkZ);
+        if (viewDistance != this.lastViewDistance) {
+            WM.reload_scene_storage(this.scene, viewDistance);
+            this.lastViewDistance = viewDistance;
+        }
     }
 
     public void ensureScene(int width, int height) {
