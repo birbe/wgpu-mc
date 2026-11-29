@@ -197,7 +197,7 @@ impl Atlas {
             self.image.read().as_raw(),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(self.size as _),
+                bytes_per_row: Some((self.size * 4) as _),
                 rows_per_image: Some(self.size as _),
             },
             Extent3d {

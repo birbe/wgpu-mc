@@ -367,15 +367,21 @@ impl RenderGraph {
                         TypeResourceConfig::Blob { .. } => {}
                         TypeResourceConfig::Texture3d { .. } => {}
                         TypeResourceConfig::Texture2d { src } => {
-                            let bytes = wm
+                            let Some(bytes) = wm
                                 .mc
                                 .resource_provider
                                 .get_bytes(&ResourcePath::from(&src[..]))
-                                .unwrap();
+                            else {
+                                log::warn!("missing graph texture resource {src}");
+                                continue;
+                            };
 
-                            let tav =
+                            let Ok(tav) =
                                 TextureAndView::from_image_file_bytes(&wm.gpu, &bytes, resource_id)
-                                    .unwrap();
+                            else {
+                                log::warn!("failed to decode graph texture resource {src}");
+                                continue;
+                            };
 
                             resources.insert(
                                 resource_id.clone(),
