@@ -35,9 +35,17 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
             writer.u32(shader.module().type() == ShaderType.VERTEX ? 0 : 1);
             writer.string(shader.entryPoint());
             ByteBuffer spv = shader.module().spv();
-            byte[] bytes = new byte[spv.remaining()];
-            spv.duplicate().get(bytes);
-            writer.bytes(bytes);
+            ShaderSourceCache.Entry glsl = ShaderSourceCache.get(spv);
+            if (glsl != null) {
+                writer.u8(1);
+                writer.string(glsl.source());
+                writer.string(glsl.directives());
+            } else {
+                writer.u8(0);
+                byte[] bytes = new byte[spv.remaining()];
+                spv.duplicate().get(bytes);
+                writer.bytes(bytes);
+            }
         }
 
         writer.u32(info.vertexBuffers().size());
@@ -57,6 +65,7 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
 
         writer.u32(info.uniforms().size());
         for (var uniform : info.uniforms()) {
+            writer.string(uniform.name());
             writer.u32(switch (uniform.type()) {
                 case UNIFORM_BUFFER -> 0;
                 case TEXEL_BUFFER -> 1;

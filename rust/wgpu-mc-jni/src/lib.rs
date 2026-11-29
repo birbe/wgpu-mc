@@ -63,6 +63,7 @@ pub mod preprocessing;
 mod renderer;
 mod rp;
 mod settings;
+mod shader_shim;
 
 #[derive(Debug)]
 struct MinecraftRenderState {

@@ -350,6 +350,17 @@ fn decode_spirv(bytes: &[u8]) -> Option<naga::Module> {
     }
 }
 
+enum ShaderData {
+    SpirV(Vec<u8>),
+    Glsl { source: String, directives: String },
+}
+
+struct ShaderSpec {
+    stage: naga::ShaderStage,
+    entry: String,
+    data: ShaderData,
+}
+
 /// Compile a Renderpearl pipeline description.
 ///
 /// Returns a null pointer if the shaders cannot be compiled; the host treats that as
@@ -367,7 +378,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     let name = read_string(&mut c);
 
     let shader_count = read_u32(&mut c);
-    let mut shader_modules: Vec<(naga::ShaderStage, String, wgpu::ShaderModule)> = Vec::new();
+    let mut shader_specs: Vec<ShaderSpec> = Vec::with_capacity(shader_count as usize);
     for _ in 0..shader_count {
         let stage = match read_u32(&mut c) {
             0 => naga::ShaderStage::Vertex,
@@ -375,15 +386,16 @@ pub unsafe extern "C" fn rp_compile_pipeline(
             other => panic!("unsupported shader stage {other}"),
         };
         let entry = read_string(&mut c);
-        let bytes = read_bytes(&mut c);
-        let Some(module) = decode_spirv(&bytes) else {
-            return std::ptr::null_mut();
+        let kind = read_u8(&mut c);
+        let data = if kind == 1 {
+            ShaderData::Glsl {
+                source: read_string(&mut c),
+                directives: read_string(&mut c),
+            }
+        } else {
+            ShaderData::SpirV(read_bytes(&mut c))
         };
-        let shader = wm.gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&format!("{name} shader")),
-            source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-        });
-        shader_modules.push((stage, entry, shader));
+        shader_specs.push(ShaderSpec { stage, entry, data });
     }
 
     let vbo_count = read_u32(&mut c);
@@ -439,11 +451,13 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     }
 
     let uniform_count = read_u32(&mut c);
+    let mut uniform_names = Vec::with_capacity(uniform_count as usize);
     let mut uniform_kinds = Vec::with_capacity(uniform_count as usize);
     let mut bgl_entries = Vec::new();
     let mut bindings = Vec::with_capacity(uniform_count as usize);
     let mut next_binding = 0u32;
     for _ in 0..uniform_count {
+        uniform_names.push(read_string(&mut c));
         let kind = match read_u32(&mut c) {
             0 => UniformKind::Uniform,
             1 => UniformKind::TexelBuffer,
@@ -509,6 +523,61 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                 next_binding += 2;
             }
         }
+    }
+
+    let mut uniform_map = std::collections::HashMap::new();
+    for (index, name) in uniform_names.iter().enumerate() {
+        match (&uniform_kinds[index], &bindings[index]) {
+            (
+                UniformKind::Sampler,
+                BindingKind::Texture { texture, sampler },
+            ) => {
+                uniform_map.insert(format!("{name}_wm_texshim"), (0, *texture));
+                uniform_map.insert(format!("{name}_wm_sampler"), (0, *sampler));
+            }
+            (_, BindingKind::Buffer { binding }) => {
+                uniform_map.insert(name.clone(), (0, *binding));
+            }
+            _ => {}
+        }
+    }
+
+    let mut shader_modules: Vec<(naga::ShaderStage, String, wgpu::ShaderModule)> = Vec::new();
+    for shader in shader_specs {
+        let module = match shader.data {
+            ShaderData::SpirV(bytes) => {
+                let Some(module) = decode_spirv(&bytes) else {
+                    return std::ptr::null_mut();
+                };
+                wm.gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&format!("{name} shader")),
+                    source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+                })
+            }
+            ShaderData::Glsl { source, directives } => {
+                let shimmed = match crate::shader_shim::shim_stage(
+                    &source,
+                    &directives,
+                    shader.stage,
+                    &uniform_map,
+                ) {
+                    Ok(shimmed) => shimmed,
+                    Err(error) => {
+                        log::error!("failed to shim shader for {name}: {error}");
+                        return std::ptr::null_mut();
+                    }
+                };
+                wm.gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&format!("{name} shader")),
+                    source: wgpu::ShaderSource::Glsl {
+                        shader: Cow::Owned(shimmed),
+                        stage: shader.stage,
+                        defines: &[],
+                    },
+                })
+            }
+        };
+        shader_modules.push((shader.stage, shader.entry, module));
     }
 
     let push_size = read_u32(&mut c);
