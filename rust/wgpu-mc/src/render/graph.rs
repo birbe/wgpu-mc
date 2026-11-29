@@ -440,10 +440,19 @@ impl RenderGraph {
     /// This is the integration step A hook: Minecraft owns the pass/attachments,
     /// while wgpu-mc owns the terrain pipeline, meshes, and draw list.
     pub fn render_terrain_into_pass(&self, pass: &mut wgpu::RenderPass, scene: &Scene) {
-        let Some(bound_pipeline) = self.pipelines.get("terrain") else {
+        self.render_terrain_into_pass_named(pass, scene, "terrain");
+    }
+
+    pub fn render_terrain_into_pass_named(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        scene: &Scene,
+        pipeline_name: &str,
+    ) {
+        let Some(bound_pipeline) = self.pipelines.get(pipeline_name) else {
             return;
         };
-        let Some(pipeline_config) = self.config.pipelines.pipelines.get("terrain") else {
+        let Some(pipeline_config) = self.config.pipelines.pipelines.get(pipeline_name) else {
             return;
         };
 

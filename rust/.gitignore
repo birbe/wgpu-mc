@@ -4,3 +4,4 @@
 ./\.DS_Store
 /wgpu-mc-jni/shader/**
 bindings.h
+terrain_viewer.png

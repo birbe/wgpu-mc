@@ -3654,12 +3654,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "cyntax",
  "env_logger",
  "fs_extra",
  "futures",
  "glam",
- "glsl",
+ "image",
  "indexmap",
  "log",
  "parking_lot",

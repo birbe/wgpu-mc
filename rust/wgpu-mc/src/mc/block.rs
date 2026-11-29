@@ -240,11 +240,8 @@ impl ModelMesh {
                         .collect();
 
                     if !unallocated_textures.is_empty() {
-                        block_textures.allocate(
-                            unallocated_textures
-                                .iter()
-                                .map(|(path, data)| (path, data)),
-                        );
+                        block_textures
+                            .allocate(unallocated_textures.iter().map(|(path, data)| (path, data)));
                     }
                 };
 

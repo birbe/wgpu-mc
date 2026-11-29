@@ -256,9 +256,10 @@ It remains unmerged and is not wired into `Scene` or the Java bridge.
   meshing reads it without a lock.
 - `WmArena` was deleted.
 - Atlas code was deleted; `TextureArray` is in use with fixed 64px layers.
-- The demo crate is now an offscreen engine smoke test: it initialises the engine,
-  builds a synthetic block model + section, bakes it, drains the chunk queue, and
-  clears an offscreen target. It supports llvmpipe and does not need Minecraft.
+- The demo crate is now a standalone offscreen terrain viewer: it builds synthetic
+  block materials and a 16x16 heightmap, bakes the section with the CPU mesher,
+  renders it through the real terrain graph, and writes `terrain_viewer.png`.
+  It runs on llvmpipe and Venus (Venus aborts during teardown, after writing the frame).
 - Terrain vertices use the explicit 16-byte struct above.
 
 ## Open decisions
