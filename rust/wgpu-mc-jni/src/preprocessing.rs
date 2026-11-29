@@ -683,12 +683,13 @@ impl VisitorMut for UniformAnnotator {
         self.active = false;
 
         if self.uniform_found {
-            self.uniform_binding = Some(
-                self.uniform_sets
-                    .get(&block.name.0)
-                    .copied()
-                    .expect(&block.name.0),
-            );
+            self.uniform_binding = match self.uniform_sets.get(&block.name.0).copied() {
+                Some(binding) => Some(binding),
+                None => {
+                    log::warn!("uniform block {} has no backend binding", block.name.0);
+                    None
+                }
+            };
         }
 
         Visit::Children
@@ -705,12 +706,14 @@ impl VisitorMut for UniformAnnotator {
         self.active = false;
 
         if self.uniform_found {
-            self.uniform_binding = Some(
-                self.uniform_sets
-                    .get(&single_decl.name.as_ref().unwrap().0)
-                    .copied()
-                    .expect(&single_decl.name.as_ref().unwrap().0),
-            );
+            let name = single_decl.name.as_ref().unwrap().0.clone();
+            self.uniform_binding = match self.uniform_sets.get(&name).copied() {
+                Some(binding) => Some(binding),
+                None => {
+                    log::warn!("uniform {} has no backend binding", name);
+                    None
+                }
+            };
         }
 
         Visit::Children
