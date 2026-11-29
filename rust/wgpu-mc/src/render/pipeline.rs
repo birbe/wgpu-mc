@@ -2,83 +2,76 @@ use wgpu::{BindGroupLayout, SamplerBindingType};
 
 use std::collections::HashMap;
 
-pub const BLOCK_ATLAS: &str = "wgpu_mc:atlases/block";
-pub const ENTITY_ATLAS: &str = "wgpu_mc:atlases/entity";
+pub const BLOCK_TEXTURES: &str = "wgpu_mc:textures/block";
+pub const ENTITY_TEXTURES: &str = "wgpu_mc:textures/entity";
 
-#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
-    pub position: [f32; 3],
+    /// Section-local position in 1/16 block units.
+    pub position: [u8; 3],
+    /// Low 3 bits are the 256 flags; bits 3..6 are the normal code.
+    pub normal_flags: u8,
     pub uv: [u16; 2],
-    pub normal: [f32; 3],
-    pub color: u32,
-    pub uv_offset: u32,
-    pub lightmap_coords: u8,
+    pub sprite_layer: u16,
+    /// Packed sky/block light nibbles.
+    pub light: u8,
     pub ao: u8,
+    pub color: [u8; 3],
+    pub padding: u8,
 }
 
 impl Vertex {
     pub const VERTEX_LENGTH: usize = 16;
 
-    pub fn compressed(self) -> [u8; Self::VERTEX_LENGTH] {
-        // XYZ: 4 bytes (1 for each axis)
-        // Normal: 3 bits
-        // Color: 3 bytes
-        // UV: 4 bytes
-        // Animated UV index: 10 bits
-        // XYZ add one flag: 3 bits
-        // Block light nibble: 1 byte (4 bits for block, 4 bits for sky)
-
-        // Total: 101 bits (13 bytes)
-        let mut array = [0; Self::VERTEX_LENGTH];
-
-        let x = self.position[0] * 16.0;
-        let y = self.position[1] * 16.0;
-        let z = self.position[2] * 16.0;
-
-        let x = x as u16;
-        let y = y as u16;
-        let z = z as u16;
-
-        let x_byte = x as u8;
-        let y_byte = y as u8;
-        let z_byte = z as u8;
-
-        let flag_byte = ((x == 256) as u8) | (((y == 256) as u8) << 1) | (((z == 256) as u8) << 2);
-
-        //position
-        array[0] = x_byte;
-        array[1] = y_byte;
-        array[2] = z_byte;
-
-        //color
-        array[3] = (self.color & 0xff) as u8;
-        array[4] = ((self.color >> 8) & 0xff) as u8;
-        array[5] = ((self.color >> 16) & 0xff) as u8;
-
-        //U
-        array[6] = self.uv[0].to_le_bytes()[0];
-        array[7] = self.uv[0].to_le_bytes()[1];
-        //V
-        array[8] = self.uv[1].to_le_bytes()[0];
-        array[9] = self.uv[1].to_le_bytes()[1];
-
-        let normal_bits: u8 = match self.normal {
-            [-1.0, 0.0, 0.0] => 0b00000100,
-            [1.0, 0.0, 0.0] => 0b00000000,
-            [0.0, 1.0, 0.0] => 0b00000001,
-            [0.0, -1.0, 0.0] => 0b00000101,
-            [0.0, 0.0, 1.0] => 0b00000010,
-            [0.0, 0.0, -1.0] => 0b00000110,
-            _ => unreachable!("Invalid vertex normal"),
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        position: [f32; 3],
+        uv: [u16; 2],
+        normal: [f32; 3],
+        color: u32,
+        sprite_layer: u32,
+        light: u8,
+        ao: u8,
+    ) -> Self {
+        let scaled = [
+            (position[0] * 16.0) as u16,
+            (position[1] * 16.0) as u16,
+            (position[2] * 16.0) as u16,
+        ];
+        let flags = ((scaled[0] == 256) as u8)
+            | (((scaled[1] == 256) as u8) << 1)
+            | (((scaled[2] == 256) as u8) << 2);
+        let normal_bits = match normal {
+            [-1.0, 0.0, 0.0] => 1u8,
+            [1.0, 0.0, 0.0] => 2u8,
+            [0.0, 1.0, 0.0] => 3u8,
+            [0.0, -1.0, 0.0] => 4u8,
+            [0.0, 0.0, 1.0] => 5u8,
+            [0.0, 0.0, -1.0] => 6u8,
+            _ => 0u8,
         };
 
-        //UV index and normal
-        array[10] = self.uv_offset as u8;
-        array[11] = (((self.uv_offset >> 8) as u8) & 0b11) | (normal_bits << 2) | (flag_byte << 5);
-        array[12] = self.lightmap_coords;
-        array[13] = self.ao;
+        Self {
+            position: [scaled[0] as u8, scaled[1] as u8, scaled[2] as u8],
+            normal_flags: flags | (normal_bits << 3),
+            uv,
+            sprite_layer: sprite_layer as u16,
+            light,
+            ao,
+            color: [
+                (color & 0xff) as u8,
+                ((color >> 8) & 0xff) as u8,
+                ((color >> 16) & 0xff) as u8,
+            ],
+            padding: 0,
+        }
+    }
 
-        array
+    pub fn bytes(self) -> [u8; Self::VERTEX_LENGTH] {
+        let mut bytes = [0u8; Self::VERTEX_LENGTH];
+        bytes.copy_from_slice(bytemuck::bytes_of(&self));
+        bytes
     }
 }
 

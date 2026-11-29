@@ -17,7 +17,7 @@ use crate::mc::chunk::RenderLayer;
 use crate::mc::entity::InstanceVertex;
 use crate::mc::resource::ResourcePath;
 use crate::render::entity::EntityVertex;
-use crate::render::pipeline::{BLOCK_ATLAS, QuadVertex};
+use crate::render::pipeline::{BLOCK_TEXTURES, QuadVertex};
 use crate::render::shader::WgslShader;
 use crate::render::shaderpack::{
     BindGroupDef, LonghandResourceConfig, PipelineConfig, ShaderPackConfig,
@@ -25,16 +25,14 @@ use crate::render::shaderpack::{
 };
 use crate::render::sky::{SkyVertex, SunMoonVertex};
 use crate::texture::TextureAndView;
-use crate::util::WmArena;
 
 pub trait Geometry: Send + Sync {
-    fn render<'graph: 'pass + 'arena, 'pass, 'arena: 'pass>(
+    fn render<'graph: 'pass, 'pass>(
         &mut self,
         wm: &WmRenderer,
         render_graph: &'graph RenderGraph,
         bound_pipeline: &'graph BoundPipeline,
         render_pass: &mut wgpu::RenderPass<'pass>,
-        arena: &WmArena<'arena>,
     );
 }
 
@@ -70,12 +68,12 @@ impl ResourceBacking {
                 },
                 count: None,
             },
-            ResourceBacking::Texture2D(_) => wgpu::BindGroupLayoutEntry {
+            ResourceBacking::Texture2D(texture) => wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: texture.view_dimension,
                     multisampled: false,
                 },
                 count: None,
@@ -83,7 +81,7 @@ impl ResourceBacking {
             ResourceBacking::Sampler(_) => wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(SamplerBindingType::NonFiltering),
+                ty: wgpu::BindingType::Sampler(SamplerBindingType::Filtering),
                 count: None,
             },
         }
@@ -125,6 +123,7 @@ pub struct BoundPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub bind_groups: Vec<(u32, WmBindGroup)>,
     pub config: PipelineConfig,
+    _bind_group_layouts: Vec<wgpu::BindGroupLayout>,
 }
 
 #[derive(Debug)]
@@ -143,31 +142,34 @@ impl RenderGraph {
     ) {
         self.pipelines.clear();
 
-        let arena = WmArena::new(1024);
-
         for (pipeline_name, pipeline_config) in &self.config.pipelines.pipelines {
+            let mut owned_bind_group_layouts: Vec<wgpu::BindGroupLayout> = Vec::new();
+            for (_slot, def) in &pipeline_config.bind_groups {
+                if let BindGroupDef::Entries(entries) = def {
+                    let layout_entries = entries
+                        .iter()
+                        .map(|(index, resource_id)| {
+                            let resource = self.resources.get(resource_id).unwrap();
+                            resource.get_bind_group_layout_entry(*index as u32)
+                        })
+                        .collect::<Vec<wgpu::BindGroupLayoutEntry>>();
+                    owned_bind_group_layouts.push(wm.gpu.device.create_bind_group_layout(
+                        &wgpu::BindGroupLayoutDescriptor {
+                            label: None,
+                            entries: &layout_entries,
+                        },
+                    ));
+                }
+            }
+
+            let mut owned_layouts_iter = owned_bind_group_layouts.iter();
             let bind_group_layouts = pipeline_config
                 .bind_groups
                 .iter()
                 .map(|(_slot, def)| match def {
-                    BindGroupDef::Entries(entries) => {
-                        let layout_entries = entries
-                            .iter()
-                            .map(|(index, resource_id)| {
-                                let resource = self.resources.get(resource_id).unwrap();
-                                resource.get_bind_group_layout_entry(*index as u32)
-                            })
-                            .collect::<Vec<wgpu::BindGroupLayoutEntry>>();
-
-                        &*arena.alloc(wm.gpu.device.create_bind_group_layout(
-                            &wgpu::BindGroupLayoutDescriptor {
-                                label: None,
-                                entries: &layout_entries,
-                            },
-                        ))
-                    }
+                    BindGroupDef::Entries(_) => Some(owned_layouts_iter.next().unwrap()),
                     BindGroupDef::Resource(resource) => {
-                        match (&resource[..], &custom_bind_groups) {
+                        Some(match (&resource[..], &custom_bind_groups) {
                             ("@bg_ssbo_chunks", _) => wm.bind_group_layouts.get("ssbo").unwrap(),
                             ("@bg_entity", _) => wm.bind_group_layouts.get("entity").unwrap(),
                             (_, Some(custom)) => {
@@ -178,10 +180,9 @@ impl RenderGraph {
                                 }
                             }
                             (_, None) => unimplemented!(),
-                        }
+                        })
                     }
                 })
-                .map(Option::from)
                 .collect::<Vec<Option<&wgpu::BindGroupLayout>>>();
 
             let wm_bind_groups = pipeline_config
@@ -346,6 +347,7 @@ impl RenderGraph {
                     pipeline: render_pipeline,
                     bind_groups: wm_bind_groups,
                     config: pipeline_config.clone(),
+                    _bind_group_layouts: owned_bind_group_layouts,
                 },
             );
         }
@@ -408,14 +410,14 @@ impl RenderGraph {
             resources,
         };
 
-        let atlases = wm.mc.texture_manager.atlases.read();
+        let textures = wm.mc.texture_manager.textures.read();
 
-        let block_atlas = atlases.get(BLOCK_ATLAS).unwrap();
+        let block_textures = textures.get(BLOCK_TEXTURES).unwrap();
 
         graph.resources.extend([
             (
-                "@texture_block_atlas".into(),
-                ResourceBacking::Texture2D(block_atlas.texture.clone()),
+                "@texture_block_array".into(),
+                ResourceBacking::Texture2D(block_textures.texture.clone()),
             ),
             (
                 "@sampler".into(),
@@ -497,12 +499,49 @@ impl RenderGraph {
         geometry: &mut HashMap<String, Box<dyn Geometry>>,
         frustum: &Frustum<f32>,
     ) {
-        let arena = WmArena::new(4096);
-
         let mut should_clear_depth = true;
 
         for (pipeline_name, bound_pipeline) in &self.pipelines {
             let pipeline_config = self.config.pipelines.pipelines.get(pipeline_name).unwrap();
+
+            let depth_view = pipeline_config.depth.as_ref().and_then(|depth_texture| {
+                if depth_texture == "@texture_depth" {
+                    Some(scene.depth_texture.read().create_view(
+                        &wgpu::TextureViewDescriptor {
+                            label: None,
+                            format: Some(wgpu::TextureFormat::Depth32Float),
+                            dimension: Some(wgpu::TextureViewDimension::D2),
+                            usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+                            aspect: Default::default(),
+                            base_mip_level: 0,
+                            mip_level_count: None,
+                            base_array_layer: 0,
+                            array_layer_count: None,
+                        },
+                    ))
+                } else {
+                    match self.resources.get(depth_texture) {
+                        Some(ResourceBacking::Texture2D(view)) => Some(view.view.clone()),
+                        _ => unimplemented!("Unknown depth target {}", depth_texture),
+                    }
+                }
+            });
+            let will_clear_depth = should_clear_depth;
+            should_clear_depth = false;
+            let depth_attachment = depth_view
+                .as_ref()
+                .map(|depth_view| RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(Operations {
+                        load: if will_clear_depth {
+                            LoadOp::Clear(1.0)
+                        } else {
+                            LoadOp::Load
+                        },
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                });
 
             let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: None,
@@ -535,44 +574,7 @@ impl RenderGraph {
                         })
                     })
                     .collect::<Vec<_>>(),
-                depth_stencil_attachment: pipeline_config.depth.as_ref().map(|depth_texture| {
-                    let will_clear_depth = should_clear_depth;
-                    should_clear_depth = false;
-
-                    let depth_view = if depth_texture == "@texture_depth" {
-                        arena.alloc(scene.depth_texture.read().create_view(
-                            &wgpu::TextureViewDescriptor {
-                                label: None,
-                                format: Some(wgpu::TextureFormat::Depth32Float),
-                                dimension: Some(wgpu::TextureViewDimension::D2),
-                                usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
-                                aspect: Default::default(),
-                                base_mip_level: 0,
-                                mip_level_count: None,
-                                base_array_layer: 0,
-                                array_layer_count: None,
-                            },
-                        ))
-                    } else {
-                        match self.resources.get(depth_texture) {
-                            Some(ResourceBacking::Texture2D(view)) => &view.view,
-                            _ => unimplemented!("Unknown depth target {}", depth_texture),
-                        }
-                    };
-
-                    RenderPassDepthStencilAttachment {
-                        view: depth_view,
-                        depth_ops: Some(Operations {
-                            load: if will_clear_depth {
-                                LoadOp::Clear(1.0)
-                            } else {
-                                LoadOp::Load
-                            },
-                            store: StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }
-                }),
+                depth_stencil_attachment: depth_attachment,
                 multiview_mask: None,
             });
 
@@ -822,7 +824,7 @@ impl RenderGraph {
                 _ => match geometry.get_mut(&pipeline_config.geometry) {
                     None => unimplemented!("Unknown geometry {}", &pipeline_config.geometry),
                     Some(geometry) => {
-                        geometry.render(wm, self, bound_pipeline, &mut render_pass, &arena);
+                        geometry.render(wm, self, bound_pipeline, &mut render_pass);
                     }
                 },
             }

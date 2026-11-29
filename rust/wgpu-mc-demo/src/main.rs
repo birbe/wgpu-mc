@@ -1,128 +1,144 @@
-use codespan_reporting::files::SimpleFiles;
-use glsl::parser::Parse;
-use glsl::syntax::{BinaryOp, Block, Declaration, Expr, ExternalDeclaration, FunIdentifier, LayoutQualifierSpec, Preprocessor, PreprocessorPragma, PreprocessorVersion, ShaderStage, SingleDeclaration, StorageQualifier, TranslationUnit, TypeQualifier, TypeQualifierSpec, TypeSpecifierNonArray};
-use glsl::transpiler::glsl::{show_expr, show_translation_unit};
-use glsl::visitor::{HostMut, Visit, VisitorMut};
-use std::collections::HashMap;
-use std::fmt::Write;
-use std::str::FromStr;
-use wgpu_mc_jni::preprocessing;
-use wgpu_mc_jni::preprocessing::{IncrementingAnnotator, OrphanDestroyer, RemovePointSize, RewriteFetches, SamplerBufferRewriter, UniformAnnotator, shim_samplers, MatrixPatcher, process_shaders, apply_layouts, InAnnotator, IncrementingUniformAnnotator};
+//! Offscreen smoke test for the wgpu-mc engine.
+//!
+//! This intentionally does not launch Minecraft. It creates a headless wgpu device,
+//! initialises the engine, parses a shader pack, creates a scene, and clears an
+//! offscreen target. The next steps will add synthetic block models, a section bake,
+//! and a real terrain draw.
+
+use std::sync::Arc;
+
+use futures::executor::block_on;
+use parking_lot::Mutex;
+use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
+use wgpu_mc::render::shaderpack::ShaderPackConfig;
+use wgpu_mc::wgpu;
+use wgpu_mc::{Gpu, WmRenderer};
+
+struct DemoResources;
+
+impl ResourceProvider for DemoResources {
+    fn get_bytes(&self, id: &ResourcePath) -> Option<Vec<u8>> {
+        let path = id.0.replacen("wgpu_mc:", "res/wgpu_mc/", 1);
+        std::fs::read(path).ok()
+    }
+}
+
 fn main() {
-    let mut uniform_locations = HashMap::new();
+    env_logger::init();
 
-    // let vert_source = include_str!("097_sodium_gbuffers_textured_lit.vsh");
-    // let frag_source = include_str!("097_sodium_gbuffers_textured_lit.fsh");
-
-    let vert_source = "";
-    let frag_source = "";
-
-    let preprocessed_vert = cyntax::preprocess_str(&vert_source, &[]);
-    let preprocessed_frag = cyntax::preprocess_str(&frag_source, &[]);
-
-    let mut vert_stage = ShaderStage::parse(preprocessed_vert).unwrap();
-    let mut frag_stage = ShaderStage::parse(preprocessed_frag).unwrap();
-
-    vert_stage.visit_mut(&mut MatrixPatcher);
-    // frag_stage_ast.visit_mut(&mut ForceWhite);
-
-    let mut sampler_types = HashMap::new();
-
-    //Split the samplers, as well as do some other pre-processing
-    sampler_types.extend(shim_samplers(&mut vert_stage, true));
-    sampler_types.extend(shim_samplers(&mut frag_stage, false));
-
-    //Apply the set and binding layouts to the uniforms
-    let mut out_annotator = IncrementingAnnotator {
-        offset: 0,
-        target: StorageQualifier::Out,
-        found: false,
-        insert_location: None,
-        map: HashMap::new(),
-    };
-
-    let mut uniform_annotator = IncrementingUniformAnnotator {
-        uniform_found: false,
-        accum: 0,
-        uniform_binding: None,
-        uniform_sets: uniform_locations.clone(),
-        active: false,
-    };
-
-    let mut vsh_in_annotator = IncrementingAnnotator {
-        offset: 0,
-        target: StorageQualifier::In,
-        insert_location: None,
-        map: HashMap::new(),
-        found: false,
-    };
-
-    vert_stage.visit_mut(&mut out_annotator);
-    vert_stage.visit_mut(&mut vsh_in_annotator);
-    vert_stage.visit_mut(&mut uniform_annotator);
-    // dbg!(&uniform_annotator.uniform_sets);
-
-    let mut in_annotator = InAnnotator {
-        in_found: false,
-        insert_location: None,
-        map: out_annotator.map,
-    };
-
-    let mut rewriter = SamplerBufferRewriter {
-        is_sampler_buffer: false,
-        buffers: vec![],
-        uniform_sets: &uniform_locations,
-    };
-
-    vert_stage.visit_mut(&mut rewriter);
-    vert_stage.visit_mut(&mut RewriteFetches {
-        buffers: &rewriter.buffers,
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::default(),
+        memory_budget_thresholds: Default::default(),
+        backend_options: Default::default(),
+        display: None,
     });
 
-    uniform_annotator.uniform_found = false;
-    uniform_annotator.uniform_binding = None;
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: Default::default(),
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .expect("no wgpu adapter");
 
-    frag_stage.visit_mut(&mut in_annotator);
-    frag_stage.visit_mut(&mut uniform_annotator);
+    let info = adapter.get_info();
+    println!("adapter: {} ({:?})", info.name, info.backend);
 
-    frag_stage.visit_mut(&mut rewriter);
-    frag_stage.visit_mut(&mut RewriteFetches {
-        buffers: &rewriter.buffers,
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("wgpu-mc smoke test"),
+        required_features: wgpu::Features::empty(),
+        required_limits: adapter.limits(),
+        experimental_features: Default::default(),
+        memory_hints: Default::default(),
+        trace: Default::default(),
+    }))
+    .expect("failed to create device");
+
+    let gpu = Arc::new(Gpu {
+        instance,
+        adapter,
+        surface: Mutex::new(None),
+        device,
+        queue,
     });
 
-    vert_stage.0.0.insert(
-        0,
-        ExternalDeclaration::Preprocessor(Preprocessor::Version(PreprocessorVersion {
-            version: 440,
-            profile: None,
-        })),
+    let wm = WmRenderer::new(gpu, Arc::new(DemoResources));
+    wm.init();
+
+    let manifest = std::fs::read_to_string("res/wgpu_mc/graph.yaml")
+        .expect("res/wgpu_mc/graph.yaml is missing");
+    let config: ShaderPackConfig =
+        serde_yaml::from_str(&manifest).expect("failed to parse graph.yaml");
+
+    println!(
+        "manifest pipelines: {:?}",
+        config
+            .pipelines
+            .pipelines
+            .keys()
+            .collect::<Vec<_>>()
     );
 
-    frag_stage.0.0.insert(
-        0,
-        ExternalDeclaration::Preprocessor(Preprocessor::Version(PreprocessorVersion {
-            version: 440,
-            profile: None,
-        })),
+    let scene = wgpu_mc::mc::Scene::new(
+        &wm,
+        wgpu::Extent3d {
+            width: 256,
+            height: 256,
+            depth_or_array_layers: 1,
+        },
     );
 
-    frag_stage.visit_mut(&mut RemovePointSize {
-        is_point_var: false,
+    let target = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("smoke target"),
+        size: wgpu::Extent3d {
+            width: 256,
+            height: 256,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
     });
-    vert_stage.visit_mut(&mut RemovePointSize {
-        is_point_var: false,
-    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let mut vert = String::new();
-    let mut frag = String::new();
+    let mut encoder = wm
+        .gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("smoke encoder"),
+        });
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("smoke clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.08,
+                        b: 0.12,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    wm.gpu.queue.submit([encoder.finish()]);
 
-    show_translation_unit(&mut vert, &vert_stage);
-    show_translation_unit(&mut frag, &frag_stage);
-
-    let p = env!("CARGO_MANIFEST_DIR");
-
-    std::fs::write(format!("{p}/src/out.vsh"), vert).unwrap();
-    std::fs::write(format!("{p}/src/out.fsh"), frag).unwrap();
-
-    // println!("## VERT\n\n{vert} ## END VERT ##\n\n\n## FRAG\n\n{frag}\n\n\n\n\n");
+    println!(
+        "smoke test initialised: sections={}",
+        scene.section_storage.read().iter().count()
+    );
+    println!("this smoke test does not draw terrain yet");
 }

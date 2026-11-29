@@ -14,6 +14,7 @@ pub struct TextureAndView {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub format: wgpu::TextureFormat,
+    pub view_dimension: wgpu::TextureViewDimension,
 }
 
 impl TextureAndView {
@@ -94,8 +95,75 @@ impl TextureAndView {
             texture,
             view,
             format,
+            view_dimension: wgpu::TextureViewDimension::D2,
         })
     }
+
+    pub fn from_rgba_bytes_array(
+        wgpu_state: &Gpu,
+        bytes: &[u8],
+        layer_size: u32,
+        layers: u32,
+        label: Option<&str>,
+    ) -> Result<Self, anyhow::Error> {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = wgpu_state.device.create_texture(&wgpu::TextureDescriptor {
+            label,
+            size: Extent3d {
+                width: layer_size,
+                height: layer_size,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        if !bytes.is_empty() {
+            wgpu_state.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(layer_size * 4),
+                    rows_per_image: Some(layer_size),
+                },
+                Extent3d {
+                    width: layer_size,
+                    height: layer_size,
+                    depth_or_array_layers: layers,
+                },
+            );
+        }
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: None,
+            format: Some(format),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            aspect: Default::default(),
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: Some(layers),
+        });
+
+        Ok(Self {
+            texture,
+            view,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+        })
+    }
+
 }
 
 ///Represents a texture that has been uploaded to GPU and has an associated `BindGroup`

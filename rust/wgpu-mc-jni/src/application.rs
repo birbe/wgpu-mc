@@ -5,15 +5,14 @@ use jni::{JavaVM, objects::JValue};
 use once_cell::sync::OnceCell;
 use parking_lot::lock_api::{Mutex, RwLock};
 use wgpu_mc::{
-    Gpu, WmRenderer,
-    render::graph::Geometry,
+    WmRenderer,
     wgpu::{
-        self, BufferAddress, BufferBindingType, PresentMode,
+        self, BufferBindingType,
         util::{BufferInitDescriptor, DeviceExt},
     },
 };
 
-use crate::{RENDER_GRAPH, gl::ElectrumVertex};
+use crate::RENDER_GRAPH;
 use std::collections::HashMap;
 use wgpu_mc::render::{
     graph::{RenderGraph, ResourceBacking},
@@ -47,32 +46,12 @@ pub fn load_shaders(wm: &WmRenderer) {
         ResourceBacking::Buffer(mat4_model.clone(), BufferBindingType::Uniform),
     );
 
-    let mut custom_bind_groups = HashMap::new();
-    custom_bind_groups.insert(
-        "@texture_electrum_gui".into(),
-        wm.bind_group_layouts.get("texture").unwrap(),
-    );
-    custom_bind_groups.insert(
-        "@mat4_electrum_gui".into(),
-        wm.bind_group_layouts.get("matrix").unwrap(),
-    );
-
-    let mut custom_geometry = HashMap::new();
-    custom_geometry.insert(
-        "@geo_electrum_gui".into(),
-        vec![wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<ElectrumVertex>() as BufferAddress,
-            step_mode: Default::default(),
-            attributes: &ElectrumVertex::VAO,
-        }],
-    );
-
     let render_graph = RenderGraph::new(
         wm,
         shader_pack,
         render_resources,
-        Some(custom_bind_groups),
-        Some(custom_geometry),
+        None,
+        None,
     );
 
     match RENDER_GRAPH.get() {

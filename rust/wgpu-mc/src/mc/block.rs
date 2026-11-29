@@ -8,7 +8,7 @@ use serde_derive::{Deserialize, Serialize};
 
 use crate::mc::direction::Direction;
 use crate::mc::resource::{ResourcePath, ResourceProvider};
-use crate::render::atlas::Atlas;
+use crate::render::texture_array::{Sprite, TextureArray};
 use crate::texture::UV;
 
 /// A block position: x, y, z
@@ -68,7 +68,7 @@ pub struct BlockModelFace {
     pub vertices: [BlockMeshVertex; 4],
     pub normal: Vec3,
     pub tint_index: i32,
-    pub animation_uv_offset: u32,
+    pub sprite_layer: u32,
 }
 
 fn recurse_model_parents(
@@ -127,14 +127,12 @@ fn resolve_model(
     schema
 }
 
-fn get_atlas_uv(face: &schemas::models::ElementFace, block_atlas: &Atlas) -> Option<UV> {
+fn get_sprite_uv(face: &schemas::models::ElementFace, block_textures: &TextureArray) -> Option<(UV, u16)> {
     let uv = face.uv.unwrap_or([0.0, 0.0, 16.0, 16.0]).map(|x| x as u16);
-    let atlas_map = block_atlas.uv_map.read();
-    atlas_map
-        .get(&(&face.texture.0).into())
-        .copied()
-        .map(|tex| {
-            let tw = (tex.1.0 - tex.0.0, tex.1.1 - tex.0.1);
+    block_textures
+        .get_sprite(&(&face.texture.0).into())
+        .map(|sprite| {
+            let tw = (sprite.width, sprite.height);
             let uvs = match face.rotation {
                 0 => ((uv[0], uv[1]), (uv[2], uv[3])),
                 90 => ((tw.1 - uv[1], uv[0]), (tw.1 - uv[3], uv[2])),
@@ -143,8 +141,8 @@ fn get_atlas_uv(face: &schemas::models::ElementFace, block_atlas: &Atlas) -> Opt
                 _ => unreachable!(),
             };
             (
-                (tex.0.0 + uvs.0.0, tex.0.1 + uvs.0.1),
-                (tex.0.0 + uvs.1.0, tex.0.1 + uvs.1.1),
+                ((uvs.0.0, uvs.0.1), (uvs.1.0, uvs.1.1)),
+                sprite.layer,
             )
         })
 }
@@ -179,7 +177,7 @@ impl ModelMesh {
     pub fn bake<'a>(
         model_properties: impl IntoIterator<Item = &'a ModelProperties>,
         resource_provider: &dyn ResourceProvider,
-        block_atlas: &Atlas,
+        block_textures: &TextureArray,
     ) -> Result<Self, MeshBakeError> {
         let mesh = model_properties
             .into_iter()
@@ -214,22 +212,17 @@ impl ModelMesh {
                         )));
                     }
 
-                    let uv_map = block_atlas.uv_map.read();
-
                     let unallocated_textures: Vec<ResourcePath> = textures
                         .iter()
                         .filter_map(|(_, texture)| {
                             let texture_id: ResourcePath = (&texture.0).into();
-                            if !uv_map.contains_key(&texture_id) {
-                                //Block UV atlas doesn't contain a texture, so we add it
+                            if block_textures.get_sprite(&texture_id).is_none() {
                                 Some(texture_id)
                             } else {
                                 None
                             }
                         })
                         .collect();
-
-                    drop(uv_map);
 
                     let unallocated_textures: Vec<(&ResourcePath, Vec<u8>)> = unallocated_textures
                         .iter()
@@ -244,11 +237,10 @@ impl ModelMesh {
                         .collect();
 
                     if !unallocated_textures.is_empty() {
-                        block_atlas.allocate(
+                        block_textures.allocate(
                             unallocated_textures
                                 .iter()
                                 .map(|(path, data)| (*path, data)),
-                            resource_provider,
                         );
                     }
                 };
@@ -264,16 +256,11 @@ impl ModelMesh {
                             .get(&schemas::models::BlockFace::North)
                             .as_ref()
                             .and_then(|tex| {
-                                get_atlas_uv(tex, block_atlas).map(|uv| {
+                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
                                     (
                                         //The default UV for this texture
                                         uv,
-                                        //If this texture has an animation, get the offset, otherwise default to 0
-                                        *block_atlas
-                                            .animated_texture_offsets
-                                            .read()
-                                            .get(&(&tex.texture.0).into())
-                                            .unwrap_or(&0),
+                                        layer,
                                         tex.tint_index,
                                     )
                                 })
@@ -284,16 +271,11 @@ impl ModelMesh {
                             .get(&schemas::models::BlockFace::East)
                             .as_ref()
                             .and_then(|tex| {
-                                get_atlas_uv(tex, block_atlas).map(|uv| {
+                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
                                     (
                                         //The default UV for this texture
                                         uv,
-                                        //If this texture has an animation, get the offset, otherwise default to 0
-                                        *block_atlas
-                                            .animated_texture_offsets
-                                            .read()
-                                            .get(&(&tex.texture.0).into())
-                                            .unwrap_or(&0),
+                                        layer,
                                         tex.tint_index,
                                     )
                                 })
@@ -304,16 +286,11 @@ impl ModelMesh {
                             .get(&schemas::models::BlockFace::South)
                             .as_ref()
                             .and_then(|tex| {
-                                get_atlas_uv(tex, block_atlas).map(|uv| {
+                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
                                     (
                                         //The default UV for this texture
                                         uv,
-                                        //If this texture has an animation, get the offset, otherwise default to 0
-                                        *block_atlas
-                                            .animated_texture_offsets
-                                            .read()
-                                            .get(&(&tex.texture.0).into())
-                                            .unwrap_or(&0),
+                                        layer,
                                         tex.tint_index,
                                     )
                                 })
@@ -324,16 +301,11 @@ impl ModelMesh {
                             .get(&schemas::models::BlockFace::West)
                             .as_ref()
                             .and_then(|tex| {
-                                get_atlas_uv(tex, block_atlas).map(|uv| {
+                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
                                     (
                                         //The default UV for this texture
                                         uv,
-                                        //If this texture has an animation, get the offset, otherwise default to 0
-                                        *block_atlas
-                                            .animated_texture_offsets
-                                            .read()
-                                            .get(&(&tex.texture.0).into())
-                                            .unwrap_or(&0),
+                                        layer,
                                         tex.tint_index,
                                     )
                                 })
@@ -344,16 +316,11 @@ impl ModelMesh {
                             .get(&schemas::models::BlockFace::Up)
                             .as_ref()
                             .and_then(|tex| {
-                                get_atlas_uv(tex, block_atlas).map(|uv| {
+                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
                                     (
                                         //The default UV for this texture
                                         uv,
-                                        //If this texture has an animation, get the offset, otherwise default to 0
-                                        *block_atlas
-                                            .animated_texture_offsets
-                                            .read()
-                                            .get(&(&tex.texture.0).into())
-                                            .unwrap_or(&0),
+                                        layer,
                                         tex.tint_index,
                                     )
                                 })
@@ -364,16 +331,11 @@ impl ModelMesh {
                             .get(&schemas::models::BlockFace::Down)
                             .as_ref()
                             .and_then(|tex| {
-                                get_atlas_uv(tex, block_atlas).map(|uv| {
+                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
                                     (
                                         //The default UV for this texture
                                         uv,
-                                        //If this texture has an animation, get the offset, otherwise default to 0
-                                        *block_atlas
-                                            .animated_texture_offsets
-                                            .read()
-                                            .get(&(&tex.texture.0).into())
-                                            .unwrap_or(&0),
+                                        layer,
                                         tex.tint_index,
                                     )
                                 })
@@ -474,7 +436,7 @@ impl ModelMesh {
                             ],
                             normal: vec3(0.0, 0.0, 1.0),
                             tint_index: south_face.2,
-                            animation_uv_offset: south_face.1,
+                            sprite_layer: south_face.1 as u32,
                         }));
                         faces.extend(west.map(|west_face| BlockModelFace {
                             vertices: [
@@ -497,7 +459,7 @@ impl ModelMesh {
                             ],
                             normal: vec3(-1.0, 0.0, 0.0),
                             tint_index: west_face.2,
-                            animation_uv_offset: west_face.1,
+                            sprite_layer: west_face.1 as u32,
                         }));
                         faces.extend(north.map(|north_face| BlockModelFace {
                             vertices: [
@@ -520,7 +482,7 @@ impl ModelMesh {
                             ],
                             normal: vec3(0.0, 0.0, -1.0),
                             tint_index: north_face.2,
-                            animation_uv_offset: north_face.1,
+                            sprite_layer: north_face.1 as u32,
                         }));
                         faces.extend(east.map(|east_face| BlockModelFace {
                             vertices: [
@@ -543,7 +505,7 @@ impl ModelMesh {
                             ],
                             normal: vec3(1.0, 0.0, 0.0),
                             tint_index: east_face.2,
-                            animation_uv_offset: east_face.1,
+                            sprite_layer: east_face.1 as u32,
                         }));
                         faces.extend(up.map(|up_face| BlockModelFace {
                             vertices: [
@@ -566,7 +528,7 @@ impl ModelMesh {
                             ],
                             normal: vec3(0.0, 1.0, 0.0),
                             tint_index: up_face.2,
-                            animation_uv_offset: up_face.1,
+                            sprite_layer: up_face.1 as u32,
                         }));
 
                         faces.extend(down.map(|down_face| BlockModelFace {
@@ -590,7 +552,7 @@ impl ModelMesh {
                             ],
                             normal: vec3(0.0, -1.0, 0.0),
                             tint_index: down_face.2,
-                            animation_uv_offset: down_face.1,
+                            sprite_layer: down_face.1 as u32,
                         }));
                         faces
                     })

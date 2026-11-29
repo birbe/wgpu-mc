@@ -18,7 +18,7 @@ struct ChunkOffset {
     z: i32
 }
 
-var<push_constant> chunk_offset: ChunkOffset;
+var<immediate> chunk_offset: ChunkOffset;
 
 @group(0) @binding(0)
 var<uniform> camera_uniform: CameraUniform;

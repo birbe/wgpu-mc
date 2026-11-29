@@ -136,13 +136,14 @@ sampler binding type; naga 30.0.2 fails to parse the `OpLoad` of a combined samp
    `OpImageSample*` operands. More self-contained, more work.
 3. **Vulkan-only passthrough**: does not solve wgpu's bind group layout limitation.
 
-Engine-owned shaders should use separate texture/sampler bindings from the start, so
-this only affects host pipelines.
+Engine-owned shaders use WGSL with separate texture/sampler bindings from the start,
+so this only affects host pipelines.
 
-The splitter path needs a small host-side capture hook (mixin `PipelineBuilder` or
-`GlslCompiler`) so the bridge can retrieve the original GLSL and the active defines.
-The shimmed GLSL gets explicit bindings that match the backend's expanded layout.
-This is the path we intend to take for Minecraft-owned pipelines.
+The splitter path is implemented: `GlslCompilerMixin` captures the GLSL and active
+defines keyed by SPIR-V hash, `shader_shim` reuses `shim_samplers` +
+`UniformAnnotator`, and the backend expands one combined-sampler uniform into a
+texture binding + sampler binding. The remaining work is runtime validation against
+real 26.3 shaders.
 
 ## Runtime API
 

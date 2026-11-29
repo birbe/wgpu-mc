@@ -2,38 +2,16 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, vec3, vec4};
-use parking_lot::RwLock;
 use wgpu::{BufferDescriptor, BufferUsages};
 
-use crate::render::atlas::Atlas;
 use crate::render::entity::EntityVertex;
 use crate::texture::UV;
 use crate::{Gpu, WmRenderer};
 
 pub type Position = (f32, f32, f32);
 pub type EntityType = usize;
-
-pub struct EntityManager {
-    pub mob_texture_atlas: RwLock<Atlas>,
-    pub player_texture_atlas: RwLock<Atlas>,
-    pub entity_types: RwLock<Vec<Arc<Entity>>>,
-    pub entity_vertex_buffers: ArcSwap<HashMap<usize, Arc<wgpu::BindGroup>>>,
-}
-
-impl EntityManager {
-    pub fn new(wgpu_state: &Gpu) -> Self {
-        Self {
-            mob_texture_atlas: RwLock::new(Atlas::new(wgpu_state, false)),
-            //TODO: support resizing the atlas
-            player_texture_atlas: RwLock::new(Atlas::new(wgpu_state, false)),
-            entity_types: RwLock::new(Vec::new()),
-            entity_vertex_buffers: Default::default(),
-        }
-    }
-}
 
 #[derive(Copy, Clone, Debug)]
 pub struct PartTransform {

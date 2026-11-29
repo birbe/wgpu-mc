@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 use wgpu_mc::mc::block::BlockstateKey;
 use wgpu_mc::mc::resource::ResourcePath;
 use wgpu_mc::minecraft_assets::schemas::blockstates::multipart::StateValue;
-use wgpu_mc::render::pipeline::BLOCK_ATLAS;
+use wgpu_mc::render::pipeline::BLOCK_TEXTURES;
 use wgpu_mc::WmRenderer;
 
 #[derive(Clone, Debug)]
@@ -111,41 +111,38 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
         })
         .collect();
 
-    wm.mc.bake_blocks(
+    let mut manager = wm.mc.build_blocks(
         wm,
         blockstates
             .iter()
             .map(|(name, resource)| (name.as_str(), resource)),
     );
 
-    let fallback = {
-        let bm = wm.mc.block_manager.read();
-        bm.blocks
-            .get_full("minecraft:bedrock")
-            .map(|(index, _, _)| index as u16)
-            .unwrap_or(0)
-    };
+    let fallback = manager
+        .blocks
+        .get_full("minecraft:bedrock")
+        .map(|(index, _, _)| index as u16)
+        .unwrap_or(0);
 
-    let atlases = wm.mc.texture_manager.atlases.read();
-    let atlas = atlases.get(BLOCK_ATLAS).unwrap();
-    let bm = wm.mc.block_manager.read();
+    let textures = wm.mc.texture_manager.textures.read();
+    let atlas = textures.get(BLOCK_TEXTURES).unwrap();
     let mut keys = STATE_KEYS.write();
     keys.clear();
 
     for state in &states {
         let key_iter = parse_state_key(&state.state_key);
-        let Some((index, _, block)) = bm.blocks.get_full(&state.block_name) else {
+        let Some((index, _)) = manager.blocks.get_full(&state.block_name).map(|(i, _, _)| (i, ())) else {
             continue;
         };
 
-        let model = block.get_model_by_key(
+        let model = manager.get_model_by_key(
+            &state.block_name,
             key_iter
                 .iter()
                 .filter(|(name, _)| name != "waterlogged")
                 .map(|(name, value)| (name.as_str(), value)),
             &*wm.mc.resource_provider,
             atlas,
-            0,
         );
 
         let key = match model {
@@ -165,4 +162,8 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
 
         keys.insert(state.global_id, key);
     }
+
+    drop(keys);
+    drop(textures);
+    wm.mc.block_manager.store(std::sync::Arc::new(Some(std::sync::Arc::new(manager))));
 }

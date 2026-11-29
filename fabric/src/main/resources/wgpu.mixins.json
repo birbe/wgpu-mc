@@ -8,7 +8,6 @@
     "core.RegistryMixin",
     "render.LevelRendererMixin",
     "shader.GlslCompilerMixin",
-    "world.BlockStateMixin",
     "world.SectionCompilerMixin"
   ],
   "injectors": {

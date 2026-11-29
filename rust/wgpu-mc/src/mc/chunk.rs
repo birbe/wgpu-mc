@@ -181,9 +181,12 @@ fn get_block(block_manager: &BlockManager, state: ChunkBlockState) -> Option<Arc
 }
 
 pub fn bake_section<Provider: BlockStateProvider>(pos: IVec3, wm: &WmRenderer, bsp: &Provider) {
-    let bm = wm.mc.block_manager.read();
+    let manager = wm.mc.block_manager.load_full();
+    let Some(manager) = manager.as_ref().as_ref() else {
+        return;
+    };
 
-    let baked_section = bake_layers(pos, &bm, bsp);
+    let baked_section = bake_layers(pos, manager, bsp);
 
     wm.chunk_update_queue.0.send((pos, baked_section)).unwrap();
 }
@@ -299,21 +302,22 @@ fn bake_layers<Provider: BlockStateProvider>(
                                     (0, 0, 0, state_provider.get_light_level(pos))
                                 };
 
-                                Vertex {
-                                    position: [
+                                Vertex::new(
+                                    [
                                         fpos.x + model_vertex.position[0],
                                         fpos.y + model_vertex.position[1],
                                         fpos.z + model_vertex.position[2],
                                     ],
-                                    uv: model_vertex.tex_coords,
-                                    normal: face.normal.to_array(),
+                                    model_vertex.tex_coords,
+                                    face.normal.to_array(),
                                     color,
-                                    uv_offset: 0,
-                                    lightmap_coords: light_level.byte,
-                                    ao: 3 - (b1 + b2 + b3),
-                                }
+                                    face.sprite_layer,
+                                    light_level.byte,
+                                    3 - (b1 + b2 + b3),
+                                )
+                                .bytes()
                             })
-                            .flat_map(Vertex::compressed),
+                            .flatten(),
                     );
                     baked_layer.indices.extend(
                         INDICES

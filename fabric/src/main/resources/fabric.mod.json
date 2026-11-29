@@ -4,11 +4,10 @@
   "version": "0.1",
 
   "name": "wgpu-mc",
-  "description": "A renderer made to replace Blaze3D, written in Rust, using wgpu for cross-platform support.\nSupported backends: Vulkan, D3D12, and Metal",
+  "description": "A Minecraft rendering engine written in Rust, using wgpu for cross-platform support.\nSupported backends: Vulkan, D3D12, and Metal",
   "authors": [
     "Birb"
   ],
-  "accessWidenerPath": "wgpu_mc.accesswidener",
   "contact": {
     "homepage": "https://github.com/wgpu-mc/wgpu-mc",
     "sources": "https://github.com/wgpu-mc/wgpu-mc"

@@ -19,7 +19,7 @@ struct ChunkOffset {
 @group(0) @binding(1) var<uniform> mat4_view: mat4x4<f32>;
 @group(0) @binding(2) var<uniform> mat4_persp: mat4x4<f32>;
 
-@group(0) @binding(3) var t_texture: texture_2d<f32>;
+@group(0) @binding(3) var t_texture: texture_2d_array<f32>;
 @group(0) @binding(4) var t_sampler: sampler;
 
 @group(1) @binding(0) var<storage> chunk_data: array<u32>;
@@ -32,7 +32,7 @@ struct VertexResult {
     @location(3) normal: vec3<f32>,
     @location(4) world_pos: vec3<f32>,
     @location(5) light_coords: vec2<f32>,
-    @location(6) section: u32,
+    @interpolate(flat) @location(6) section: u32,
     @location(7) ao: f32,
     @interpolate(flat) @location(8) lc1: vec2<f32>,
     @interpolate(flat) @location(9) lc2: vec2<f32>,
@@ -44,10 +44,11 @@ struct VertexResult {
     @interpolate(flat) @location(15) ao4: f32,
     @location(16) light_uv: vec2<f32>,
     @interpolate(flat) @location(17) int: u32,
-    @location(18) color: vec4<f32>
+    @interpolate(flat) @location(18) sprite_layer: i32,
+    @location(19) color: vec4<f32>
 };
 
-var<push_constant> section_pos: vec3i;
+var<immediate> section_pos: vec3i;
 
 @vertex
 fn vert(
@@ -65,19 +66,24 @@ fn vert(
 
     var vert1_base = ((vert1_i) << 2u) + base_vertex;
 
-    var vert1_v4 = chunk_data[vert1_base + 3u];
-    var vert2_v4 = chunk_data[vert1_base + 7u];
-    var vert3_v4 = chunk_data[vert1_base + 11u];
-    var vert4_v4 = chunk_data[vert1_base + 15u];
+    var vert1_v3 = chunk_data[vert1_base + 2u];
+    var vert2_v3 = chunk_data[vert1_base + 6u];
+    var vert3_v3 = chunk_data[vert1_base + 10u];
+    var vert4_v3 = chunk_data[vert1_base + 14u];
 
-    var v1_lc = 0.066666666666667 * vec2(f32(vert1_v4 & 15u), f32((vert1_v4 >> 4u) & 15u));
-    var v2_lc = 0.066666666666667 * vec2(f32(vert2_v4 & 15u), f32((vert2_v4 >> 4u) & 15u));
-    var v3_lc = 0.066666666666667 * vec2(f32(vert3_v4 & 15u), f32((vert3_v4 >> 4u) & 15u));
-    var v4_lc = 0.066666666666667 * vec2(f32(vert4_v4 & 15u), f32((vert4_v4 >> 4u) & 15u));
-    var v1_ao = f32((vert1_v4 >> 8u) & 0xff) * 0.333333;
-    var v2_ao = f32((vert2_v4 >> 8u) & 0xff) * 0.333333;
-    var v3_ao = f32((vert3_v4 >> 8u) & 0xff) * 0.333333;
-    var v4_ao = f32((vert4_v4 >> 8u) & 0xff) * 0.333333;
+    var v1_light = (vert1_v3 >> 16u) & 0xffu;
+    var v2_light = (vert2_v3 >> 16u) & 0xffu;
+    var v3_light = (vert3_v3 >> 16u) & 0xffu;
+    var v4_light = (vert4_v3 >> 16u) & 0xffu;
+
+    var v1_lc = 0.066666666666667 * vec2(f32(v1_light & 15u), f32((v1_light >> 4u) & 15u));
+    var v2_lc = 0.066666666666667 * vec2(f32(v2_light & 15u), f32((v2_light >> 4u) & 15u));
+    var v3_lc = 0.066666666666667 * vec2(f32(v3_light & 15u), f32((v3_light >> 4u) & 15u));
+    var v4_lc = 0.066666666666667 * vec2(f32(v4_light & 15u), f32((v4_light >> 4u) & 15u));
+    var v1_ao = f32((vert1_v3 >> 24u) & 0xffu) * 0.333333;
+    var v2_ao = f32((vert2_v3 >> 24u) & 0xffu) * 0.333333;
+    var v3_ao = f32((vert3_v3 >> 24u) & 0xffu) * 0.333333;
+    var v4_ao = f32((vert4_v3 >> 24u) & 0xffu) * 0.333333;
 
     var uv = array<vec2<f32>,4>(
             vec2(1.0,1.0),
@@ -109,26 +115,29 @@ fn vert(
     var y: f32 = f32((v1 >> 8u) & 0xffu) * 0.0625;
     var z: f32 = f32((v1 >> 16u) & 0xffu) * 0.0625;
 
-    var r: u32 = (v1 >> 24u) & 0xff;
-    var g: u32 = (v2 & 0xff);
-    var b: u32 = (v2 >> 8u) & 0xff;
+    var flags: u32 = v1 >> 24u;
+    var r: u32 = v4 & 0xff;
+    var g: u32 = (v4 >> 8u) & 0xff;
+    var b: u32 = (v4 >> 16u) & 0xff;
 
     vr.color = vec4(f32(r) * 0.003921568627451, f32(g) * 0.003921568627451, f32(b) * 0.003921568627451, 1.0);
 
-    var ao: f32 = f32((v4 >> 8u) & 0xff) * 0.33333;
+    var sprite_layer_u: u32 = v3 & 0xffffu;
+    var light_byte = (v3 >> 16u) & 0xffu;
+    var ao: f32 = f32((v3 >> 24u) & 0xffu) * 0.33333;
 
-    var u: f32 = f32((v2 >> 16u) & 0xffffu) * 0.00048828125;
-    var v: f32 = f32(v3 & 0xffffu) * 0.00048828125;
+    var u: f32 = f32(v2 & 0xffffu) * 0.015625;
+    var v: f32 = f32((v2 >> 16u) & 0xffffu) * 0.015625;
 
-    if(((v3 >> 29u) & 1u) == 1u) {
+    if((flags & 1u) == 1u) {
         x = 16.0;
     }
 
-    if(((v3 >> 30u) & 1u) == 1u) {
+    if((flags & 2u) == 2u) {
         y = 16.0;
     }
 
-    if((v3 >> 31u) == 1u) {
+    if((flags & 4u) == 4u) {
         z = 16.0;
     }
     var pos = vec3<f32>(x, y, z);
@@ -138,10 +147,11 @@ fn vert(
     vr.pos = mat4_persp * mat4_view * mat4_model * vec4(world_pos, 1.0);
     vr.tex_coords = vec2<f32>(u, v);
     vr.tex_coords2 = vec2(0.0, 0.0);
+    vr.sprite_layer = i32(sprite_layer_u);
     vr.world_pos = world_pos;
     vr.ao = ao;
 
-    var light_coords = vec2<u32>(v4 & 15u, (v4 >> 4u) & 15u);
+    var light_coords = vec2<u32>(light_byte & 15u, (light_byte >> 4u) & 15u);
     vr.light_coords = 0.066666666666666 * vec2(f32(light_coords.x), f32(light_coords.y));
 
     vr.blend = 0.0;
@@ -165,7 +175,7 @@ fn frag(
 
     var light = max(lc.x, lc.y) * 0.7 + 0.3;
 
-    let col = in.color * vec4(light, light, light, 1.0) * vec4(ao, ao, ao, 1.0) * textureSample(t_texture, t_sampler, in.tex_coords);
+    let col = in.color * vec4(light, light, light, 1.0) * vec4(ao, ao, ao, 1.0) * textureSample(t_texture, t_sampler, in.tex_coords, in.sprite_layer);
 
 //    let light = textureSample(lightmap_texture, lightmap_sampler, vec2(max(in.light_coords.x, in.light_coords.y), 0.0));
 

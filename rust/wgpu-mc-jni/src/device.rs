@@ -1,39 +1,30 @@
-use crate::blaze::{BindGroups_, BindingBuilder, BlazeBindingResource, BlazeBlendState, BlazeCompareFunction, BlazeRenderPassDescriptor, FfiStr, GpuFormat, PrimitiveTopology, RenderPipeline, UniformType};
-use crate::preprocessing::{RemovePointSize, process_shaders, shim_samplers, ProcessedShaderResult};
-use crate::{BLITTER, MinecraftResourceManagerAdapter, RENDERER, preprocessing, CLEAR_COLOR_PIPELINE};
-use cyntax::MacroD;
+use crate::rp;
 use futures::executor::block_on;
-use glsl::parser::Parse;
-use glsl::syntax::{
-    ExternalDeclaration, Preprocessor, PreprocessorVersion, ShaderStage, TypeSpecifierNonArray,
+use crate::{
+    BLITTER, CLASSLOADER, CLEAR_COLOR_PIPELINE, MinecraftResourceManagerAdapter, RENDERER,
 };
-use glsl::transpiler::glsl::show_translation_unit;
-use glsl::visitor::HostMut;
 use jni::objects::{JClass, WeakRef};
 use jni::sys::jlong;
 use jni::{JNIEnv, JavaVM};
 use jni_fn::jni_fn;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
-use std::hash::{DefaultHasher, Hasher};
-use std::io::pipe;
 use std::iter;
 use std::num::{NonZero, NonZeroIsize};
-use std::ops::{Deref, Rem};
-use std::path::PathBuf;
 use std::sync::Arc;
-use futures::sink::unfold;
-use wgpu_mc::util::WmArena;
 use wgpu_mc::wgpu::util::{BufferInitDescriptor, DeviceExt, StagingBelt, TextureBlitterBuilder};
-use wgpu_mc::wgpu::{BlendState, BufferAddress, CurrentSurfaceTexture, Extent3d, IndexFormat, Limits, Origin3d, PresentMode, ShaderSource, SurfaceTexture, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, naga, Color, Operations, RenderPipelineDescriptor};
-use wgpu_mc::{Gpu, WmRenderer, wgpu};
-use wgpu_mc::render::graph::RenderGraph;
-use wgpu_mc::render::shaderpack::ShaderPackConfig;
+use wgpu_mc::wgpu::{
+    self, BufferAddress, Color, CurrentSurfaceTexture, Extent3d, IndexFormat, Limits, Operations,
+    Origin3d, PresentMode, ShaderSource, SurfaceTexture, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo,
+};
+use wgpu_mc::{Gpu, WmRenderer};
+
+type BeltAllocation = (wgpu::Buffer, u64, u64);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn configure_surface(
@@ -294,30 +285,6 @@ pub unsafe extern "C" fn create_surface(wm: &WmRenderer, display: u64, window: u
     *wm.gpu.surface.lock() = Some(surface_arc.clone());
 }
 
-//     surface.configure(&device, &surface_config);
-//
-//     println!("configured");
-//
-//     let display = Display {
-//         surface,
-//         device,
-//         queue,
-//         config: RwLock::new(surface_config),
-//         instance,
-//         adapter,
-//     };
-//
-//     let resource_provider = Arc::new(MinecraftResourceManagerAdapter {
-//         jvm: env.get_java_vm().unwrap(),
-//     });
-//
-//     let wm = WmRenderer::new(display, resource_provider);
-//
-//     wm.init();
-//
-//     drop(RENDERER.set(wm));
-// }
-
 #[unsafe(no_mangle)]
 pub extern "C" fn create_command_encoder(wm: &WmRenderer) -> Box<wgpu::CommandEncoder> {
     Box::new(
@@ -350,69 +317,6 @@ pub extern "C" fn create_texture_view(wm: &WmRenderer, texture: &wgpu::Texture, 
     });
 
     Box::new(texture_view)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn drop_bind_groups(_: Box<BindGroups_>) { }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn drop_binding_builder(_: Box<BindingBuilder>) { }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn drop_render_pass(_: Box<wgpu::RenderPass>) { }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn create_render_pass(
-    encoder: &mut wgpu::CommandEncoder,
-    render_pass_descriptor: &BlazeRenderPassDescriptor,
-) -> Box<wgpu::RenderPass<'static>> {
-    let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: None,
-        color_attachments: &render_pass_descriptor
-            .attachments
-            .iter()
-            .map(|attachment| {
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &attachment.texture_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: match attachment.clear_value {
-                        None => Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                        Some(clear_color) => Operations {
-                            load: wgpu::LoadOp::Clear(Color {
-                                r: clear_color[0] as f64,
-                                g: clear_color[1] as f64,
-                                b: clear_color[2] as f64,
-                                a: clear_color[3] as f64,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    },
-                })
-            })
-            .collect::<Vec<_>>(),
-        depth_stencil_attachment: render_pass_descriptor.depth_attachment.map(|tex| {
-            wgpu::RenderPassDepthStencilAttachment {
-                view: &tex.texture_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: match tex.clear_value {
-                        None => wgpu::LoadOp::Load,
-                        Some(clear_val) => wgpu::LoadOp::Clear(*clear_val as f32)
-                    },
-                    store: wgpu::StoreOp::Store
-                }),
-                stencil_ops: None,
-            }
-        }),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-
-    Box::new(render_pass.forget_lifetime())
 }
 
 #[unsafe(no_mangle)]
@@ -487,8 +391,6 @@ pub unsafe extern "C" fn create_staging_belt(wm: &WmRenderer) -> Box<StagingBelt
     Box::new(StagingBelt::new(wm.gpu.device.clone(), 1024))
 }
 
-type BeltAllocation = (wgpu::Buffer, u64, u64);
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn belt_allocate(belt: &mut StagingBelt, size: u64, alignment: u64) -> Box<BeltAllocation> {
     let allocation = belt.allocate(NonZero::new(size).unwrap(), NonZero::new(alignment).unwrap());
@@ -532,6 +434,7 @@ pub unsafe extern "C" fn copy_buffer_to_buffer(
 ) {
     encoder.copy_buffer_to_buffer(src, src_offset as _, dest, dest_offset, Some(length as _));
 }
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copy_texture_to_buffer(
     encoder: &mut wgpu::CommandEncoder,
@@ -566,6 +469,7 @@ pub unsafe extern "C" fn copy_texture_to_buffer(
 
     encoder.copy_texture_to_buffer(src_info, destination, copy_size);
 }
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copy_texture_to_texture(encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture, destination: &wgpu::Texture, mip: u32, dest_x: u32, dest_y: u32, src_x: u32, src_y: u32, width: u32, height: u32)  {
     let src_info = wgpu::TexelCopyTextureInfo {
@@ -591,439 +495,6 @@ pub unsafe extern "C" fn copy_texture_to_texture(encoder: &mut wgpu::CommandEnco
         depth_or_array_layers: 1,
     };
     encoder.copy_texture_to_texture(src_info, dest_info, extent);
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bind_render_pipeline_to_pass(
-    render_pass: &mut wgpu::RenderPass,
-    pipeline: &BlazePipeline,
-) {
-    render_pass.set_pipeline(&pipeline.pipeline);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn set_index_buffer(
-    pass: &mut wgpu::RenderPass,
-    buffer: &wgpu::Buffer,
-    int_indices: bool,
-) {
-    pass.set_index_buffer(
-        buffer.slice(..),
-        if int_indices {
-            IndexFormat::Uint32
-        } else {
-            IndexFormat::Uint16
-        },
-    );
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn set_vertex_buffer(
-    pass: &mut wgpu::RenderPass,
-    slot: u32,
-    buffer: &wgpu::Buffer,
-    buffer_start: u64,
-    size: u64,
-) {
-    pass.set_vertex_buffer(slot, buffer.slice(buffer_start..buffer_start + size));
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn draw(
-    pass: &mut wgpu::RenderPass,
-    bind_groups: &BindGroups_,
-    vertex_count: u32,
-    instance_count: u32,
-    first_vertex: u32,
-    first_instance: u32,
-) {
-    bind_groups.0.iter().enumerate().for_each(|(index, group)| {
-        pass.set_bind_group(index as u32, group, &[]);
-    });
-
-    pass.draw(
-        first_vertex..first_vertex + vertex_count,
-        first_instance..first_instance + instance_count,
-    );
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn multi_draw_indirect(
-    pass: &mut wgpu::RenderPass,
-    bind_groups: &BindGroups_,
-    index_count: u32,
-    instance_count: u32,
-    first_index: u32,
-    vertex_offset: i32,
-    first_instance: u32,
-) {
-    bind_groups.0.iter().enumerate().for_each(|(index, group)| {
-        pass.set_bind_group(index as u32, group, &[]);
-    });
-
-    pass.draw_indexed(
-        first_index..first_index + index_count,
-        vertex_offset,
-        first_instance..first_instance + instance_count,
-    );
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn draw_indirect(
-    pass: &mut wgpu::RenderPass,
-    bind_groups: &BindGroups_,
-    draws: &wgpu::Buffer,
-    buffer_offset: u64
-) {
-    bind_groups.0.iter().enumerate().for_each(|(index, group)| {
-        pass.set_bind_group(index as u32, group, &[]);
-    });
-
-    pass.draw_indirect(
-        draws,
-        buffer_offset
-    );
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn draw_indexed(
-    pass: &mut wgpu::RenderPass,
-    bind_groups: &BindGroups_,
-    index_count: u32,
-    instance_count: u32,
-    first_index: u32,
-    vertex_offset: i32,
-    first_instance: u32,
-) {
-    bind_groups.0.iter().enumerate().for_each(|(index, group)| {
-        pass.set_bind_group(index as u32, group, &[]);
-    });
-
-    pass.draw_indexed(
-        first_index..first_index + index_count,
-        vertex_offset,
-        first_instance..first_instance + instance_count,
-    );
-}
-
-pub struct BlazePipeline {
-    pipeline: wgpu::RenderPipeline,
-    pub blaze_descriptor: RenderPipeline,
-    pub uniform_map: HashMap<String, (u32, u32)>,
-    pub bind_group_layouts: Vec<wgpu::BindGroupLayout>
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compile_render_pipeline(
-    wm: &WmRenderer,
-    render_pipeline_description: &RenderPipeline,
-) -> Box<BlazePipeline> {
-    let directives = format!("#version 440\n{}\n", render_pipeline_description.directives);
-
-    let vertex_stage_input_layout = render_pipeline_description
-        .vertex_formats
-        .iter()
-        .scan(0, |location, format| {
-            Some(
-                format
-                    .elements
-                    .iter()
-                    .map(|element| {
-                        *location += 1;
-                        (element.name.to_string(), *location - 1)
-                    })
-                    .collect::<Vec<(String, u32)>>(),
-            )
-        })
-        .flatten()
-        .collect();
-
-    let shimmed_uniform_offsets: HashMap<String, (u32, u32)> = render_pipeline_description
-        .bind_group_layouts
-        .iter()
-        .enumerate()
-        .map(|(set, blaze_bgl)| {
-            blaze_bgl
-                .entries
-                .iter()
-                .scan(0u32, |index, entry| {
-                    let set = set as u32;
-
-                    Some(match entry.type_ {
-                        UniformType::TexelBuffer | UniformType::UBO => {
-                            *index += 1;
-                            vec![(entry.name.to_string(), (set, *index - 1))]
-                        }
-                        UniformType::Sampler => {
-                            *index += 2;
-
-                            vec![
-                                (format!("{}_wm_texshim", entry.name), (set, *index - 2)),
-                                (format!("{}_wm_sampler", entry.name), (set, *index - 1)),
-                            ]
-                        }
-                    })
-                })
-                .flatten()
-                .collect::<Vec<(String, (u32, u32))>>()
-        })
-        .flatten()
-        .collect();
-
-    let ProcessedShaderResult { frag: frag_processed, vert: vert_processed, sampler_types } = process_shaders(
-        &*render_pipeline_description.vertex_shader,
-        &*render_pipeline_description.fragment_shader,
-        &directives,
-        &shimmed_uniform_offsets,
-        vertex_stage_input_layout,
-    );
-
-    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.push("shader");
-
-    let mut frag_path = path.clone();
-    frag_path.push(format!("{}.frag", render_pipeline_description.name).replace("/", "_").replace(":", "_"));
-
-    path.push(format!("{}.vert", render_pipeline_description.name).replace("/", "_").replace(":", "_"));
-    println!("{}", path.to_str().unwrap());
-    std::fs::write(frag_path, &frag_processed).unwrap();
-    std::fs::write(path, &vert_processed).unwrap();
-
-    let vert_module = wm
-        .gpu
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: ShaderSource::Glsl {
-                shader: Cow::Borrowed(&vert_processed),
-                stage: naga::ShaderStage::Vertex,
-                // Don't pass any defines, the shader is already preprocessed above
-                defines: &[],
-            },
-        });
-
-    let frag_module = wm
-        .gpu
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: ShaderSource::Glsl {
-                shader: Cow::Borrowed(&frag_processed),
-                stage: naga::ShaderStage::Fragment,
-                defines: &[],
-            },
-        });
-
-    let arena = WmArena::new(64);
-
-    let bind_group_layouts: Vec<wgpu::BindGroupLayout> = render_pipeline_description
-        .bind_group_layouts
-        .iter()
-        .map(|blaze_bgl| {
-            let descriptor = wgpu::BindGroupLayoutDescriptor {
-                label: None,
-                entries: &blaze_bgl
-                    .entries
-                    .iter()
-                    .scan(0, |index, entry| {
-                        Some(match entry.type_ {
-                            UniformType::TexelBuffer => {
-                                *index += 1;
-                                vec![wgpu::BindGroupLayoutEntry {
-                                    binding: *index - 1,
-                                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                    ty: wgpu::BindingType::Buffer {
-                                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                                        has_dynamic_offset: false,
-                                        min_binding_size: None,
-                                    },
-                                    count: None,
-                                }]
-                            }
-                            UniformType::UBO => {
-                                *index += 1;
-                                vec![wgpu::BindGroupLayoutEntry {
-                                    binding: *index - 1,
-                                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                    ty: wgpu::BindingType::Buffer {
-                                        ty: wgpu::BufferBindingType::Uniform,
-                                        has_dynamic_offset: false,
-                                        min_binding_size: None,
-                                    },
-                                    count: None,
-                                }]
-                            }
-                            UniformType::Sampler => {
-                                *index += 2;
-
-                                match sampler_types.get(&*entry.name).unwrap() {
-                                    TypeSpecifierNonArray::SamplerCube => vec![
-                                        wgpu::BindGroupLayoutEntry {
-                                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                            ty: wgpu::BindingType::Texture {
-                                                sample_type: Default::default(),
-                                                view_dimension: wgpu::TextureViewDimension::Cube,
-                                                multisampled: false,
-                                            },
-                                            count: None,
-                                            binding: *index - 2,
-                                        },
-                                        wgpu::BindGroupLayoutEntry {
-                                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                            ty: wgpu::BindingType::Sampler(
-                                                wgpu::SamplerBindingType::Filtering,
-                                            ),
-                                            count: None,
-                                            binding: *index - 1,
-                                        },
-                                    ],
-                                    TypeSpecifierNonArray::Sampler2D => vec![
-                                        wgpu::BindGroupLayoutEntry {
-                                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                            ty: wgpu::BindingType::Texture {
-                                                sample_type: Default::default(),
-                                                view_dimension: wgpu::TextureViewDimension::D2,
-                                                multisampled: false,
-                                            },
-                                            count: None,
-                                            binding: *index - 2,
-                                        },
-                                        wgpu::BindGroupLayoutEntry {
-                                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                            ty: wgpu::BindingType::Sampler(
-                                                wgpu::SamplerBindingType::Filtering,
-                                            ),
-                                            count: None,
-                                            binding: *index - 1,
-                                        },
-                                    ],
-                                    _ => unimplemented!(),
-                                }
-                            }
-                        })
-                    })
-                    .flatten()
-                    .collect::<Vec<_>>(),
-            };
-
-            wm.gpu.device.create_bind_group_layout(&descriptor)
-        })
-        .collect();
-
-    let vertex_buffers = render_pipeline_description
-        .vertex_formats
-        .iter()
-        .scan(0, |shader_location, vertex_format| {
-            Some(wgpu::VertexBufferLayout {
-                array_stride: render_pipeline_description.vertex_formats[0].vertex_size,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: arena.alloc(
-                    vertex_format
-                        .elements
-                        .iter()
-                        .map(|element| {
-                            *shader_location += 1;
-
-                            wgpu::VertexAttribute {
-                                format: element.format.to_wgpu_vertex_format(),
-                                offset: element.offset,
-                                shader_location: *shader_location - 1,
-                            }
-                        })
-                        .collect::<Vec<wgpu::VertexAttribute>>(),
-                ),
-            })
-        })
-        .collect::<Vec<wgpu::VertexBufferLayout>>();
-
-    let layout = wm
-        .gpu
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &bind_group_layouts
-                .iter()
-                .map(Option::from)
-                .collect::<Vec<_>>(),
-            immediate_size: 0,
-        });
-
-    let pipeline = wm
-        .gpu
-        .device
-        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&*render_pipeline_description.name),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &vert_module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                buffers: &vertex_buffers.iter().cloned().map(Some).collect::<Vec<_>>(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: match render_pipeline_description.primitive_topology {
-                    _ => wgpu::PrimitiveTopology::TriangleList,
-                },
-                strip_index_format: None,
-                front_face: Default::default(),
-                cull_mode: None,
-                //TODO
-                unclipped_depth: false,
-                //TODO
-                polygon_mode: Default::default(),
-                conservative: false,
-            },
-            depth_stencil: render_pipeline_description.depth_stencil_state.as_ref().map(|state| {
-                wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(state.active == 1),
-                    depth_compare: Some(match state.compare_function {
-                        BlazeCompareFunction::AlwaysPass => wgpu::CompareFunction::Always,
-                        BlazeCompareFunction::LessThan => wgpu::CompareFunction::Less,
-                        BlazeCompareFunction::LessThanOrEqual => wgpu::CompareFunction::LessEqual,
-                        BlazeCompareFunction::Equal => wgpu::CompareFunction::Equal,
-                        BlazeCompareFunction::NotEqual => wgpu::CompareFunction::NotEqual,
-                        BlazeCompareFunction::GreaterThanOrEqual => wgpu::CompareFunction::GreaterEqual,
-                        BlazeCompareFunction::GreaterThan => wgpu::CompareFunction::Greater,
-                        BlazeCompareFunction::NeverPass => wgpu::CompareFunction::Never
-                    }),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &frag_module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                targets: &render_pipeline_description.color_target_states.iter().map(|state| {
-                    Some(wgpu::ColorTargetState {
-                        format: state.format.to_wgpu_texture_format(),
-                        blend: state.blend_function.as_deref().map(BlazeBlendState::to_wgpu),
-                        write_mask: Default::default(),
-                    })
-                }).collect::<Vec<_>>(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-    Box::new(BlazePipeline {
-        pipeline,
-        blaze_descriptor: render_pipeline_description.clone(),
-        uniform_map: shimmed_uniform_offsets,
-        bind_group_layouts,
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn bind_buffer(binding_builder: &mut BindingBuilder, uniform_name: FfiStr, buffer: &wgpu::Buffer, offset: u64, length: u64) {
-    binding_builder.bindings.insert(uniform_name.to_string(), BlazeBindingResource::Buffer(buffer.clone(), offset..offset + length));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn bind_texture_and_sampler(binding_builder: &mut BindingBuilder, uniform_name: FfiStr, texture: &wgpu::TextureView, sampler: &wgpu::Sampler) {
-    binding_builder.bindings.insert(format!("{}_wm_texshim", uniform_name.to_string()), BlazeBindingResource::TextureView(texture.clone()));
-    binding_builder.bindings.insert(format!("{}_wm_sampler", uniform_name.to_string()), BlazeBindingResource::Sampler(sampler.clone()));
 }
 
 #[unsafe(no_mangle)]
@@ -1355,12 +826,12 @@ pub extern "C" fn create_buffer_init(
 #[unsafe(no_mangle)]
 pub extern "C" fn create_texture(
     wm: &WmRenderer,
-    format_id: GpuFormat,
+    format_id: u32,
     width: u32,
     height: u32,
     depth_or_layers: u32,
     usage: u32,
-    name: FfiStr,
+    name: *const c_char,
     mips: u32
 ) -> Box<wgpu::Texture> {
     let mut wgpu_usage_flags = wgpu::TextureUsages::empty();
@@ -1370,10 +841,11 @@ pub extern "C" fn create_texture(
     wgpu_usage_flags.set(wgpu::TextureUsages::TEXTURE_BINDING, usage & 4 != 0);
     wgpu_usage_flags.set(wgpu::TextureUsages::RENDER_ATTACHMENT, usage & 8 != 0);
 
-    let format = format_id.to_wgpu_texture_format();
+    let format = rp::texture_format(format_id);
 
+    let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
     let texture = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(&*name),
+        label: Some(name),
         size: wgpu::Extent3d {
             width,
             height,

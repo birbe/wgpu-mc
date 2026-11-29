@@ -22,7 +22,7 @@ struct PushConstants {
     fb_height: f32
 }
 
-//var<push_constant> push_constants: PushConstants;
+//var<immediate> push_constants: PushConstants;
 
 @group(0) @binding(0) var<uniform> model_mat: mat4x4<f32>;
 @group(0) @binding(1) var<uniform> view_mat: mat4x4<f32>;

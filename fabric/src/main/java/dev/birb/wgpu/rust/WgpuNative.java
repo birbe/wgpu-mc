@@ -18,7 +18,6 @@ public class WgpuNative {
         try {
             WgpuNative.load("wgpu_mc_jni", true);
             
-//            CoreLib.init();
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -53,6 +52,8 @@ public class WgpuNative {
     public static native void registerBlockStates(String payload);
 
     public static native void bakeSectionSimple(int x, int y, int z, int[] palette, int[] indices, byte[] light);
+
+    public static native void setMatrix(int id, float[] matrix);
 
 
 

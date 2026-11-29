@@ -10,7 +10,7 @@ struct PushConstants {
     parts_per_entity: u32
 }
 
-var<push_constant> push_constants: PushConstants;
+var<immediate> push_constants: PushConstants;
 
 @group(0) @binding(0)
 var<uniform> uniform_data: Uniforms;

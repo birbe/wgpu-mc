@@ -20,7 +20,7 @@ pipelines:
         0: "@mat4_model"
         1: "@mat4_view"
         2: "@mat4_perspective"
-        3: "@texture_block_atlas"
+        3: "@texture_block_array"
         4: "@sampler"
       1: "@bg_ssbo_chunks"
     push_constants:

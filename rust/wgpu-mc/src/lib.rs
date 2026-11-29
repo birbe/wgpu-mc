@@ -50,13 +50,11 @@ pub use minecraft_assets;
 use parking_lot::{Mutex, RwLock};
 pub use wgpu;
 use wgpu::{BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BufferDescriptor, Surface};
-use winit::dpi::PhysicalSize;
-use winit::window::Window;
 
 use crate::mc::MinecraftState;
 use crate::mc::resource::ResourceProvider;
-use crate::render::atlas::Atlas;
-use crate::render::pipeline::{BLOCK_ATLAS, ENTITY_ATLAS, create_bind_group_layouts};
+use crate::render::texture_array::TextureArray;
+use crate::render::pipeline::{BLOCK_TEXTURES, ENTITY_TEXTURES, create_bind_group_layouts};
 
 pub mod mc;
 pub mod render;
@@ -88,16 +86,6 @@ pub struct WmRenderer {
     pub chunk_update_queue: (Sender<ChunkUpdateData>, Mutex<Receiver<ChunkUpdateData>>),
 }
 
-#[derive(Copy, Clone)]
-pub struct WindowSize {
-    pub width: u32,
-    pub height: u32,
-}
-
-pub trait HasWindowSize {
-    fn get_window_size(&self) -> WindowSize;
-}
-
 impl WmRenderer {
     pub fn new(display: Arc<Gpu>, resource_provider: Arc<dyn ResourceProvider>) -> WmRenderer {
         let mc = MinecraftState::new(&display, resource_provider);
@@ -111,52 +99,15 @@ impl WmRenderer {
     }
 
     pub fn init(&self) {
-        let atlases = [BLOCK_ATLAS, ENTITY_ATLAS]
+        let textures = [BLOCK_TEXTURES, ENTITY_TEXTURES]
             .iter()
-            .map(|&name| (name.into(), Atlas::new(&self.gpu, false)))
+            .map(|&name| (name.into(), TextureArray::new(&self.gpu, name)))
             .collect();
 
-        *self.mc.texture_manager.atlases.write() = atlases;
+        *self.mc.texture_manager.textures.write() = textures;
     }
 
-    pub fn upload_animated_block_buffer(&self, data: Vec<f32>) {
-        let d = data.as_slice();
 
-        let buf = self.mc.animated_block_buffer.borrow().load_full();
-
-        if buf.is_none() {
-            let animated_block_buffer = self.gpu.device.create_buffer(&BufferDescriptor {
-                label: None,
-                size: (d.len() * 8) as wgpu::BufferAddress,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let animated_block_bind_group =
-                self.gpu.device.create_bind_group(&BindGroupDescriptor {
-                    label: None,
-                    layout: self.bind_group_layouts.get("ssbo").unwrap(),
-                    entries: &[BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(
-                            animated_block_buffer.as_entire_buffer_binding(),
-                        ),
-                    }],
-                });
-
-            self.mc
-                .animated_block_buffer
-                .store(Arc::new(Some(animated_block_buffer)));
-            self.mc
-                .animated_block_bind_group
-                .store(Arc::new(Some(animated_block_bind_group)));
-        }
-
-        self.gpu.queue.write_buffer(
-            (**self.mc.animated_block_buffer.load()).as_ref().unwrap(),
-            0,
-            bytemuck::cast_slice(d),
-        );
-    }
 
     pub fn submit_chunk_updates(&self, scene: &Scene) {
         let receiver = self.chunk_update_queue.1.lock();

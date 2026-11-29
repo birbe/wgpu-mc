@@ -1062,3 +1062,7 @@ pub unsafe extern "C" fn rp_draw_indirect(
         }
     }
 }
+
+pub fn texture_format(ordinal: u32) -> wgpu::TextureFormat {
+    RpFormat(ordinal).texture()
+}

@@ -46,7 +46,7 @@ struct VertexResult {
     @interpolate(flat) @location(17) int: u32
 };
 
-var<push_constant> section_pos: vec3i;
+var<immediate> section_pos: vec3i;
 
 @vertex
 fn vert(

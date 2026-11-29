@@ -13,8 +13,8 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::mc::entity::{BundledEntityInstances, Entity};
 use crate::mc::resource::ResourceProvider;
-use crate::render::atlas::{Atlas, TextureManager};
-use crate::render::pipeline::BLOCK_ATLAS;
+use crate::render::texture_array::{TextureArray, TextureManager};
+use crate::render::pipeline::BLOCK_TEXTURES;
 use crate::util::BindableBuffer;
 use crate::{Gpu, WmRenderer};
 
@@ -36,6 +36,19 @@ pub struct BlockManager {
     pub blocks: IndexMap<String, Block>,
 }
 
+impl BlockManager {
+    pub fn get_model_by_key<'a>(
+        &mut self,
+        block_name: &str,
+        key: impl IntoIterator<Item = (&'a str, &'a StateValue)> + Clone,
+        resource_provider: &dyn ResourceProvider,
+        block_textures: &TextureArray,
+    ) -> Option<(Arc<ModelMesh>, u16)> {
+        let block = self.blocks.get_mut(block_name)?;
+        block.get_model_by_key(key, resource_provider, block_textures, 0)
+    }
+}
+
 #[derive(Debug)]
 pub enum Block {
     Multipart(Multipart),
@@ -45,17 +58,17 @@ pub enum Block {
 impl Block {
     pub fn get_model(&self, key: u16, _seed: u8) -> Option<Arc<ModelMesh>> {
         Some(match &self {
-            Block::Multipart(multipart) => multipart.keys.read().get_index(key as usize)?.1.clone(),
+            Block::Multipart(multipart) => multipart.keys.get_index(key as usize)?.1.clone(),
             //TODO, random variant selection through weight and seed
             Block::Variants(variants) => variants.get_index(key as usize)?.1[0].clone(),
         })
     }
 
     pub fn get_model_by_key<'a>(
-        &self,
+        &mut self,
         key: impl IntoIterator<Item = (&'a str, &'a StateValue)> + Clone,
         resource_provider: &dyn ResourceProvider,
-        block_atlas: &Atlas,
+        block_textures: &TextureArray,
         //TODO use this
         _seed: u8,
     ) -> Option<(Arc<ModelMesh>, u16)> {
@@ -82,20 +95,17 @@ impl Block {
             .collect::<Vec<String>>()
             .join(",");
 
-        match &self {
+        match self {
             Block::Multipart(multipart) => {
-                {
-                    if let Some(full) = multipart.keys.read().get_full(&key_string) {
-                        return Some((full.2.clone(), full.0 as u16));
-                    }
+                if let Some(full) = multipart.keys.get_full(&key_string) {
+                    return Some((full.2.clone(), full.0 as u16));
                 }
 
-                let mesh = multipart.generate_mesh(key, resource_provider, block_atlas);
+                let mesh = multipart.generate_mesh(key, resource_provider, block_textures);
+                let index = multipart.keys.len() as u16;
+                multipart.keys.insert(key_string, mesh.clone());
 
-                let mut multipart_write = multipart.keys.write();
-                multipart_write.insert(key_string, mesh.clone());
-
-                Some((mesh, multipart_write.len() as u16 - 1))
+                Some((mesh, index))
             }
             Block::Variants(variants) => {
                 let full =
@@ -121,7 +131,7 @@ impl Block {
 #[derive(Debug)]
 pub struct Multipart {
     pub cases: Vec<schemas::blockstates::multipart::Case>,
-    pub keys: RwLock<IndexMap<String, Arc<ModelMesh>>>,
+    pub keys: IndexMap<String, Arc<ModelMesh>>,
 }
 
 impl Multipart {
@@ -130,7 +140,7 @@ impl Multipart {
         key: impl IntoIterator<Item = (&'a str, &'a schemas::blockstates::multipart::StateValue)>
         + Clone,
         resource_provider: &dyn ResourceProvider,
-        block_atlas: &Atlas,
+        block_textures: &TextureArray,
     ) -> Arc<ModelMesh> {
         let apply_variants = self.cases.iter().filter_map(|case| {
             if case.applies(key.clone()) {
@@ -143,7 +153,7 @@ impl Multipart {
         let mesh = ModelMesh::bake(
             apply_variants.into_iter().flatten(),
             resource_provider,
-            block_atlas,
+            block_textures,
         )
         .unwrap();
 
@@ -260,32 +270,19 @@ impl Scene {
 
 /// Minecraft-specific state and data structures go in here
 pub struct MinecraftState {
-    pub block_manager: RwLock<BlockManager>,
-
-    pub entity_models: RwLock<HashMap<String, Arc<Entity>>>,
+    pub block_manager: ArcSwap<Option<Arc<BlockManager>>>,
 
     pub resource_provider: Arc<dyn ResourceProvider>,
     pub texture_manager: TextureManager,
-
-    pub animated_block_buffer: ArcSwap<Option<wgpu::Buffer>>,
-    pub animated_block_bind_group: ArcSwap<Option<wgpu::BindGroup>>,
 }
 
 impl MinecraftState {
     #[must_use]
     pub fn new(wgpu_state: &Gpu, resource_provider: Arc<dyn ResourceProvider>) -> Self {
         MinecraftState {
-            entity_models: RwLock::new(HashMap::new()),
-
             texture_manager: TextureManager::new(wgpu_state),
-
-            block_manager: RwLock::new(BlockManager {
-                blocks: IndexMap::new(),
-            }),
+            block_manager: ArcSwap::from_pointee(None),
             resource_provider,
-
-            animated_block_buffer: ArcSwap::new(Arc::new(None)),
-            animated_block_bind_group: ArcSwap::new(Arc::new(None)),
         }
     }
 
@@ -306,85 +303,87 @@ impl MinecraftState {
     ///     [("minecraft:anvil", &ResourcePath("minecraft:blockstates/anvil.json".into()))]
     /// );
     /// ```
+    pub fn build_blocks<'a>(
+        &self,
+        wm: &WmRenderer,
+        block_states: impl IntoIterator<Item = (impl AsRef<str>, &'a ResourcePath)>,
+    ) -> BlockManager {
+        let textures = self.texture_manager.textures.read();
+        let block_textures = textures.get(BLOCK_TEXTURES).unwrap();
+        let mut blocks = IndexMap::new();
+
+        block_states.into_iter().for_each(|(block_name, block_state)| {
+            let blockstates: schemas::BlockStates =
+                serde_json::from_str(&self.resource_provider.get_string(block_state).unwrap())
+                    .unwrap();
+
+            let block = match &blockstates {
+                schemas::BlockStates::Variants { variants } => {
+                    let meshes: IndexMap<Vec<(String, StateValue)>, Vec<Arc<ModelMesh>>> = variants
+                        .iter()
+                        .map(|(variant_id, variant)| {
+                            let key_iter = if !variant_id.is_empty() {
+                                variant_id
+                                    .split(',')
+                                    .filter_map(|kv_pair| {
+                                        let mut split = kv_pair.split('=');
+                                        if kv_pair.is_empty() {
+                                            return None;
+                                        }
+                                        Some((
+                                            split.next().unwrap().to_string(),
+                                            match split.next().unwrap() {
+                                                "true" => StateValue::Bool(true),
+                                                "false" => StateValue::Bool(false),
+                                                other => StateValue::String(other.into()),
+                                            },
+                                        ))
+                                    })
+                                    .collect::<Vec<_>>()
+                            } else {
+                                vec![]
+                            };
+                            (
+                                key_iter,
+                                variant
+                                    .models()
+                                    .iter()
+                                    .map(|variation| {
+                                        Arc::new(
+                                            ModelMesh::bake(
+                                                std::slice::from_ref(variation),
+                                                &*self.resource_provider,
+                                                block_textures,
+                                            )
+                                            .unwrap(),
+                                        )
+                                    })
+                                    .collect::<Vec<Arc<ModelMesh>>>(),
+                            )
+                        })
+                        .collect();
+                    Block::Variants(meshes)
+                }
+                schemas::BlockStates::Multipart { cases } => Block::Multipart(Multipart {
+                    cases: cases.clone(),
+                    keys: IndexMap::new(),
+                }),
+            };
+            blocks.insert(String::from(block_name.as_ref()), block);
+        });
+
+        block_textures.upload(wm);
+        BlockManager { blocks }
+    }
+
     pub fn bake_blocks<'a>(
         &self,
         wm: &WmRenderer,
         block_states: impl IntoIterator<Item = (impl AsRef<str>, &'a ResourcePath)>,
     ) {
-        let mut block_manager = self.block_manager.write();
-        let atlases = self.texture_manager.atlases.read();
-        let block_atlas = atlases.get(BLOCK_ATLAS).unwrap();
-
-        //Figure out which block models there are
-        block_states
-            .into_iter()
-            .for_each(|(block_name, block_state)| {
-                let blockstates: schemas::BlockStates =
-                    serde_json::from_str(&self.resource_provider.get_string(block_state).unwrap())
-                        .unwrap();
-
-                let block = match &blockstates {
-                    schemas::BlockStates::Variants { variants } => {
-                        let meshes: IndexMap<Vec<(String, StateValue)>, Vec<Arc<ModelMesh>>> =
-                            variants
-                                .iter()
-                                .map(|(variant_id, variant)| {
-                                    let key_iter = if !variant_id.is_empty() {
-                                        variant_id
-                                            .split(',')
-                                            .filter_map(|kv_pair| {
-                                                let mut split = kv_pair.split('=');
-                                                if kv_pair.is_empty() {
-                                                    return None;
-                                                }
-
-                                                Some((
-                                                    split.next().unwrap().to_string(),
-                                                    match split.next().unwrap() {
-                                                        "true" => StateValue::Bool(true),
-                                                        "false" => StateValue::Bool(false),
-                                                        other => StateValue::String(other.into()),
-                                                    },
-                                                ))
-                                            })
-                                            .collect::<Vec<_>>()
-                                    } else {
-                                        vec![]
-                                    };
-
-                                    (
-                                        key_iter,
-                                        variant
-                                            .models()
-                                            .iter()
-                                            .map(|variation| {
-                                                Arc::new(
-                                                    ModelMesh::bake(
-                                                        std::slice::from_ref(variation),
-                                                        &*self.resource_provider,
-                                                        block_atlas,
-                                                    )
-                                                    .unwrap(),
-                                                )
-                                            })
-                                            .collect::<Vec<Arc<ModelMesh>>>(),
-                                    )
-                                })
-                                .collect();
-
-                        Block::Variants(meshes)
-                    }
-                    schemas::BlockStates::Multipart { cases } => Block::Multipart(Multipart {
-                        cases: cases.clone(),
-                        keys: RwLock::new(IndexMap::new()),
-                    }),
-                };
-
-                block_manager
-                    .blocks
-                    .insert(String::from(block_name.as_ref()), block);
-            });
-
-        block_atlas.upload(wm);
+        let manager = self.build_blocks(wm, block_states);
+        self.block_manager.store(Arc::new(Some(Arc::new(manager))));
     }
+
+
 }

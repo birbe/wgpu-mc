@@ -40,7 +40,7 @@ Minecraft 26.3
             ├─ Scene                       sections, entity instances, sky, effects
             ├─ terrain mesher              mc::chunk / mc::block
             ├─ entity mesher               mc::entity
-            ├─ texture manager             atlases now, texture arrays next
+            ├─ texture manager             texture arrays (fixed 64px layers)
             └─ frame integration           records engine terrain into MC's pass
 ```
 
@@ -53,6 +53,10 @@ Minecraft 26.3
 - `RenderGraph` is the data-driven pipeline graph defined by `graph.yaml`.
 - `mc::block` loads and bakes block models; `mc::chunk` meshes sections;
   `mc::entity` bakes entity models and instance transforms.
+- Block models are frozen into `Arc<BlockManager>` after registry bake. Section
+  meshing reads the frozen model set without a `block_manager` lock.
+- Terrain textures are `texture_2d_array` layers with a fixed layer size. The atlas
+  allocator, `guillotiere`, atlas UV packing, and atlas lock set are gone.
 - `wgpu-mc-jni` is the bridge, not the renderer. It should stay thin: ABI, host
   object wrappers, and engine entry points.
 
@@ -134,6 +138,27 @@ Do not call back into Java per face or per blockstate lookup. Push bulk data onc
 This removes `helperGetBlockColor` / `helperSetBlockStateIndex`-style callbacks and
 keeps the hot meshing path entirely native.
 
+### Vertex format
+
+Terrain vertices are now an explicit 16-byte struct instead of a hand-packed bit
+format:
+
+```rust
+position: [u8; 3]      // section-local, 1/16 block units
+normal_flags: u8       // 3 flags + 3-bit normal
+uv: [u16; 2]
+sprite_layer: u16
+light: u8
+ao: u8
+color: [u8; 3]
+padding: u8
+```
+
+The shader decodes four `u32` words per vertex and samples
+`texture_2d_array` with `sprite_layer`. Splitting these fields into separate linear
+vertex buffers is the next format step; the current struct is deliberately explicit
+so that change is mechanical.
+
 ### Terrain coexistence
 
 Keep Java terrain for comparison during the transition. Add a keybind (for example
@@ -178,15 +203,23 @@ of truth and make the renderer consume it rather than hard-code pipeline state.
 
 ## Texture arrays
 
-Atlases are a transitional artefact. The target is a `texture_2d_array` (or paged
-array) with a sprite/layer index in the vertex data.
+The atlas has been removed. `render::texture_array::TextureArray` owns a
+`texture_2d_array`; each sprite gets one layer. `SpriteTable`-style lookup is currently
+the `get_sprite` map inside `TextureArray`.
 
-- Each sprite becomes an array layer, with mipmaps generated per layer.
-- Animated sprites update their layer in place.
-- Terrain/entity vertex formats gain a sprite/layer attribute.
-- Sprites with very different sizes may require paging or grouping; decide after the
-  first array implementation.
-- Until the engine owns the terrain pass, Minecraft's `Sampler0` atlas path remains.
+Current implementation:
+- 64×64 fixed layers, 2048 layers, RGBA8.
+- Sprite UVs are local pixel coordinates; the shader divides by 64 and samples the
+  sprite layer.
+- Animated sprites are not implemented yet; the first frame is used.
+- Oversized sprites are skipped with a warning.
+- Vertex data carries `sprite_layer` in the terrain `Vertex` structure.
+
+Next:
+- Paging/grouping for packs larger than the layer budget.
+- Per-layer mip generation.
+- Animated sprite metadata and layer updates.
+- Separate vertex streams (position/UV/light) once the format settles.
 
 ## GPU meshing (experiment, separate worktree)
 
@@ -212,16 +245,23 @@ This work is isolated in a git worktree and reports back before merging.
 - Version bumps and wgpu 30 migration applied on `update/mc-26.3-wgpu30`.
 - `cargo check --workspace` passes.
 - Gradle dependency resolution fixed (Mojang-patched LWJGL).
-- `compileJava` currently fails as expected: the Java backend targets the removed
-  Blaze3D API and must be ported to Renderpearl.
+- `./gradlew :wgpu-mc-fabric:compileJava` passes.
+- Legacy Blaze3D bridge files were deleted from the Rust bridge; the Renderpearl
+  bridge is the only active path. Removed: `blaze.rs`, `renderer.rs`, `palette.rs`,
+  `pia.rs`, `lighting.rs`, `gl.rs`, `entity.rs` (old JNI), `alloc.rs`, and `settings.rs`.
+  The old Java Blaze pipeline/mixins/access widener were removed as well.
+- The block manager is frozen into `Arc<BlockManager>` after registry bake; section
+  meshing reads it without a lock.
+- `WmArena` was deleted.
+- Atlas code was deleted; `TextureArray` is in use with fixed 64px layers.
+- The demo crate is now an offscreen engine smoke test (not required to run yet).
+- Terrain vertices use the explicit 16-byte struct above.
 
 ## Open decisions
 
-- Exact Java helper callback location for the engine (old `dev.birb.wgpu.render.Wgpu`
-  vs. the new bridge package).
-- Section ABI: raw palette + `BitStorage` words (preferred) vs. old handle-based
-  `JavaPalette` / `PackedIntegerArray`.
-- When to switch terrain from Minecraft's atlas pipeline to the engine's texture-array
-  pipeline.
+- Section ABI: replace the temporary section-array copies with one critical/native
+  buffer.
 - Entity capture path for 26.3 `SubmitNode` / `ModelFeatureRenderer`.
 - OIT integration once the engine owns transparency.
+- Texture-array paging policy for very large resource packs.
+- When to split terrain vertex attributes into separate linear buffers.

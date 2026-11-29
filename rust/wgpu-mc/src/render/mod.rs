@@ -1,4 +1,4 @@
-pub mod atlas;
+pub mod texture_array;
 pub mod entity;
 pub mod graph;
 pub mod pipeline;
