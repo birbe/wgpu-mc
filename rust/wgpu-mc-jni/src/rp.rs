@@ -10,6 +10,7 @@ use std::ffi::c_void;
 use std::io::{Cursor, Read};
 
 use byteorder::{LittleEndian, ReadBytesExt};
+use serde::Deserialize;
 
 use wgpu_mc::WmRenderer;
 use wgpu_mc::wgpu;
@@ -140,7 +141,7 @@ impl RpFormat {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum UniformKind {
     Uniform,
     TexelBuffer,
@@ -157,8 +158,8 @@ pub struct RpPipeline {
     name: String,
     with_depth: Option<wgpu::RenderPipeline>,
     without_depth: Option<wgpu::RenderPipeline>,
-    bind_group_layout: wgpu::BindGroupLayout,
-    bindings: Vec<BindingKind>,
+    bind_group_layouts: Vec<wgpu::BindGroupLayout>,
+    bindings: Vec<Option<(u32, BindingKind)>>,
     push_size: u32,
 }
 
@@ -180,7 +181,7 @@ pub struct RpRenderPass {
     has_depth: bool,
     pipeline: Option<*const RpPipeline>,
     uniforms: Vec<Option<UniformValue>>,
-    bind_group: Option<wgpu::BindGroup>,
+    bind_groups: Vec<Option<wgpu::BindGroup>>,
     dirty: bool,
     index_format: wgpu::IndexFormat,
 }
@@ -312,6 +313,164 @@ fn map_blend(
     }
 }
 
+#[derive(Clone, Debug)]
+enum RefKind {
+    Buffer,
+    Texture,
+    Sampler,
+    Combined,
+}
+
+#[derive(Clone, Debug)]
+struct Reflected {
+    name: String,
+    set: u32,
+    binding: u32,
+    kind: RefKind,
+    dim: Option<wgpu::TextureViewDimension>,
+}
+
+fn reflect_spirv(bytes: &[u8]) -> Vec<Reflected> {
+    let Some(words) = spirv_words(bytes) else {
+        return Vec::new();
+    };
+    let mut names = std::collections::HashMap::new();
+    let mut decorations: std::collections::HashMap<u32, (Option<u32>, Option<u32>)> =
+        std::collections::HashMap::new();
+    let mut types = std::collections::HashMap::new();
+    let mut pointers = std::collections::HashMap::new();
+    let mut image_dims = std::collections::HashMap::new();
+    let mut sampled_dims = std::collections::HashMap::new();
+    let mut variables = Vec::new();
+
+    let mut index = 5;
+    while index < words.len() {
+        let word_count = (words[index] >> 16) as usize;
+        let opcode = words[index] & 0xffff;
+        if word_count == 0 || index + word_count > words.len() {
+            break;
+        }
+        let operands = &words[index + 1..index + word_count];
+        match opcode {
+            5 if operands.len() >= 2 => {
+                let id = operands[0];
+                let bytes = operands[1..]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .take_while(|byte| *byte != 0)
+                    .collect::<Vec<u8>>();
+                if let Ok(name) = String::from_utf8(bytes) {
+                    names.insert(id, name);
+                }
+            }
+            71 if operands.len() >= 3 => {
+                let id = operands[0];
+                let decoration = operands[1];
+                let value = operands[2];
+                let entry = decorations.entry(id).or_insert((None, None));
+                match decoration {
+                    33 => entry.1 = Some(value),
+                    34 => entry.0 = Some(value),
+                    _ => {}
+                }
+            }
+            25 | 26 | 27 => {
+                // OpTypeImage / OpTypeSampler / OpTypeSampledImage
+                if let Some(&id) = operands.first() {
+                    types.insert(
+                        id,
+                        match opcode {
+                            25 => RefKind::Texture,
+                            26 => RefKind::Sampler,
+                            _ => RefKind::Combined,
+                        },
+                    );
+                    if opcode == 25 {
+                        let dim = operands.get(2).copied().unwrap_or(1);
+                        image_dims.insert(id, dim);
+                    } else if opcode == 27 {
+                        if let Some(&image) = operands.get(1) {
+                            if let Some(&dim) = image_dims.get(&image) {
+                                sampled_dims.insert(id, dim);
+                            }
+                        }
+                    }
+                }
+            }
+            30 => {
+                // OpTypeStruct
+                if let Some(&id) = operands.first() {
+                    types.insert(id, RefKind::Buffer);
+                }
+            }
+            32 if operands.len() >= 3 => {
+                // OpTypePointer: result id, storage class, pointee
+                pointers.insert(operands[0], (operands[1], operands[2]));
+            }
+            59 if operands.len() >= 3 => {
+                // OpVariable: result type, result id, storage class
+                variables.push((operands[1], operands[0], operands[2]));
+            }
+            _ => {}
+        }
+        index += word_count;
+    }
+
+    let mut result = Vec::new();
+    for (id, variable_type, storage) in variables {
+        let name = names
+            .get(&id)
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .or_else(|| {
+                pointers
+                    .get(&variable_type)
+                    .and_then(|(_, pointee)| names.get(pointee))
+                    .filter(|name| !name.is_empty())
+                    .cloned()
+            });
+        let Some(name) = name else {
+            continue;
+        };
+        let Some((set, Some(binding))) = decorations
+            .get(&id)
+            .map(|(set, binding)| (set.unwrap_or(0), *binding))
+        else {
+            continue;
+        };
+        let pointee = pointers.get(&variable_type).map(|(_, pointee)| *pointee);
+        let kind = match storage {
+            2 | 12 => RefKind::Buffer,
+            0 => pointee
+                .and_then(|pointee| types.get(&pointee))
+                .cloned()
+                .unwrap_or(RefKind::Texture),
+            _ => continue,
+        };
+        let dim = pointee
+            .and_then(|pointee| {
+                sampled_dims
+                    .get(&pointee)
+                    .or_else(|| image_dims.get(&pointee))
+            })
+            .and_then(|dim| match dim {
+                0 => Some(wgpu::TextureViewDimension::D1),
+                1 => Some(wgpu::TextureViewDimension::D2),
+                2 => Some(wgpu::TextureViewDimension::D3),
+                3 => Some(wgpu::TextureViewDimension::Cube),
+                _ => None,
+            });
+        result.push(Reflected {
+            name,
+            set,
+            binding,
+            kind,
+            dim,
+        });
+    }
+    result
+}
+
 fn spirv_words(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() % 4 != 0 {
         return None;
@@ -423,6 +582,529 @@ struct ShaderSpec {
     data: ShaderData,
 }
 
+#[derive(Deserialize)]
+struct JsonPipelineSpec {
+    name: String,
+    shaders: Vec<JsonShader>,
+    vertex_buffers: Vec<JsonVertexBuffer>,
+    attribs: Vec<JsonAttrib>,
+    bind_groups: Vec<JsonBindGroup>,
+    uniforms: Vec<JsonUniform>,
+    push_constants: u32,
+    depth: Option<JsonDepth>,
+    polygon: u32,
+    cull: bool,
+    targets: Vec<Option<JsonTarget>>,
+    topology: u32,
+}
+
+#[derive(Deserialize)]
+struct JsonShader {
+    stage: u32,
+    entry: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    directives: String,
+    #[serde(default)]
+    spirv: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct JsonVertexBuffer {
+    slot: u32,
+    stride: u32,
+    step_rate: u32,
+}
+
+#[derive(Deserialize)]
+struct JsonAttrib {
+    slot: u32,
+    location: u32,
+    offset: u32,
+    format: u32,
+}
+
+#[derive(Deserialize)]
+struct JsonBindGroup {
+    set: u32,
+    uniforms: Vec<JsonUniform>,
+}
+
+#[derive(Deserialize)]
+struct JsonUniform {
+    name: String,
+    kind: u32,
+}
+
+#[derive(Deserialize)]
+struct JsonDepth {
+    write: bool,
+    test: u32,
+    bias_constant: f32,
+    bias_slope: f32,
+}
+
+#[derive(Deserialize)]
+struct JsonTarget {
+    format: u32,
+    write_mask: u32,
+    blend: bool,
+    #[serde(default)]
+    src_color: u32,
+    #[serde(default)]
+    dst_color: u32,
+    #[serde(default)]
+    color_op: u32,
+    #[serde(default)]
+    src_alpha: u32,
+    #[serde(default)]
+    dst_alpha: u32,
+    #[serde(default)]
+    alpha_op: u32,
+}
+
+fn json_stage(value: u32) -> naga::ShaderStage {
+    match value {
+        0 => naga::ShaderStage::Vertex,
+        1 => naga::ShaderStage::Fragment,
+        other => panic!("unsupported shader stage {other}"),
+    }
+}
+
+fn json_uniform_kind(value: u32) -> UniformKind {
+    match value {
+        0 => UniformKind::Uniform,
+        1 => UniformKind::TexelBuffer,
+        2 => UniformKind::Sampler,
+        other => panic!("unsupported uniform kind {other}"),
+    }
+}
+
+fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
+    let spec: JsonPipelineSpec = match serde_json::from_slice(spec) {
+        Ok(spec) => spec,
+        Err(error) => {
+            log::error!("failed to parse host pipeline JSON: {error}");
+            return std::ptr::null_mut();
+        }
+    };
+    log::debug!("compiling host pipeline {}", spec.name);
+
+    let mut reflected = std::collections::HashMap::new();
+    for shader in &spec.shaders {
+        for descriptor in reflect_spirv(&shader.spirv) {
+            reflected.insert(descriptor.name.clone(), descriptor);
+        }
+    }
+
+    let mut group_bindings = std::collections::HashMap::new();
+    for group in &spec.bind_groups {
+        let mut binding = 0;
+        for uniform in &group.uniforms {
+            let kind = json_uniform_kind(uniform.kind);
+            group_bindings.insert(uniform.name.clone(), (group.set, binding, kind));
+            binding += if kind == UniformKind::Sampler { 2 } else { 1 };
+        }
+    }
+
+    // Source shaders are compiled through the engine's GLSL shim, which only
+    // supports a single bind group. Flatten their sets. SPIR-V pipelines keep
+    // their real descriptor sets.
+    let source_path = spec.shaders.iter().all(|shader| shader.source.is_some());
+    let mut descriptors = Vec::with_capacity(spec.uniforms.len());
+    for uniform in &spec.uniforms {
+        let kind = json_uniform_kind(uniform.kind);
+        let descriptor = reflected
+            .get(&uniform.name)
+            .cloned()
+            .or_else(|| {
+                group_bindings
+                    .get(&uniform.name)
+                    .map(|(set, binding, kind)| Reflected {
+                        name: uniform.name.clone(),
+                        set: *set,
+                        binding: *binding,
+                        kind: match kind {
+                            UniformKind::Uniform | UniformKind::TexelBuffer => RefKind::Buffer,
+                            UniformKind::Sampler => RefKind::Combined,
+                        },
+                        dim: None,
+                    })
+            })
+            .unwrap_or(Reflected {
+                name: uniform.name.clone(),
+                set: 0,
+                binding: 0,
+                kind: match kind {
+                    UniformKind::Uniform | UniformKind::TexelBuffer => RefKind::Buffer,
+                    UniformKind::Sampler => RefKind::Combined,
+                },
+                dim: None,
+            });
+        descriptors.push((kind, descriptor));
+    }
+
+    let max_set = if source_path {
+        0
+    } else {
+        descriptors
+            .iter()
+            .map(|(_, descriptor)| descriptor.set)
+            .max()
+            .unwrap_or(0)
+    };
+    if max_set as usize + 1 > wm.gpu.device.limits().max_bind_groups as usize {
+        log::error!(
+            "pipeline {} needs {} bind groups, device limit is {}",
+            spec.name,
+            max_set + 1,
+            wm.gpu.device.limits().max_bind_groups
+        );
+        return std::ptr::null_mut();
+    }
+
+    let mut bgl_entries: Vec<Vec<wgpu::BindGroupLayoutEntry>> =
+        (0..=max_set).map(|_| Vec::new()).collect();
+    let mut bindings: Vec<Option<(u32, BindingKind)>> = vec![None; descriptors.len()];
+    let mut uniform_map = std::collections::HashMap::new();
+
+    let mut next_binding = vec![0u32; max_set as usize + 1];
+    let mut next_aux = vec![0u32; max_set as usize + 1];
+    for (set, next) in next_aux.iter_mut().enumerate() {
+        *next = descriptors
+            .iter()
+            .filter(|(_, descriptor)| descriptor.set as usize == set)
+            .map(|(_, descriptor)| descriptor.binding)
+            .max()
+            .unwrap_or(0)
+            + 1;
+    }
+
+    for (index, (kind, descriptor)) in descriptors.iter().enumerate() {
+        let set = if source_path {
+            0
+        } else {
+            descriptor.set as usize
+        };
+        let visible = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        match kind {
+            UniformKind::Uniform | UniformKind::TexelBuffer => {
+                let binding = if source_path {
+                    next_binding[0]
+                } else {
+                    descriptor.binding
+                };
+                next_binding[set] = binding + 1;
+                let ty = if *kind == UniformKind::TexelBuffer {
+                    wgpu::BufferBindingType::Storage { read_only: true }
+                } else {
+                    wgpu::BufferBindingType::Uniform
+                };
+                bgl_entries[set].push(wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: visible,
+                    ty: wgpu::BindingType::Buffer {
+                        ty,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+                bindings[index] = Some((set as u32, BindingKind::Buffer { binding }));
+                uniform_map.insert(descriptor.name.clone(), (set as u32, binding));
+            }
+            UniformKind::Sampler => {
+                let texture = if source_path {
+                    next_binding[0]
+                } else {
+                    next_aux[set]
+                };
+                let sampler = texture + 1;
+                next_binding[set] = texture + 2;
+                next_aux[set] = texture + 2;
+                bgl_entries[set].push(wgpu::BindGroupLayoutEntry {
+                    binding: texture,
+                    visibility: visible,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: descriptor.dim.unwrap_or(wgpu::TextureViewDimension::D2),
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+                bgl_entries[set].push(wgpu::BindGroupLayoutEntry {
+                    binding: sampler,
+                    visibility: visible,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                });
+                bindings[index] = Some((set as u32, BindingKind::Texture { texture, sampler }));
+                uniform_map.insert(
+                    format!("{}_wm_texshim", descriptor.name),
+                    (set as u32, texture),
+                );
+                uniform_map.insert(
+                    format!("{}_wm_sampler", descriptor.name),
+                    (set as u32, sampler),
+                );
+            }
+        }
+    }
+
+    let mut shader_specs = Vec::with_capacity(spec.shaders.len());
+    for shader in &spec.shaders {
+        let stage = json_stage(shader.stage);
+        let data = if let Some(source) = &shader.source {
+            ShaderData::Glsl {
+                source: source.clone(),
+                directives: shader.directives.clone(),
+            }
+        } else {
+            ShaderData::SpirV(shader.spirv.clone())
+        };
+        shader_specs.push(ShaderSpec {
+            stage,
+            entry: shader.entry.clone(),
+            data,
+        });
+    }
+
+    let mut shader_modules: Vec<(naga::ShaderStage, String, wgpu::ShaderModule)> = Vec::new();
+    for shader in shader_specs {
+        let module = match shader.data {
+            ShaderData::Glsl { source, directives } => {
+                let source =
+                    crate::shader_shim::resolve_includes(&source, &*wm.mc.resource_provider);
+                let shimmed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::shader_shim::shim_stage(&source, &directives, shader.stage, &uniform_map)
+                })) {
+                    Ok(Ok(shimmed)) => shimmed,
+                    Ok(Err(error)) => {
+                        log::error!("failed to shim {}: {error}", spec.name);
+                        return std::ptr::null_mut();
+                    }
+                    Err(_) => {
+                        log::error!("shader shim panicked for {}", spec.name);
+                        return std::ptr::null_mut();
+                    }
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    wm.gpu
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(&spec.name),
+                            source: wgpu::ShaderSource::Glsl {
+                                shader: Cow::Owned(shimmed),
+                                stage: shader.stage,
+                                defines: &[],
+                            },
+                        })
+                })) {
+                    Ok(module) => module,
+                    Err(_) => {
+                        log::error!("failed to create shader module for {}", spec.name);
+                        return std::ptr::null_mut();
+                    }
+                }
+            }
+            ShaderData::SpirV(bytes) => {
+                let words = strip_spirv_debug_info(&bytes)
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                    .collect::<Vec<_>>();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    wm.gpu
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(&spec.name),
+                            source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
+                        })
+                })) {
+                    Ok(module) => module,
+                    Err(_) => {
+                        log::error!("failed to create SPIR-V shader module for {}", spec.name);
+                        return std::ptr::null_mut();
+                    }
+                }
+            }
+        };
+        shader_modules.push((shader.stage, shader.entry, module));
+    }
+
+    let mut vertex_layouts = Vec::with_capacity(spec.vertex_buffers.len());
+    for buffer in &spec.vertex_buffers {
+        vertex_layouts.push((
+            buffer.slot,
+            wgpu::VertexBufferLayout {
+                array_stride: buffer.stride as u64,
+                step_mode: if buffer.step_rate == 0 {
+                    wgpu::VertexStepMode::Vertex
+                } else {
+                    wgpu::VertexStepMode::Instance
+                },
+                attributes: &[],
+            },
+        ));
+    }
+    for (slot, layout) in vertex_layouts.iter_mut() {
+        let attrs: Vec<wgpu::VertexAttribute> = spec
+            .attribs
+            .iter()
+            .filter(|attrib| attrib.slot == *slot)
+            .map(|attrib| wgpu::VertexAttribute {
+                format: RpFormat(attrib.format).vertex(),
+                offset: attrib.offset as u64,
+                shader_location: attrib.location,
+            })
+            .collect();
+        layout.attributes = Box::leak(attrs.into_boxed_slice());
+    }
+    let max_slot = vertex_layouts
+        .iter()
+        .map(|(slot, _)| *slot)
+        .max()
+        .unwrap_or(0);
+    let mut slots: Vec<Option<wgpu::VertexBufferLayout>> = (0..=max_slot).map(|_| None).collect();
+    for (slot, layout) in vertex_layouts {
+        slots[slot as usize] = Some(layout);
+    }
+
+    let bind_group_layouts: Vec<wgpu::BindGroupLayout> = bgl_entries
+        .iter()
+        .enumerate()
+        .map(|(set, entries)| {
+            wm.gpu
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(&format!("{} set {set}", spec.name)),
+                    entries,
+                })
+        })
+        .collect();
+    let layout_refs: Vec<Option<&wgpu::BindGroupLayout>> =
+        bind_group_layouts.iter().map(Some).collect();
+    let layout = wm
+        .gpu
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(&spec.name),
+            bind_group_layouts: &layout_refs,
+            immediate_size: spec.push_constants,
+        });
+
+    let vertex_module = shader_modules
+        .iter()
+        .find(|(stage, _, _)| *stage == naga::ShaderStage::Vertex);
+    let fragment_module = shader_modules
+        .iter()
+        .find(|(stage, _, _)| *stage == naga::ShaderStage::Fragment);
+    let (Some((_, vertex_entry, vertex_module)), Some((_, fragment_entry, fragment_module))) =
+        (vertex_module, fragment_module)
+    else {
+        log::error!("pipeline {} is missing a shader stage", spec.name);
+        return std::ptr::null_mut();
+    };
+
+    let depth_state = spec.depth.as_ref().map(|depth| wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(depth.write),
+        depth_compare: Some(map_compare(depth.test)),
+        stencil: Default::default(),
+        bias: wgpu::DepthBiasState {
+            constant: depth.bias_constant as i32,
+            slope_scale: depth.bias_slope,
+            clamp: 0.0,
+        },
+    });
+
+    let mut color_targets: Vec<Option<wgpu::ColorTargetState>> = Vec::new();
+    for target in &spec.targets {
+        color_targets.push(target.as_ref().map(|target| wgpu::ColorTargetState {
+            format: RpFormat(target.format).texture(),
+            blend: if target.blend {
+                Some(map_blend(
+                    target.src_color,
+                    target.dst_color,
+                    target.color_op,
+                    target.src_alpha,
+                    target.dst_alpha,
+                    target.alpha_op,
+                ))
+            } else {
+                None
+            },
+            write_mask: map_write_mask(target.write_mask),
+        }));
+    }
+
+    let primitive = wgpu::PrimitiveState {
+        topology: map_topology(spec.topology),
+        strip_index_format: None,
+        front_face: wgpu::FrontFace::Ccw,
+        cull_mode: if spec.cull {
+            Some(wgpu::Face::Back)
+        } else {
+            None
+        },
+        unclipped_depth: false,
+        polygon_mode: map_polygon(spec.polygon),
+        conservative: false,
+    };
+
+    let make = |depth_stencil: Option<wgpu::DepthStencilState>| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wm.gpu
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&spec.name),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: vertex_module,
+                        entry_point: Some(vertex_entry),
+                        compilation_options: Default::default(),
+                        buffers: &slots,
+                    },
+                    primitive: primitive.clone(),
+                    depth_stencil,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: fragment_module,
+                        entry_point: Some(fragment_entry),
+                        compilation_options: Default::default(),
+                        targets: &color_targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        }))
+        .ok()
+    };
+
+    let depth_compatible = depth_state.clone().unwrap_or(wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(wgpu::CompareFunction::Always),
+        stencil: Default::default(),
+        bias: Default::default(),
+    });
+    let with_depth = make(Some(depth_compatible));
+    let without_depth = make(None);
+    if with_depth.is_none() && without_depth.is_none() {
+        log::error!("failed to create render pipeline for {}", spec.name);
+        return std::ptr::null_mut();
+    }
+
+    Box::into_raw(Box::new(RpPipeline {
+        name: spec.name,
+        with_depth,
+        without_depth,
+        bind_group_layouts,
+        bindings,
+        push_size: spec.push_constants,
+    })) as *mut c_void
+}
+
 /// Compile a Renderpearl pipeline description.
 ///
 /// Returns a null pointer if the shaders cannot be compiled; the host treats that as
@@ -434,6 +1116,9 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     spec_len: usize,
 ) -> *mut c_void {
     let spec = unsafe { std::slice::from_raw_parts(spec, spec_len) };
+    if spec.first() == Some(&b'{') {
+        return compile_json_pipeline(wm, spec);
+    }
     let mut c = Cursor::new(spec);
     assert_eq!(c.read_u32::<LittleEndian>().unwrap(), PIPELINE_MAGIC);
     let _version = c.read_u16::<LittleEndian>().unwrap();
@@ -515,90 +1200,167 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         slots[slot as usize] = Some(layout);
     }
 
-    let uniform_count = c.read_u32::<LittleEndian>().unwrap();
-    let mut uniform_names = Vec::with_capacity(uniform_count as usize);
-    let mut uniform_kinds = Vec::with_capacity(uniform_count as usize);
-    let mut bgl_entries = Vec::new();
-    let mut bindings = Vec::with_capacity(uniform_count as usize);
-    let mut next_binding = 0u32;
-    for _ in 0..uniform_count {
-        uniform_names.push(read_string(&mut c));
-        let kind = match c.read_u32::<LittleEndian>().unwrap() {
-            0 => UniformKind::Uniform,
-            1 => UniformKind::TexelBuffer,
-            2 => UniformKind::Sampler,
-            other => panic!("unsupported uniform kind {other}"),
-        };
-        let _format = c.read_u32::<LittleEndian>().unwrap();
-        uniform_kinds.push(kind);
-        match kind {
-            UniformKind::Uniform => {
-                bgl_entries.push(wgpu::BindGroupLayoutEntry {
-                    binding: next_binding,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                });
-                bindings.push(BindingKind::Buffer {
-                    binding: next_binding,
-                });
-                next_binding += 1;
-            }
-            UniformKind::TexelBuffer => {
-                bgl_entries.push(wgpu::BindGroupLayoutEntry {
-                    binding: next_binding,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                });
-                bindings.push(BindingKind::Buffer {
-                    binding: next_binding,
-                });
-                next_binding += 1;
-            }
-            UniformKind::Sampler => {
-                bgl_entries.push(wgpu::BindGroupLayoutEntry {
-                    binding: next_binding,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                });
-                bgl_entries.push(wgpu::BindGroupLayoutEntry {
-                    binding: next_binding + 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                });
-                bindings.push(BindingKind::Texture {
-                    texture: next_binding,
-                    sampler: next_binding + 1,
-                });
-                next_binding += 2;
+    let set_count = c.read_u32::<LittleEndian>().unwrap();
+    let mut uniform_names = Vec::new();
+    let mut uniform_kinds = Vec::new();
+    let mut java_sets = Vec::new();
+    let mut java_bindings = Vec::new();
+    for set in 0..set_count {
+        let uniform_count = c.read_u32::<LittleEndian>().unwrap();
+        let mut next_binding = 0u32;
+        for _ in 0..uniform_count {
+            let name = read_string(&mut c);
+            let kind = match c.read_u32::<LittleEndian>().unwrap() {
+                0 => UniformKind::Uniform,
+                1 => UniformKind::TexelBuffer,
+                2 => UniformKind::Sampler,
+                other => panic!("unsupported uniform kind {other}"),
+            };
+            let _format = c.read_u32::<LittleEndian>().unwrap();
+            uniform_names.push(name);
+            uniform_kinds.push(kind);
+            java_sets.push(set);
+            java_bindings.push(next_binding);
+            next_binding += if kind == UniformKind::Sampler { 2 } else { 1 };
+        }
+    }
+
+    // SPIR-V has the real descriptor-set and binding decorations. Renderpearl's
+    // flattened uniform list does not preserve that metadata, so recover it by
+    // name from the shaders before constructing the pipeline layout.
+    let mut reflected = std::collections::HashMap::new();
+    for shader in &shader_specs {
+        if let ShaderData::SpirV(bytes) = &shader.data {
+            for descriptor in reflect_spirv(bytes) {
+                reflected.insert(descriptor.name.clone(), descriptor);
             }
         }
     }
 
+    let java_descriptors: Vec<Reflected> = uniform_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Reflected {
+            name: name.clone(),
+            set: java_sets[index],
+            binding: java_bindings[index],
+            kind: match uniform_kinds[index] {
+                UniformKind::Uniform | UniformKind::TexelBuffer => RefKind::Buffer,
+                UniformKind::Sampler => RefKind::Combined,
+            },
+            dim: None,
+        })
+        .collect();
+
+    // If SPIR-V reflection is available, use it: it contains the real active
+    // descriptor set/binding pairs. Otherwise fall back to the Renderpearl
+    // flattened layout.
+    let active_descriptors: Vec<(usize, Reflected)> = if reflected.is_empty() {
+        java_descriptors.iter().cloned().enumerate().collect()
+    } else {
+        uniform_names
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                reflected
+                    .get(name)
+                    .cloned()
+                    .map(|descriptor| (index, descriptor))
+            })
+            .collect()
+    };
+
+    let max_set = active_descriptors
+        .iter()
+        .map(|(_, descriptor)| descriptor.set)
+        .max()
+        .unwrap_or(0);
+    let mut bgl_entries: Vec<Vec<wgpu::BindGroupLayoutEntry>> =
+        (0..=max_set).map(|_| Vec::new()).collect();
+    // Combined samplers need two wgpu bindings. Allocate their split bindings
+    // above every real binding in the set so they cannot collide.
+    let mut next_aux_binding: Vec<u32> = (0..=max_set)
+        .map(|set| {
+            active_descriptors
+                .iter()
+                .filter(|(_, descriptor)| descriptor.set == set as u32)
+                .map(|(_, descriptor)| descriptor.binding)
+                .max()
+                .unwrap_or(0)
+                + 1
+        })
+        .collect();
+    let mut bindings: Vec<Option<(u32, BindingKind)>> = vec![None; uniform_names.len()];
+    for (index, descriptor) in &active_descriptors {
+        let set = descriptor.set as usize;
+        match uniform_kinds[*index] {
+            UniformKind::Uniform | UniformKind::TexelBuffer => {
+                let ty = if uniform_kinds[*index] == UniformKind::TexelBuffer {
+                    wgpu::BufferBindingType::Storage { read_only: true }
+                } else {
+                    wgpu::BufferBindingType::Uniform
+                };
+                bgl_entries[set].push(wgpu::BindGroupLayoutEntry {
+                    binding: descriptor.binding,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+                bindings[*index] = Some((
+                    descriptor.set,
+                    BindingKind::Buffer {
+                        binding: descriptor.binding,
+                    },
+                ));
+            }
+            UniformKind::Sampler => {
+                let texture_binding = next_aux_binding[set];
+                let sampler_binding = texture_binding + 1;
+                next_aux_binding[set] += 2;
+                bgl_entries[set].push(wgpu::BindGroupLayoutEntry {
+                    binding: texture_binding,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: descriptor.dim.unwrap_or(wgpu::TextureViewDimension::D2),
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+                bgl_entries[set].push(wgpu::BindGroupLayoutEntry {
+                    binding: sampler_binding,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                });
+                bindings[*index] = Some((
+                    descriptor.set,
+                    BindingKind::Texture {
+                        texture: texture_binding,
+                        sampler: sampler_binding,
+                    },
+                ));
+            }
+        }
+    }
+
+    let captured_directives = read_string(&mut c);
     let mut uniform_map = std::collections::HashMap::new();
     for (index, name) in uniform_names.iter().enumerate() {
-        match (&uniform_kinds[index], &bindings[index]) {
+        let Some((set, binding)) = bindings[index] else {
+            continue;
+        };
+        match (&uniform_kinds[index], binding) {
             (UniformKind::Sampler, BindingKind::Texture { texture, sampler }) => {
-                uniform_map.insert(format!("{name}_wm_texshim"), (0, *texture));
-                uniform_map.insert(format!("{name}_wm_sampler"), (0, *sampler));
+                uniform_map.insert(format!("{name}_wm_texshim"), (set, texture));
+                uniform_map.insert(format!("{name}_wm_sampler"), (set, sampler));
             }
             (_, BindingKind::Buffer { binding }) => {
-                uniform_map.insert(name.clone(), (0, *binding));
+                uniform_map.insert(name.clone(), (set, binding));
             }
             _ => {}
         }
@@ -750,19 +1512,26 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     }
     let topology = map_topology(c.read_u32::<LittleEndian>().unwrap());
 
-    let bind_group_layout =
-        wm.gpu
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(&format!("{name} bind group layout")),
-                entries: &bgl_entries,
-            });
+    let bind_group_layouts: Vec<wgpu::BindGroupLayout> = bgl_entries
+        .iter()
+        .enumerate()
+        .map(|(set, entries)| {
+            wm.gpu
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(&format!("{name} bind group layout {set}")),
+                    entries,
+                })
+        })
+        .collect();
+    let bind_group_layout_refs: Vec<Option<&wgpu::BindGroupLayout>> =
+        bind_group_layouts.iter().map(Some).collect();
     let layout = wm
         .gpu
         .device
         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(&format!("{name} pipeline layout")),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &bind_group_layout_refs,
             immediate_size: push_size,
         });
 
@@ -838,7 +1607,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         name,
         with_depth,
         without_depth,
-        bind_group_layout,
+        bind_group_layouts,
         bindings,
         push_size,
     })) as *mut c_void
@@ -948,7 +1717,7 @@ pub unsafe extern "C" fn rp_create_render_pass(
         has_depth: has_depth_attachment,
         pipeline: None,
         uniforms: Vec::new(),
-        bind_group: None,
+        bind_groups: Vec::new(),
         dirty: true,
         index_format: wgpu::IndexFormat::Uint32,
     })) as *mut c_void
@@ -982,6 +1751,7 @@ pub unsafe extern "C" fn rp_bind_pipeline(pass: *mut c_void, pipeline: *mut c_vo
         pass.pass.set_pipeline(selected);
     }
     pass.uniforms = vec![None; pipeline.bindings.len()];
+    pass.bind_groups = vec![None; pipeline.bind_group_layouts.len()];
     pass.dirty = true;
 }
 
@@ -1075,6 +1845,42 @@ pub unsafe extern "C" fn rp_set_index_buffer(
         .set_index_buffer(buffer.slice(..), pass.index_format);
 }
 
+fn default_uniform(wm: &WmRenderer, binding: &BindingKind) -> UniformValue {
+    match binding {
+        BindingKind::Buffer { .. } => UniformValue::Buffer {
+            buffer: wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unset uniform fallback"),
+                size: 256,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            offset: 0,
+            size: 256,
+        },
+        BindingKind::Texture { .. } => {
+            let texture = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unset texture fallback"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            UniformValue::Texture {
+                view: texture.create_view(&Default::default()),
+                sampler: wm.gpu.device.create_sampler(&Default::default()),
+            }
+        }
+    }
+}
+
 fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
     if !pass.dirty {
         return;
@@ -1083,13 +1889,40 @@ fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
         return;
     };
     let pipeline = unsafe { &*pipeline_ptr };
-    let mut entries = Vec::new();
-    for (index, binding) in pipeline.bindings.iter().enumerate() {
-        let value = pass
+
+    for (index, maybe_binding) in pipeline.bindings.iter().enumerate() {
+        let Some((_, binding)) = maybe_binding else {
+            continue;
+        };
+        if pass
             .uniforms
             .get(index)
-            .and_then(|v| v.as_ref())
-            .unwrap_or_else(|| panic!("uniform {index} was not set for {}", pipeline.name));
+            .map_or(true, |value| value.is_none())
+        {
+            log::warn!("uniform {index} was not set for {}", pipeline.name);
+            pass.uniforms[index] = Some(default_uniform(wm, binding));
+        }
+        if let Some(Some(value)) = pass.uniforms.get(index)
+            && !matches!(
+                (binding, value),
+                (BindingKind::Buffer { .. }, UniformValue::Buffer { .. })
+                    | (BindingKind::Texture { .. }, UniformValue::Texture { .. })
+            )
+        {
+            log::warn!("uniform {index} type mismatch for {}", pipeline.name);
+            pass.uniforms[index] = Some(default_uniform(wm, binding));
+        }
+    }
+
+    let values = pass.uniforms.clone();
+    let mut entries: Vec<Vec<wgpu::BindGroupEntry>> = (0..pipeline.bind_group_layouts.len())
+        .map(|_| Vec::new())
+        .collect();
+    for (index, maybe_binding) in pipeline.bindings.iter().enumerate() {
+        let Some((set, binding)) = maybe_binding else {
+            continue;
+        };
+        let value = values[index].as_ref().unwrap();
         match (binding, value) {
             (
                 BindingKind::Buffer { binding },
@@ -1098,7 +1931,7 @@ fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
                     offset,
                     size,
                 },
-            ) => entries.push(wgpu::BindGroupEntry {
+            ) => entries[*set as usize].push(wgpu::BindGroupEntry {
                 binding: *binding,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer,
@@ -1110,25 +1943,32 @@ fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
                 BindingKind::Texture { texture, sampler },
                 UniformValue::Texture { view, sampler: s },
             ) => {
-                entries.push(wgpu::BindGroupEntry {
+                entries[*set as usize].push(wgpu::BindGroupEntry {
                     binding: *texture,
                     resource: wgpu::BindingResource::TextureView(view),
                 });
-                entries.push(wgpu::BindGroupEntry {
+                entries[*set as usize].push(wgpu::BindGroupEntry {
                     binding: *sampler,
                     resource: wgpu::BindingResource::Sampler(s),
                 });
             }
-            _ => panic!("uniform {index} type mismatch for {}", pipeline.name),
+            _ => log::warn!("uniform {index} type mismatch for {}", pipeline.name),
         }
     }
-    let bind_group = wm.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(&pipeline.name),
-        layout: &pipeline.bind_group_layout,
-        entries: &entries,
-    });
-    pass.pass.set_bind_group(0, &bind_group, &[]);
-    pass.bind_group = Some(bind_group);
+    for (set, (layout, set_entries)) in pipeline
+        .bind_group_layouts
+        .iter()
+        .zip(entries.iter())
+        .enumerate()
+    {
+        let bind_group = wm.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&pipeline.name),
+            layout,
+            entries: set_entries,
+        });
+        pass.pass.set_bind_group(set as u32, &bind_group, &[]);
+        pass.bind_groups[set] = Some(bind_group);
+    }
     pass.dirty = false;
 }
 

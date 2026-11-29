@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_8",
   "client": [
     "core.MixinUseWgpuBackendNotGl",
+    "core.FrontendGpuDeviceMixin",
     "render.LevelRendererMixin",
     "shader.GlslCompilerMixin",
     "world.SectionCompilerMixin"

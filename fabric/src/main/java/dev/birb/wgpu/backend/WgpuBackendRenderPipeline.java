@@ -1,11 +1,16 @@
 package dev.birb.wgpu.backend;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
 import com.mojang.renderpearl.api.pipeline.BlendEquation;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
+import dev.birb.wgpu.helper.RenderPipelineCapture;
 import dev.birb.wm.WM;
 import org.jetbrains.annotations.Nullable;
 import org.jspecify.annotations.NonNull;
@@ -13,114 +18,175 @@ import org.jspecify.annotations.NonNull;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+/**
+ * Adapts a Renderpearl backend pipeline into the engine's generic JSON pipeline spec.
+ *
+ * <p>The backend API flattens bind groups and discards shader defines. We therefore
+ * capture the original RenderPipeline at the frontend boundary and emit a complete
+ * one-time JSON description, which the Rust side compiles through the same generic
+ * pipeline path as engine-owned pipelines.</p>
+ */
 public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
-
-    private static final int MAGIC = 0x504D5750; // "PWMP"
-    private static final int VERSION = 1;
 
     private final MemorySegment nativePipeline;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     WgpuBackendRenderPipeline(WgpuDevice device, BackendRenderPipeline.CreateInfo info) {
-        RpSpecWriter writer = new RpSpecWriter();
-        writer.u32(MAGIC);
-        writer.u16(VERSION);
-        writer.string(info.name());
+        RenderPipelineCapture.Captured captured = RenderPipelineCapture.get(info.name());
+        JsonObject root = new JsonObject();
+        root.addProperty("name", info.name());
 
-        writer.u32(info.shaders().size());
+        String directives = captured == null
+                ? ""
+                : captured.pipeline().getShaderDefines().asSourceDirectives();
+
+        JsonArray shaders = new JsonArray();
         for (BackendRenderPipeline.CreateInfo.Shader shader : info.shaders()) {
-            writer.u32(shader.module().type() == ShaderType.VERTEX ? 0 : 1);
-            writer.string(shader.entryPoint());
-            ByteBuffer spv = shader.module().spv().duplicate();
-            spv.rewind();
-            ShaderSourceCache.Entry glsl = ShaderSourceCache.get(spv);
-            if (glsl != null) {
-                writer.u8(1);
-                writer.string(glsl.source());
-                writer.string(glsl.directives());
-            } else {
-                writer.u8(0);
-                byte[] bytes = new byte[spv.remaining()];
-                spv.duplicate().get(bytes);
-                writer.bytes(bytes);
+            JsonObject entry = new JsonObject();
+            entry.addProperty("stage", shader.module().type() == ShaderType.VERTEX ? 0 : 1);
+            entry.addProperty("entry", shader.entryPoint());
+            entry.addProperty("directives", directives);
+
+            String source = null;
+            if (captured != null) {
+                try {
+                    var shaderId = captured.pipeline().getShaders().get(shader.module().type());
+                    if (shaderId != null) {
+                        source = captured.source().getShader(shaderId, shader.module().type());
+                    }
+                } catch (Throwable ignored) {
+                    source = null;
+                }
+            }
+            if (source != null) {
+                entry.addProperty("source", source);
+            }
+            entry.add("spirv", bytesToArray(shader.module().spv()));
+            shaders.add(entry);
+        }
+        root.add("shaders", shaders);
+
+        JsonArray vertexBuffers = new JsonArray();
+        for (BackendRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
+            JsonObject entry = new JsonObject();
+            entry.addProperty("slot", vb.bufferSlot());
+            entry.addProperty("stride", vb.stride());
+            entry.addProperty("step_rate", vb.stepRate());
+            vertexBuffers.add(entry);
+        }
+        root.add("vertex_buffers", vertexBuffers);
+
+        JsonArray attribs = new JsonArray();
+        for (BackendRenderPipeline.CreateInfo.AttribBinding attrib : info.attribBindings()) {
+            JsonObject entry = new JsonObject();
+            entry.addProperty("slot", attrib.bufferSlot());
+            entry.addProperty("location", attrib.location());
+            entry.addProperty("offset", attrib.offset());
+            entry.addProperty("format", attrib.format().ordinal());
+            attribs.add(entry);
+        }
+        root.add("attribs", attribs);
+
+        JsonArray bindGroups = new JsonArray();
+        if (captured != null) {
+            var layouts = captured.pipeline().getBindGroupLayouts();
+            for (int set = 0; set < layouts.size(); set++) {
+                JsonObject group = new JsonObject();
+                group.addProperty("set", set);
+                JsonArray uniforms = new JsonArray();
+                for (var uniform : layouts.get(set).uniforms()) {
+                    JsonObject entry = new JsonObject();
+                    entry.addProperty("name", uniform.name());
+                    entry.addProperty("kind", switch (uniform.type()) {
+                        case UNIFORM_BUFFER -> 0;
+                        case TEXEL_BUFFER -> 1;
+                        case COMBINED_IMAGE_SAMPLER -> 2;
+                        default -> throw new IllegalArgumentException("Unsupported uniform " + uniform);
+                    });
+                    uniforms.add(entry);
+                }
+                group.add("uniforms", uniforms);
+                bindGroups.add(group);
             }
         }
+        root.add("bind_groups", bindGroups);
 
-        writer.u32(info.vertexBuffers().size());
-        for (BackendRenderPipeline.CreateInfo.VertexBuffer vertexBuffer : info.vertexBuffers()) {
-            writer.u32(vertexBuffer.bufferSlot());
-            writer.u32(vertexBuffer.stride());
-            writer.u32(vertexBuffer.stepRate());
-        }
-
-        writer.u32(info.attribBindings().size());
-        for (BackendRenderPipeline.CreateInfo.AttribBinding binding : info.attribBindings()) {
-            writer.u32(binding.bufferSlot());
-            writer.u32(binding.location());
-            writer.u32(binding.offset());
-            writer.u32(binding.format().ordinal());
-        }
-
-        writer.u32(info.uniforms().size());
+        JsonArray uniforms = new JsonArray();
         for (var uniform : info.uniforms()) {
-            writer.string(uniform.name());
-            writer.u32(switch (uniform.type()) {
+            JsonObject entry = new JsonObject();
+            entry.addProperty("name", uniform.name());
+            entry.addProperty("kind", switch (uniform.type()) {
                 case UNIFORM_BUFFER -> 0;
                 case TEXEL_BUFFER -> 1;
                 case COMBINED_IMAGE_SAMPLER -> 2;
             });
-            writer.u32(uniform.gpuFormat() == null ? 0 : uniform.gpuFormat().ordinal());
+            uniforms.add(entry);
         }
+        root.add("uniforms", uniforms);
 
-        writer.u32(info.pushConstantsSize());
+        root.addProperty("push_constants", info.pushConstantsSize());
 
         DepthStencilState depth = info.depthStencilState();
-        writer.bool(depth != null);
-        if (depth != null) {
-            writer.bool(depth.writeDepth());
-            writer.u32(depth.depthTest().ordinal());
-            writer.f32(depth.depthBiasConstant());
-            writer.f32(depth.depthBiasScaleFactor());
+        if (depth == null) {
+            root.add("depth", JsonNull.INSTANCE);
+        } else {
+            JsonObject entry = new JsonObject();
+            entry.addProperty("write", depth.writeDepth());
+            entry.addProperty("test", depth.depthTest().ordinal());
+            entry.addProperty("bias_constant", depth.depthBiasConstant());
+            entry.addProperty("bias_slope", depth.depthBiasScaleFactor());
+            root.add("depth", entry);
         }
 
-        writer.u32(info.polygonMode().ordinal());
-        writer.bool(info.cull());
+        root.addProperty("polygon", info.polygonMode().ordinal());
+        root.addProperty("cull", info.cull());
 
-        writer.u32(info.colorTargetStates().size());
+        JsonArray targets = new JsonArray();
         for (@Nullable ColorTargetState target : info.colorTargetStates()) {
             if (target == null) {
-                writer.u32(0);
-                writer.u32(0);
-                writer.bool(false);
+                targets.add(JsonNull.INSTANCE);
                 continue;
             }
-            writer.u32(target.format().ordinal());
-            writer.u32(target.writeMask());
+            JsonObject entry = new JsonObject();
+            entry.addProperty("format", target.format().ordinal());
+            entry.addProperty("write_mask", target.writeMask());
             if (target.blendFunction().isPresent()) {
                 var blend = target.blendFunction().get();
                 BlendEquation color = blend.color();
                 BlendEquation alpha = blend.alpha();
-                writer.bool(true);
-                writer.u32(color.sourceFactor().ordinal());
-                writer.u32(color.destFactor().ordinal());
-                writer.u32(color.op().ordinal());
-                writer.u32(alpha.sourceFactor().ordinal());
-                writer.u32(alpha.destFactor().ordinal());
-                writer.u32(alpha.op().ordinal());
+                entry.addProperty("blend", true);
+                entry.addProperty("src_color", color.sourceFactor().ordinal());
+                entry.addProperty("dst_color", color.destFactor().ordinal());
+                entry.addProperty("color_op", color.op().ordinal());
+                entry.addProperty("src_alpha", alpha.sourceFactor().ordinal());
+                entry.addProperty("dst_alpha", alpha.destFactor().ordinal());
+                entry.addProperty("alpha_op", alpha.op().ordinal());
             } else {
-                writer.bool(false);
+                entry.addProperty("blend", false);
             }
+            targets.add(entry);
         }
+        root.add("targets", targets);
+        root.addProperty("topology", info.primitiveTopology().ordinal());
 
-        writer.u32(info.primitiveTopology().ordinal());
-
-        byte[] spec = writer.toByteArray();
+        byte[] json = new Gson().toJson(root).getBytes(StandardCharsets.UTF_8);
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment segment = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_BYTE, spec);
-            this.nativePipeline = WM.rp_compile_pipeline(device.getWm(), segment, spec.length);
+            MemorySegment segment = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_BYTE, json);
+            this.nativePipeline = WM.rp_compile_pipeline(device.getWm(), segment, json.length);
         }
+    }
+
+    private static JsonArray bytesToArray(ByteBuffer buffer) {
+        JsonArray array = new JsonArray();
+        ByteBuffer copy = buffer.duplicate();
+        copy.rewind();
+        while (copy.hasRemaining()) {
+            array.add(copy.get() & 0xff);
+        }
+        return array;
     }
 
     @Nullable
