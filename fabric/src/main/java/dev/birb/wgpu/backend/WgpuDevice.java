@@ -35,8 +35,8 @@ import java.util.function.Supplier;
 
 public class WgpuDevice implements GpuDeviceBackend {
 
-    @Getter
     private final MemorySegment wm;
+    private MemorySegment scene = MemorySegment.NULL;
 
     public WgpuDevice(GpuDebugOptions debugOptions) {
         this.wm = MemorySegment.ofAddress(WgpuNative.create_device());
@@ -44,6 +44,16 @@ public class WgpuDevice implements GpuDeviceBackend {
 
     public MemorySegment getWm() {
         return wm;
+    }
+
+    public MemorySegment getScene() {
+        return scene;
+    }
+
+    public void ensureScene(int width, int height) {
+        if (this.scene == null || this.scene.address() == 0L) {
+            this.scene = WM.create_scene(this.wm, width, height);
+        }
     }
 
     @Override

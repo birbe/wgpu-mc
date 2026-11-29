@@ -420,6 +420,65 @@ impl RenderGraph {
         graph
     }
 
+    /// Record the engine's terrain geometry into an existing host render pass.
+    ///
+    /// This is the integration step A hook: Minecraft owns the pass/attachments,
+    /// while wgpu-mc owns the terrain pipeline, meshes, and draw list.
+    pub fn render_terrain_into_pass(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        scene: &Scene,
+    ) {
+        let Some(bound_pipeline) = self.pipelines.get("terrain") else {
+            return;
+        };
+        let Some(pipeline_config) = self.config.pipelines.pipelines.get("terrain") else {
+            return;
+        };
+
+        pass.set_pipeline(&bound_pipeline.pipeline);
+
+        for (index, bind_group) in &bound_pipeline.bind_groups {
+            match bind_group {
+                WmBindGroup::Resource(name) => match &name[..] {
+                    "@bg_ssbo_chunks" => {
+                        pass.set_bind_group(*index, &scene.chunk_buffer.bind_group, &[]);
+                    }
+                    _ => {}
+                },
+                WmBindGroup::Custom(bind_group) => {
+                    pass.set_bind_group(*index, bind_group, &[]);
+                }
+            }
+        }
+
+        pass.set_index_buffer(scene.chunk_buffer.buffer.slice(..), IndexFormat::Uint32);
+
+        let camera_pos = *scene.camera_section_pos.read();
+        let sections = scene.section_storage.read();
+
+        for (pos, section) in sections.iter() {
+            let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
+
+            if let Some(layer) = &section.layers[RenderLayer::Solid as usize] {
+                let mut pc: HashMap<String, (Vec<u8>, ShaderStages)> = HashMap::new();
+                pc.insert(
+                    "@pc_section_position".to_string(),
+                    (
+                        bytemuck::cast_slice(&rel_pos.to_array()).to_vec(),
+                        ShaderStages::VERTEX,
+                    ),
+                );
+                set_push_constants(pipeline_config, pass, Some(pc));
+                pass.draw_indexed(
+                    layer.index_range.clone(),
+                    0,
+                    layer.vertex_range.start..layer.vertex_range.start + 1,
+                );
+            }
+        }
+    }
+
     pub fn render(
         &self,
         wm: &WmRenderer,

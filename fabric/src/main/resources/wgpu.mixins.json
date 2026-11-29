@@ -6,6 +6,7 @@
   "client": [
     "core.MixinUseWgpuBackendNotGl",
     "core.RegistryMixin",
+    "render.LevelRendererMixin",
     "world.BlockStateMixin"
   ],
   "injectors": {

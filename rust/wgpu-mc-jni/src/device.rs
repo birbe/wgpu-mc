@@ -213,7 +213,31 @@ pub fn create_device(env: JNIEnv, _: JClass) -> jlong {
     drop(CLEAR_COLOR_PIPELINE.set(clear_color_pipeline));
     drop(BLITTER.set((blitter, sampler)));
 
-    Box::into_raw(Box::new(wm)) as *mut usize as jlong
+    wm.init();
+    let _ = RENDERER.set(wm);
+    let wm = RENDERER.get().unwrap();
+    crate::application::load_shaders(wm);
+
+    wm as *const WmRenderer as usize as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn create_scene(wm: &WmRenderer, width: u32, height: u32) -> *mut std::ffi::c_void {
+    Box::into_raw(Box::new(wgpu_mc::mc::Scene::new(
+        wm,
+        Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+    ))) as *mut std::ffi::c_void
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn drop_scene(scene: *mut std::ffi::c_void) {
+    if !scene.is_null() {
+        drop(unsafe { Box::from_raw(scene as *mut wgpu_mc::mc::Scene) });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1369,4 +1393,20 @@ pub extern "C" fn max_texture_size(wm: &WmRenderer) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn min_uniform_offset_alignment(wm: &WmRenderer) -> u32 {
     wm.gpu.device.limits().min_uniform_buffer_offset_alignment
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn render_engine_into_pass(
+    wm: &WmRenderer,
+    scene: *mut std::ffi::c_void,
+    pass: &mut wgpu::RenderPass,
+) {
+    let _ = wm;
+    if scene.is_null() {
+        return;
+    }
+    let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
+    if let Some(graph) = crate::RENDER_GRAPH.get() {
+        graph.lock().render_terrain_into_pass(pass, scene);
+    }
 }

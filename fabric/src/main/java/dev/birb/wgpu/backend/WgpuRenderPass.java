@@ -35,10 +35,10 @@ public class WgpuRenderPass implements RenderPassBackend {
     private static final int MAGIC = 0x53535750; // "PWSS"
     private static final int VERSION = 1;
 
-    @Getter
     private final MemorySegment nativePass;
     private final WgpuDevice device;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private static volatile WgpuRenderPass current;
 
     public WgpuRenderPass(WgpuDevice device, WgpuCommandEncoder encoder, RenderPassDescriptor descriptor) {
         this.device = device;
@@ -84,6 +84,22 @@ public class WgpuRenderPass implements RenderPassBackend {
             MemorySegment segment = arena.allocateFrom(ValueLayout.JAVA_BYTE, spec);
             this.nativePass = WM.rp_create_render_pass(encoder.getNativeCommandEncoder(), segment, spec.length);
         }
+        current = this;
+    }
+
+    public static @Nullable WgpuRenderPass current() {
+        return current;
+    }
+
+    public void renderEngine() {
+        WgpuDevice device = this.device;
+        if (device.getScene() != null && device.getScene().address() != 0L) {
+            WM.render_engine_into_pass(device.getWm(), device.getScene(), this.nativePass);
+        }
+    }
+
+    public MemorySegment getNativePass() {
+        return nativePass;
     }
 
     @Override
@@ -250,6 +266,9 @@ public class WgpuRenderPass implements RenderPassBackend {
     public void close() {
         if (!closed.compareAndExchange(false, true)) {
             WM.rp_drop_render_pass(this.nativePass);
+            if (current == this) {
+                current = null;
+            }
         }
     }
 }

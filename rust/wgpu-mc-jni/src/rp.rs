@@ -6,6 +6,7 @@
 //! `RenderGraph`; the engine remains the source of truth for its own pipelines.
 
 use std::borrow::Cow;
+use std::ffi::c_void;
 use std::io::{Cursor, Read};
 use std::ops::Range;
 
@@ -358,7 +359,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
     wm: &WmRenderer,
     spec: *const u8,
     spec_len: usize,
-) -> *mut RpPipeline {
+) -> *mut c_void {
     let spec = unsafe { std::slice::from_raw_parts(spec, spec_len) };
     let mut c = Cursor::new(spec);
     assert_eq!(read_u32(&mut c), PIPELINE_MAGIC);
@@ -634,18 +635,22 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         bind_group_layout,
         bindings,
         push_size,
-    }))
+    })) as *mut c_void
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rp_drop_pipeline(_pipeline: Box<RpPipeline>) {}
+pub unsafe extern "C" fn rp_drop_pipeline(pipeline: *mut c_void) {
+    if !pipeline.is_null() {
+        drop(unsafe { Box::from_raw(pipeline as *mut RpPipeline) });
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_create_render_pass(
     encoder: &mut wgpu::CommandEncoder,
     spec: *const u8,
     spec_len: usize,
-) -> *mut RpRenderPass {
+) -> *mut c_void {
     let spec = unsafe { std::slice::from_raw_parts(spec, spec_len) };
     let mut c = Cursor::new(spec);
     assert_eq!(read_u32(&mut c), PASS_MAGIC);
@@ -736,14 +741,20 @@ pub unsafe extern "C" fn rp_create_render_pass(
         bind_group: None,
         dirty: true,
         index_format: wgpu::IndexFormat::Uint32,
-    }))
+    })) as *mut c_void
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rp_drop_render_pass(_pass: Box<RpRenderPass>) {}
+pub unsafe extern "C" fn rp_drop_render_pass(pass: *mut c_void) {
+    if !pass.is_null() {
+        drop(unsafe { Box::from_raw(pass as *mut RpRenderPass) });
+    }
+}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rp_bind_pipeline(pass: &mut RpRenderPass, pipeline: &RpPipeline) {
+pub unsafe extern "C" fn rp_bind_pipeline(pass: *mut c_void, pipeline: *mut c_void) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    let pipeline = unsafe { &*(pipeline as *const RpPipeline) };
     // The host owns the pipeline pointer and guarantees it outlives the pass.
     pass.pipeline = Some(pipeline as *const RpPipeline);
     let selected = if pass.has_depth {
@@ -760,12 +771,13 @@ pub unsafe extern "C" fn rp_bind_pipeline(pass: &mut RpRenderPass, pipeline: &Rp
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_set_uniform_buffer(
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     index: u32,
     buffer: &wgpu::Buffer,
     offset: u64,
     size: u64,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     if let Some(slot) = pass.uniforms.get_mut(index as usize) {
         *slot = Some(UniformValue::Buffer {
             buffer: buffer.clone(),
@@ -778,11 +790,12 @@ pub unsafe extern "C" fn rp_set_uniform_buffer(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_set_uniform_texture(
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     index: u32,
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     if let Some(slot) = pass.uniforms.get_mut(index as usize) {
         *slot = Some(UniformValue::Texture {
             view: view.clone(),
@@ -793,45 +806,50 @@ pub unsafe extern "C" fn rp_set_uniform_texture(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rp_push_constants(pass: &mut RpRenderPass, data: *const u8, len: usize) {
+pub unsafe extern "C" fn rp_push_constants(pass: *mut c_void, data: *const u8, len: usize) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     let data = unsafe { std::slice::from_raw_parts(data, len) };
     pass.pass.set_immediates(0, data);
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rp_set_viewport(pass: &mut RpRenderPass, x: f32, y: f32, w: f32, h: f32) {
+pub unsafe extern "C" fn rp_set_viewport(pass: *mut c_void, x: f32, y: f32, w: f32, h: f32) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     pass.pass.set_viewport(x, y, w, h, 0.0, 1.0);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_set_scissor(
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     x: u32,
     y: u32,
     width: u32,
     height: u32,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     pass.pass.set_scissor_rect(x, y, width, height);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_set_vertex_buffer(
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     slot: u32,
     buffer: &wgpu::Buffer,
     offset: u64,
     size: u64,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     pass.pass
         .set_vertex_buffer(slot, buffer.slice(offset..offset + size));
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_set_index_buffer(
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     buffer: &wgpu::Buffer,
     format: u32,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     pass.index_format = if format == 0 {
         wgpu::IndexFormat::Uint16
     } else {
@@ -904,12 +922,13 @@ fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_draw(
     wm: &WmRenderer,
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     vertex_count: u32,
     instance_count: u32,
     first_vertex: u32,
     first_instance: u32,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     ensure_bind_group(wm, pass);
     pass.pass.draw(
         first_vertex..first_vertex + vertex_count,
@@ -920,13 +939,14 @@ pub unsafe extern "C" fn rp_draw(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_draw_indexed(
     wm: &WmRenderer,
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     index_count: u32,
     instance_count: u32,
     first_index: u32,
     vertex_offset: i32,
     first_instance: u32,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     ensure_bind_group(wm, pass);
     pass.pass.draw_indexed(
         first_index..first_index + index_count,
@@ -938,11 +958,12 @@ pub unsafe extern "C" fn rp_draw_indexed(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_draw_indexed_indirect(
     wm: &WmRenderer,
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     buffer: &wgpu::Buffer,
     offset: u64,
     draw_count: u32,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     ensure_bind_group(wm, pass);
     if draw_count == 1 {
         pass.pass.draw_indexed_indirect(buffer, offset);
@@ -957,11 +978,12 @@ pub unsafe extern "C" fn rp_draw_indexed_indirect(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_draw_indirect(
     wm: &WmRenderer,
-    pass: &mut RpRenderPass,
+    pass: *mut c_void,
     buffer: &wgpu::Buffer,
     offset: u64,
     draw_count: u32,
 ) {
+    let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
     ensure_bind_group(wm, pass);
     if draw_count == 1 {
         pass.pass.draw_indirect(buffer, offset);
