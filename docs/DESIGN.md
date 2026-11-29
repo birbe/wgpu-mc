@@ -112,6 +112,9 @@ Ownership and lifetime are explicit; no slab-backed copies.
 
 ## Data-driven shader pipeline
 
+See [`PIPELINE_SPEC.md`](PIPELINE_SPEC.md) for the expanded manifest, compilation
+flow, host-pipeline rules, and the combined-sampler issue.
+
 The existing `graph.yaml` + `RenderGraph` + `shaderpack` design is the starting point.
 It needs to be expanded, not replaced.
 
