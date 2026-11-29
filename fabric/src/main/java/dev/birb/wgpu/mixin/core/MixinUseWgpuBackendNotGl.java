@@ -1,6 +1,6 @@
 package dev.birb.wgpu.mixin.core;
 
-import com.mojang.blaze3d.systems.GpuBackend;
+import com.mojang.renderpearl.api.device.GpuBackend;
 import dev.birb.wgpu.backend.WgpuBackend;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.PreferredGraphicsApi;

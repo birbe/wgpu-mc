@@ -1,77 +1,97 @@
 package dev.birb.wgpu.backend;
 
-import com.mojang.blaze3d.textures.AddressMode;
-import com.mojang.blaze3d.textures.FilterMode;
-import com.mojang.blaze3d.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.AddressMode;
+import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuSampler;
 import dev.birb.wm.WM;
 import lombok.Getter;
 import org.jspecify.annotations.NonNull;
 
 import java.lang.foreign.MemorySegment;
 import java.util.OptionalDouble;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-public class WgpuSampler extends GpuSampler {
+public class WgpuSampler implements GpuSampler {
 
-    @Getter
     private final MemorySegment nativeSampler;
+    private final AddressMode addressModeU;
+    private final AddressMode addressModeV;
+    private final FilterMode minFilter;
+    private final FilterMode magFilter;
+    private final int maxAnisotropy;
+    private final OptionalDouble maxLod;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
-    public WgpuSampler(WgpuDevice device, @NonNull AddressMode addressModeU, @NonNull AddressMode addressModeV, @NonNull FilterMode minFilter, @NonNull FilterMode magFilter, int maxAnisotropy, @NonNull OptionalDouble maxLod) {
+    public WgpuSampler(
+            WgpuDevice device,
+            @NonNull AddressMode addressModeU,
+            @NonNull AddressMode addressModeV,
+            @NonNull FilterMode minFilter,
+            @NonNull FilterMode magFilter,
+            int maxAnisotropy,
+            @NonNull OptionalDouble maxLod
+    ) {
+        this.addressModeU = addressModeU;
+        this.addressModeV = addressModeV;
+        this.minFilter = minFilter;
+        this.magFilter = magFilter;
+        this.maxAnisotropy = maxAnisotropy;
+        this.maxLod = maxLod;
+
         this.nativeSampler = WM.create_sampler(
                 device.getWm(),
-                switch(addressModeU) {
-                    case REPEAT -> 0;
-                    case CLAMP_TO_EDGE -> 1;
-                },
-                switch(addressModeV) {
-                    case REPEAT -> 0;
-                    case CLAMP_TO_EDGE -> 1;
-                },
-                switch(minFilter) {
-                    case NEAREST -> 0;
-                    case LINEAR -> 1;
-                },
-                switch(magFilter) {
-                    case NEAREST -> 0;
-                    case LINEAR -> 1;
-                },
+                addressModeU.ordinal(),
+                addressModeV.ordinal(),
+                minFilter.ordinal(),
+                magFilter.ordinal(),
                 maxAnisotropy,
-                //TODO
-                0.0
+                maxLod.orElse(0.0)
         );
+    }
+
+    public MemorySegment getNativeSampler() {
+        return nativeSampler;
     }
 
     @Override
     public AddressMode getAddressModeU() {
-        return null;
+        return addressModeU;
     }
 
     @Override
     public AddressMode getAddressModeV() {
-        return null;
+        return addressModeV;
     }
 
     @Override
     public FilterMode getMinFilter() {
-        return null;
+        return minFilter;
     }
 
     @Override
     public FilterMode getMagFilter() {
-        return null;
+        return magFilter;
     }
 
     @Override
     public int getMaxAnisotropy() {
-        return 0;
+        return maxAnisotropy;
     }
 
     @Override
     public OptionalDouble getMaxLod() {
-        return OptionalDouble.empty();
+        return maxLod;
+    }
+
+    @Override
+    public boolean isClosed() {
+        return closed.get();
     }
 
     @Override
     public void close() {
-
+        if (!closed.compareAndExchange(false, true)) {
+            WM.drop_sampler(nativeSampler);
+        }
     }
 }

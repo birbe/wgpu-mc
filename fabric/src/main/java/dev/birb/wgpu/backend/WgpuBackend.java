@@ -1,20 +1,18 @@
 package dev.birb.wgpu.backend;
 
-import com.mojang.blaze3d.GLFWErrorCapture;
-import com.mojang.blaze3d.shaders.GpuDebugOptions;
-import com.mojang.blaze3d.shaders.ShaderSource;
-import com.mojang.blaze3d.systems.BackendCreationException;
-import com.mojang.blaze3d.systems.GpuBackend;
-import com.mojang.blaze3d.systems.GpuDevice;
+import com.mojang.renderpearl.api.device.BackendCreationException;
+import com.mojang.renderpearl.api.device.GpuBackend;
+import com.mojang.renderpearl.api.device.GpuDebugOptions;
+import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 import dev.birb.wgpu.rust.WgpuNative;
+import org.jetbrains.annotations.Nullable;
 import org.jspecify.annotations.NonNull;
-import org.lwjgl.glfw.GLFW;
+import org.lwjgl.sdl.SDLVideo;
 
 public class WgpuBackend implements GpuBackend {
 
-    static {
-        WgpuNative.loadWm();
-    }
+    private boolean loaded;
 
     @Override
     public @NonNull String getName() {
@@ -22,18 +20,49 @@ public class WgpuBackend implements GpuBackend {
     }
 
     @Override
-    public void setWindowHints() {
-        GLFW.glfwWindowHint(GLFW.GLFW_CLIENT_API, GLFW.GLFW_NO_API);
+    public void loadLibrary() throws BackendCreationException {
+        if (this.loaded) {
+            return;
+        }
+        try {
+            WgpuNative.loadWm();
+            this.loaded = true;
+        } catch (Throwable t) {
+            throw new BackendCreationException(
+                    "Failed to load wgpu-mc native library",
+                    BackendCreationException.Reason.PLATFORM_ERROR
+            );
+        }
     }
 
     @Override
-    public void handleWindowCreationErrors(GLFWErrorCapture.@NonNull Error error) {
-
+    public void unloadLibrary() {
+        // The JVM cannot unload the native library once loaded; keep it alive.
     }
 
     @Override
-    public @NonNull GpuDevice createDevice(long window, @NonNull ShaderSource defaultShaderSource, @NonNull GpuDebugOptions debugOptions, @NonNull Runnable criticalShaderLoader) throws BackendCreationException {
-        return new GpuDevice(new WgpuDevice(defaultShaderSource), criticalShaderLoader);
+    public long createWindow(@Nullable String title, int width, int height, long flags) {
+        long window = SDLVideo.SDL_CreateWindow(
+                title == null ? "Minecraft" : title,
+                width,
+                height,
+                SDLVideo.SDL_WINDOW_VULKAN | flags
+        );
+        if (window == 0L) {
+            throw new IllegalStateException("SDL_CreateWindow failed: " + org.lwjgl.sdl.SDLError.SDL_GetError());
+        }
+        return window;
     }
 
+    @Override
+    public @NonNull GpuDevice createDevice(@NonNull GpuDebugOptions debugOptions) throws BackendCreationException {
+        try {
+            return new FrontendGpuDevice(new WgpuDevice(debugOptions));
+        } catch (Throwable t) {
+            throw new BackendCreationException(
+                    "Failed to create wgpu device: " + t.getMessage(),
+                    BackendCreationException.Reason.PLATFORM_ERROR
+            );
+        }
+    }
 }

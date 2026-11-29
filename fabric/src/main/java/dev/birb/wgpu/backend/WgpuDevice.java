@@ -1,13 +1,25 @@
 package dev.birb.wgpu.backend;
 
-import com.mojang.blaze3d.GpuFormat;
-import com.mojang.blaze3d.buffers.GpuBuffer;
-import com.mojang.blaze3d.pipeline.CompiledRenderPipeline;
-import com.mojang.blaze3d.pipeline.RenderPipeline;
-import com.mojang.blaze3d.shaders.ShaderSource;
-import com.mojang.blaze3d.systems.*;
-import com.mojang.blaze3d.textures.*;
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.commands.GpuQueryPool;
+import com.mojang.renderpearl.api.device.DeviceFeatures;
+import com.mojang.renderpearl.api.device.DeviceInfo;
+import com.mojang.renderpearl.api.device.DeviceLimits;
+import com.mojang.renderpearl.api.device.DeviceType;
+import com.mojang.renderpearl.api.device.GpuDebugOptions;
+import com.mojang.renderpearl.api.device.HintsAndWorkarounds;
+import com.mojang.renderpearl.backend.api.GpuSurfaceBackend;
+import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
+import com.mojang.renderpearl.api.textures.AddressMode;
+import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
+import com.mojang.renderpearl.backend.api.GpuDeviceBackend;
 import dev.birb.wgpu.rust.WgpuNative;
+import dev.birb.wm.WM;
 import lombok.Getter;
 import org.jetbrains.annotations.Nullable;
 import org.jspecify.annotations.NonNull;
@@ -18,75 +30,71 @@ import java.util.List;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 public class WgpuDevice implements GpuDeviceBackend {
 
     @Getter
-    private final ShaderSource defaultShaderSource;
-
-    @Getter
     private final MemorySegment wm;
 
-    private final WgpuCommandEncoder globalEncoder;
-
-    // private final BiFunction<Identifier, ShaderType, String> shaderSourceGetter;
-
-    public WgpuDevice(ShaderSource defaultShaderSource) {
-        this.defaultShaderSource = defaultShaderSource;
-
+    public WgpuDevice(GpuDebugOptions debugOptions) {
         this.wm = MemorySegment.ofAddress(WgpuNative.create_device());
-        this.globalEncoder = new WgpuCommandEncoder(this);
+    }
+
+    public MemorySegment getWm() {
+        return wm;
     }
 
     @Override
-    public @NonNull GpuSurfaceBackend createSurface(long windowHandle) {
-        return new WgpuSurface(this, windowHandle);
+    public @NonNull GpuSurfaceBackend createSurface(long windowHandle, @NonNull BooleanSupplier isIconified) {
+        return new WgpuSurface(this, windowHandle, isIconified);
     }
 
     @Override
     public @NonNull CommandEncoderBackend createCommandEncoder() {
-        return this.globalEncoder;
+        return new WgpuCommandEncoder(this);
     }
 
     @Override
-    public @NonNull GpuSampler createSampler(@NonNull AddressMode addressModeU, @NonNull AddressMode addressModeV,
-            @NonNull FilterMode minFilter, @NonNull FilterMode magFilter, int maxAnisotropy,
-            @NonNull OptionalDouble maxLod) {
+    public @NonNull GpuSampler createSampler(
+            @NonNull AddressMode addressModeU,
+            @NonNull AddressMode addressModeV,
+            @NonNull FilterMode minFilter,
+            @NonNull FilterMode magFilter,
+            int maxAnisotropy,
+            @NonNull OptionalDouble maxLod
+    ) {
         return new WgpuSampler(this, addressModeU, addressModeV, minFilter, magFilter, maxAnisotropy, maxLod);
     }
 
     @Override
-    public @NonNull GpuTexture createTexture(@org.jspecify.annotations.Nullable Supplier<String> label, @GpuTexture.Usage int usage, @NonNull GpuFormat format, int width, int height, int depthOrLayers, int mipLevels) {
-        return new WgpuTexture(
-                this,
-                usage,
-                label != null ? label.get() : "<wm/unnamed mc texture>",
-                format,
-                width,
-                height,
-                depthOrLayers,
-                mipLevels
-        );
+    public @NonNull GpuTexture createTexture(
+            @Nullable String label,
+            @GpuTexture.Usage int usage,
+            @NonNull GpuFormat format,
+            int width,
+            int height,
+            int depthOrLayers,
+            int mipLevels
+    ) {
+        return new WgpuTexture(this, usage, label == null ? "<wm/unnamed mc texture>" : label, format, width, height, depthOrLayers, mipLevels);
     }
 
-    @Override
-    public @NonNull GpuTexture createTexture(@org.jspecify.annotations.Nullable String label, @GpuTexture.Usage int usage, @NonNull GpuFormat format, int width, int height, int depthOrLayers, int mipLevels) {
-        return new WgpuTexture(
-                this,
-                usage,
-                label,
-                format,
-                width,
-                height,
-                depthOrLayers,
-                mipLevels
-        );
+    public @NonNull GpuTexture createTexture(
+            @Nullable Supplier<String> label,
+            @GpuTexture.Usage int usage,
+            @NonNull GpuFormat format,
+            int width,
+            int height,
+            int depthOrLayers,
+            int mipLevels
+    ) {
+        return this.createTexture(label == null ? null : label.get(), usage, format, width, height, depthOrLayers, mipLevels);
     }
 
-    @Override
     public @NonNull GpuTextureView createTextureView(@NonNull GpuTexture texture) {
-        return new WgpuTextureView(this, (WgpuTexture) texture, 1, 1);
+        return new WgpuTextureView(this, (WgpuTexture) texture, 0, texture.getMipLevels());
     }
 
     @Override
@@ -95,15 +103,13 @@ public class WgpuDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public @NonNull GpuBuffer createBuffer(@org.jspecify.annotations.Nullable Supplier<String> label,
-            @GpuBuffer.Usage int usage, long size) {
-        return new WgpuBuffer(this, label != null ? label.get() : "<wm/unnamed mc buffer>", usage, size * 5, false);
+    public @NonNull GpuBuffer createBuffer(@Nullable Supplier<String> label, @GpuBuffer.Usage int usage, long size) {
+        return new WgpuBuffer(this, label == null ? "<wm/unnamed mc buffer>" : label.get(), usage, size, false);
     }
 
     @Override
-    public @NonNull GpuBuffer createBuffer(@Nullable Supplier<String> labelGetter, int usage,
-            @NonNull ByteBuffer data) {
-        return new WgpuBuffer(this, labelGetter != null ? labelGetter.get() : "<wm/unnamed mc buffer>", usage, data);
+    public @NonNull GpuBuffer createBuffer(@Nullable Supplier<String> label, @GpuBuffer.Usage int usage, @NonNull ByteBuffer data) {
+        return new WgpuBuffer(this, label == null ? "<wm/unnamed mc buffer>" : label.get(), usage, data);
     }
 
     @Override
@@ -117,23 +123,13 @@ public class WgpuDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public @NonNull CompiledRenderPipeline precompilePipeline(@NonNull RenderPipeline pipeline,
-            @org.jspecify.annotations.Nullable ShaderSource shaderSource) {
-        var source = shaderSource != null ? shaderSource : this.defaultShaderSource;
-
-        return WgpuCompiledRenderPipeline.wgpuRenderPipelines.computeIfAbsent(pipeline,
-                p -> new WgpuCompiledRenderPipeline(this, p, source));
-    }
-
-    @Override
-    public void clearPipelineCache() {
-        WgpuCompiledRenderPipeline.wgpuRenderPipelines.clear();
-        WgpuCompiledRenderPipeline.shaderSourceCache.clear();
+    public BackendRenderPipeline.Pending compilePipeline(BackendRenderPipeline.CreateInfo createInfo) {
+        WgpuBackendRenderPipeline pipeline = new WgpuBackendRenderPipeline(this, createInfo);
+        return pipeline::finishCompile;
     }
 
     @Override
     public void close() {
-
     }
 
     @Override
@@ -141,7 +137,7 @@ public class WgpuDevice implements GpuDeviceBackend {
         return new GpuQueryPool() {
             @Override
             public int size() {
-                return 0;
+                return size;
             }
 
             @Override
@@ -156,32 +152,49 @@ public class WgpuDevice implements GpuDeviceBackend {
 
             @Override
             public void close() {
-
             }
         };
     }
 
     @Override
-    public long getTimestampNow() {
+    public long getTimestampCalibrationOffset() {
         return 0;
     }
 
     @Override
     public @NonNull DeviceInfo getDeviceInfo() {
+        int maxTextureSize = (int) WM.max_texture_size(this.wm);
+        int minUniformAlignment = (int) WM.min_uniform_offset_alignment(this.wm);
+
         return new DeviceInfo(
-                "wgpu",
+                "wgpu-mc",
                 "wgpu",
                 "-",
                 true,
-                "wgpu-mc",
+                "wgpu",
                 1.0f,
-                new DeviceLimits(1, 256, 4096, 100000000, 1, 4),
-                new DeviceFeatures(true, false, false, false, true, false, false),
+                new DeviceLimits(
+                        1,
+                        Math.max(1, minUniformAlignment),
+                        maxTextureSize,
+                        1L << 30,
+                        1,
+                        8,
+                        65536
+                ),
+                new DeviceFeatures(
+                        false, // wireframe fill mode
+                        false, // shader draw parameters
+                        false, // multi draw direct interleaved
+                        false, // multi draw direct separate
+                        true,  // multi draw indirect (implemented as a loop for now)
+                        true,  // draw indirect
+                        true,  // non-zero first instance
+                        false  // persistent mapping
+                ),
                 Set.of(),
-                new HintsAndWorkarounds(true, false),
+                new HintsAndWorkarounds(false, false, false, true),
                 DeviceType.DISCRETE
         );
     }
-
-
 }

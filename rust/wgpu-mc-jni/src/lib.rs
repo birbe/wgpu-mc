@@ -61,6 +61,7 @@ mod palette;
 mod pia;
 pub mod preprocessing;
 mod renderer;
+mod rp;
 mod settings;
 
 #[derive(Debug)]

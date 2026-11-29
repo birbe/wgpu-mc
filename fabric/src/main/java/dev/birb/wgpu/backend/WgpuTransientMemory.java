@@ -1,14 +1,13 @@
 package dev.birb.wgpu.backend;
 
-import com.mojang.blaze3d.buffers.GpuBuffer;
-import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.systems.TransientMemory;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.buffers.TransientMemory;
 import dev.birb.wm.WM;
 import net.minecraft.util.Mth;
 import org.jspecify.annotations.NonNull;
 
 import java.io.Closeable;
-import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
@@ -38,51 +37,40 @@ public class WgpuTransientMemory implements TransientMemory, Closeable {
 
     @Override
     public @NonNull GpuBufferSlice allocateGpu(long size, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
-        int newSize = Mth.roundToward((int) size, (int) Math.max(alignment, minimumAllocation));
-
-        var buffer = new WgpuBuffer(device, "", usage, newSize, false);
-
+        long newSize = Mth.roundToward(size, Math.max(alignment, minimumAllocation));
+        WgpuBuffer buffer = new WgpuBuffer(device, "", usage, newSize, false);
         return new GpuBufferSlice(buffer, 0, size);
     }
 
     @Override
     public GpuBufferSlice.@NonNull MappedView allocateGpuMapped(long size, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
-        var newSize = Mth.roundToward(size, alignment);
-        var buffer = new WgpuBuffer(device, "", usage, newSize, false);
-
+        long newSize = Mth.roundToward(size, alignment);
+        WgpuBuffer buffer = new WgpuBuffer(device, "", usage, newSize, false);
         MemorySegment cpuBuffer = arena.allocate(newSize, alignment);
 
         return new GpuBufferSlice.MappedView(
                 new GpuBufferSlice(buffer, 0, newSize),
                 cpuBuffer.asByteBuffer(),
-                () -> {
-                    WM.write_buffer_with(device.getWm(), buffer.getNativeBuffer(), cpuBuffer, newSize);
-                }
+                () -> WM.write_buffer_with(device.getWm(), buffer.getNativeBuffer(), cpuBuffer, newSize)
         );
     }
 
     @Override
     public @NonNull GpuBufferSlice uploadStaging(@NonNull List<ByteBuffer> data, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
-        var arena = Arena.ofAuto();
-        var totalSize = 0;
-
-        for(var buffer : data) {
-            totalSize += Mth.roundToward(buffer.remaining(), (int) alignment);
+        long totalSize = 0;
+        for (ByteBuffer buffer : data) {
+            totalSize += Mth.roundToward(buffer.remaining(), alignment);
         }
 
-        var bigBuffer = arena.allocate(totalSize, alignment);
-
+        MemorySegment staging = Arena.ofAuto().allocate(totalSize, alignment);
         long offset = 0;
-        for(var buffer : data) {
-            bigBuffer.asSlice(offset).copyFrom(MemorySegment.ofBuffer(buffer));
-            offset += buffer.remaining() + Mth.roundToward(buffer.remaining(), (int) alignment);
+        for (ByteBuffer buffer : data) {
+            staging.asSlice(offset).asByteBuffer().put(buffer.duplicate());
+            offset += Mth.roundToward(buffer.remaining(), alignment);
         }
 
-        return new GpuBufferSlice(
-                new WgpuBuffer(device, "", usage, bigBuffer.asByteBuffer()),
-                0,
-                totalSize
-        );
+        ByteBuffer combined = staging.asByteBuffer();
+        return new GpuBufferSlice(new WgpuBuffer(device, "", usage, combined), 0, totalSize);
     }
 
     @Override
@@ -92,29 +80,20 @@ public class WgpuTransientMemory implements TransientMemory, Closeable {
 
     @Override
     public @NonNull List<GpuBufferSlice> multiUploadStaging(@NonNull List<ByteBuffer> data, long alignment, @GpuBuffer.Usage int usage) {
-        var out = new ArrayList<GpuBufferSlice>();
-
-        for(var buf : data) {
-            out.add(this.uploadStaging(buf, alignment, usage));
+        List<GpuBufferSlice> result = new ArrayList<>(data.size());
+        for (ByteBuffer buffer : data) {
+            result.add(this.uploadStaging(buffer, alignment, usage));
         }
-
-        return out;
+        return result;
     }
 
     @Override
     public @NonNull List<GpuBufferSlice> multiUploadGpu(@NonNull List<ByteBuffer> data, long alignment, @GpuBuffer.Usage int usage) {
-        var out = new ArrayList<GpuBufferSlice>();
-
-        for(var buf : data) {
-            out.add(this.uploadGpu(buf, alignment, usage));
-        }
-
-        return out;
+        return this.multiUploadStaging(data, alignment, usage);
     }
 
-
     @Override
-    public void close() throws IOException {
+    public void close() {
         this.arena.close();
     }
 }
