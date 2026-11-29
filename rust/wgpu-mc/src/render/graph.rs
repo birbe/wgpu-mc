@@ -236,14 +236,16 @@ impl RenderGraph {
                     immediate_size,
                 });
 
-            let shader = WgslShader::init(
+            let Some(shader) = WgslShader::init(
                 &ResourcePath(format!("wgpu_mc:shaders/{}.wgsl", pipeline_name)),
                 &*wm.mc.resource_provider,
                 &wm.gpu.device,
                 "frag".into(),
                 "vert".into(),
-            )
-            .unwrap();
+            ) else {
+                log::error!("failed to load shader for pipeline {pipeline_name}");
+                continue;
+            };
 
             let vertex_buffer = match &pipeline_config.geometry[..] {
                 "@geo_terrain" => vec![],
