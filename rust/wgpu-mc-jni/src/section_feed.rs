@@ -53,8 +53,13 @@ impl BlockStateProvider for SimpleSectionProvider<'_> {
         false
     }
 
-    fn get_block_color(&self, _pos: glam::IVec3, _tint_index: i32) -> u32 {
-        0xffffffff
+    fn get_block_color(&self, _pos: glam::IVec3, tint_index: i32) -> u32 {
+        // Temporary default grass/foliage tint. Biome colours are not fed yet.
+        if tint_index != -1 {
+            0x0059bd91
+        } else {
+            0xffffffff
+        }
     }
 }
 

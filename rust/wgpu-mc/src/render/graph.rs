@@ -296,7 +296,10 @@ impl RenderGraph {
                             wgpu::DepthStencilState {
                                 format: wgpu::TextureFormat::Depth32Float,
                                 depth_write_enabled: Some(true),
-                                depth_compare: Some(wgpu::CompareFunction::Less),
+                                // Terrain models contain coplanar overlay faces
+                                // (e.g. grass_block_side_overlay). They must pass
+                                // the depth test after the base face writes.
+                                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                                 stencil: wgpu::StencilState::default(),
                                 bias: Default::default(),
                             }
