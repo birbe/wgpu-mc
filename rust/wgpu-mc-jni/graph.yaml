@@ -8,7 +8,6 @@ resources:
     type: texture_2d
     src: "minecraft:textures/environment/moon_phases.png"
 pipelines:
-pipelines:
   terrain:
     geometry: "@geo_terrain"
     depth: "@texture_depth"

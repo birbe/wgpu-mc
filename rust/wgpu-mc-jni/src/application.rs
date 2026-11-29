@@ -60,3 +60,14 @@ fn create_matrix_buffer(wm: &WmRenderer) -> Arc<wgpu::Buffer> {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ShaderPackConfig;
+
+    #[test]
+    fn graph_manifest_parses() {
+        let _: ShaderPackConfig =
+            serde_yaml::from_str(include_str!("../graph.yaml")).expect("graph.yaml must parse");
+    }
+}
