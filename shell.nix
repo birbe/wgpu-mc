@@ -9,7 +9,7 @@ pkgs.mkShell rec {
     rustfmt
     rust-analyzer
 
-    jdk21
+    jdk25
 
     nixfmt-rfc-style
   ];

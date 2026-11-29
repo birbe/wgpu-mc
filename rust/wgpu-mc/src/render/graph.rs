@@ -278,7 +278,7 @@ impl RenderGraph {
                             module: &shader.module,
                             entry_point: Some("vert"),
                             compilation_options: Default::default(),
-                            buffers: &vertex_buffer,
+                            buffers: &vertex_buffer.iter().cloned().map(Some).collect::<Vec<_>>(),
                         },
                         primitive: wgpu::PrimitiveState {
                             topology: wgpu::PrimitiveTopology::TriangleList,

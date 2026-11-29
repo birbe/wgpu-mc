@@ -59,6 +59,7 @@ pub unsafe extern "C" fn configure_surface(
             desired_maximum_frame_latency: 0,
             alpha_mode: Default::default(),
             view_formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            color_space: Default::default(),
         },
     );
 }
@@ -83,6 +84,7 @@ pub fn create_device(env: JNIEnv, _: JClass) -> jlong {
         power_preference: Default::default(),
         force_fallback_adapter: false,
         compatible_surface: None,
+        apply_limit_buckets: false,
     }))
     .unwrap();
 
@@ -452,7 +454,7 @@ type BeltAllocation = (wgpu::Buffer, u64, u64);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn belt_allocate(belt: &mut StagingBelt, size: u64, alignment: u64) -> Box<BeltAllocation> {
     let allocation = belt.allocate(NonZero::new(size).unwrap(), NonZero::new(alignment).unwrap());
-    Box::new((allocation.buffer().clone(), allocation.offset(), allocation.size().get()))
+    Box::new((allocation.buffer().clone(), allocation.offset(), allocation.size()))
 }
 
 #[unsafe(no_mangle)]
@@ -917,7 +919,7 @@ pub unsafe extern "C" fn compile_render_pipeline(
                 module: &vert_module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                buffers: &vertex_buffers,
+                buffers: &vertex_buffers.iter().cloned().map(Some).collect::<Vec<_>>(),
             },
             primitive: wgpu::PrimitiveState {
                 topology: match render_pipeline_description.primitive_topology {
@@ -1059,7 +1061,7 @@ pub extern "C" fn acquire_next_texture(wm: &WmRenderer) -> *mut SurfaceTexture {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn present_surface(wm: &WmRenderer, surface_texture: Box<SurfaceTexture>) {
-    surface_texture.present();
+    wm.gpu.queue.present(*surface_texture);
 }
 
 #[unsafe(no_mangle)]

@@ -1,7 +1,7 @@
 plugins {
     id 'net.fabricmc.fabric-loom' version "${loom_version}"
     id 'maven-publish'
-    id 'de.infolektuell.jextract'  version "1.4.0"
+    id 'de.infolektuell.jextract'  version "1.5.0"
 }
 
 version = project.mod_version
@@ -13,6 +13,13 @@ repositories {
     // Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
     // See https://docs.gradle.org/current/userguide/declaring_repositories.html
     // for more information about repositories.
+    // Loom normally forces all org.lwjgl artifacts to Maven Central, but 26.3
+    // uses Mojang's patched LWJGL build which only exists on Mojang's maven.
+    // Loom skips its override if a repository with this exact name is present.
+    maven {
+        name = 'MavenCentralLWJGL'
+        url = 'https://libraries.minecraft.net'
+    }
 }
 
 dependencies {
