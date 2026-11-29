@@ -891,7 +891,7 @@ pub extern "C" fn render_engine_into_pass(
     if scene.is_null() {
         return;
     }
-    let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
     wm.submit_chunk_updates(scene);
     if let Some(graph) = crate::RENDER_GRAPH.get() {
         graph.lock().render_terrain_into_pass(pass, scene);
@@ -903,8 +903,8 @@ pub extern "C" fn set_scene_camera_pos(scene: *mut std::ffi::c_void, x: i32, z: 
     if scene.is_null() {
         return;
     }
-    let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
-    scene.camera_section_pos.store(std::sync::Arc::new(glam::ivec2(x, z)));
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    scene.camera_section_pos = glam::ivec2(x, z);
 }
 
 #[unsafe(no_mangle)]
@@ -912,8 +912,7 @@ pub extern "C" fn reload_scene_storage(scene: *mut std::ffi::c_void, width: i32)
     if scene.is_null() {
         return;
     }
-    let scene = unsafe { &*(scene as *mut wgpu_mc::mc::Scene) };
-    let mut storage = scene.section_storage.write();
-    storage.clear();
-    storage.set_width(width);
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    scene.section_storage.clear();
+    scene.section_storage.set_width(width);
 }

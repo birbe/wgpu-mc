@@ -40,8 +40,8 @@ later entries note what has been fixed.
   replaced with `ArcSwap<Option<Arc<BlockManager>>>` frozen after registry bake.
 - `Mutex<Receiver>` for chunk updates remains; replace with a render-thread-owned
   receiver or bounded mailbox.
-- `Scene.section_storage` and `entity_instances` still use locks; camera position is
-  now an `ArcSwap`. Target is plain frame-thread state.
+- `Scene.section_storage`, camera position, depth texture, and entity instances are
+  now plain frame-thread state. Only the sky/effects snapshots remain atomic.
 - `TextureManager.textures` still has one `RwLock`; can freeze into an immutable
   `Arc<TextureSet>` after load.
 - Benchmark before adding worker threads; the current access pattern is mostly
@@ -75,8 +75,8 @@ Remaining:
 
 1. Extend the smoke test to record the baked terrain into an offscreen pass.
 2. Hook 26.3 camera/projection state into `WgpuNative.setMatrix`.
-3. Make `Scene` single-owner and drain chunk updates without a receiver mutex.
-4. Freeze `TextureManager` into an immutable `Arc<TextureSet>`.
+3. Finish the single-owner migration (Scene is now plain; the chunk queue and texture map are lock-free).
+4. Freeze `TextureManager` into an immutable `Arc<TextureSet>` (the map is `OnceLock`; the arrays still have a builder mutex).
 5. Split terrain vertices into separate position/UV/light streams.
 6. Replace the 100 MB chunk buffer with a measured growable/segmented strategy.
 7. Split `graph.rs`/`chunk.rs`/`block.rs` into the target module layout.

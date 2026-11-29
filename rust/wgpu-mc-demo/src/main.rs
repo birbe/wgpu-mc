@@ -156,7 +156,7 @@ fn main() {
         .block_manager
         .store(Arc::new(Some(Arc::new(BlockManager { blocks }))));
 
-    let scene = wgpu_mc::mc::Scene::new(
+    let mut scene = wgpu_mc::mc::Scene::new(
         &wm,
         wgpu::Extent3d {
             width: 256,
@@ -201,7 +201,7 @@ fn main() {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let depth_view = scene.depth_texture.read().create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = scene.depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut encoder = wm
         .gpu
@@ -245,11 +245,11 @@ fn main() {
     wm.gpu.queue.submit([encoder.finish()]);
 
     bake_section(glam::ivec3(0, 0, 0), &wm, &DemoSection);
-    wm.submit_chunk_updates(&scene);
+    wm.submit_chunk_updates(&mut scene);
 
     println!(
         "smoke test initialised: sections={}",
-        scene.section_storage.read().iter().count()
+        scene.section_storage.iter().count()
     );
     println!("this smoke test does not draw terrain yet");
 }

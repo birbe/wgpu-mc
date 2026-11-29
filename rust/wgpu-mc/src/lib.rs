@@ -38,7 +38,6 @@ so it's up to you to provide them to wgpu-mc.
 See the [render::entity] module for an example of rendering an example entity.
  */
 
-use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -47,9 +46,9 @@ use glam::IVec3;
 use mc::Scene;
 use mc::chunk::BakedLayer;
 pub use minecraft_assets;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 pub use wgpu;
-use wgpu::{BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BufferDescriptor, Surface};
+use wgpu::{BindGroupLayout, Surface};
 
 use crate::mc::MinecraftState;
 use crate::mc::resource::ResourceProvider;
@@ -104,17 +103,16 @@ impl WmRenderer {
             .map(|&name| (name.into(), TextureArray::new(&self.gpu, name)))
             .collect();
 
-        *self.mc.texture_manager.textures.write() = textures;
+        let _ = self.mc.texture_manager.textures.set(textures);
     }
 
 
 
-    pub fn submit_chunk_updates(&self, scene: &Scene) {
+    pub fn submit_chunk_updates(&self, scene: &mut Scene) {
         let updates = self.chunk_update_queue.1.try_iter();
 
         updates.for_each(|(pos, layers)| {
-            let mut storage = scene.section_storage.write();
-            let section = storage.replace(pos, &layers);
+            let section = scene.section_storage.replace(pos, &layers);
             for (i, ranges) in section.layers.iter().enumerate() {
                 if let Some(ranges) = ranges {
                     self.gpu.queue.write_buffer(

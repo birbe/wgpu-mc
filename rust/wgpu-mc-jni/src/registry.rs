@@ -124,7 +124,7 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
         .map(|(index, _, _)| index as u16)
         .unwrap_or(0);
 
-    let textures = wm.mc.texture_manager.textures.read();
+    let textures = wm.mc.texture_manager.textures.get().expect("textures not initialised");
     let atlas = textures.get(BLOCK_TEXTURES).unwrap();
     let mut keys = STATE_KEYS.write();
     keys.clear();

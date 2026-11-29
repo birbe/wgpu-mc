@@ -8,7 +8,7 @@ use serde_derive::{Deserialize, Serialize};
 
 use crate::mc::direction::Direction;
 use crate::mc::resource::{ResourcePath, ResourceProvider};
-use crate::render::texture_array::{Sprite, TextureArray};
+use crate::render::texture_array::TextureArray;
 use crate::texture::UV;
 
 /// A block position: x, y, z

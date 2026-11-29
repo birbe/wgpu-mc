@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use image::RgbaImage;
 use parking_lot::Mutex;
+use std::sync::OnceLock;
 use wgpu::Extent3d;
 
 use crate::mc::resource::ResourcePath;
@@ -159,7 +160,7 @@ impl std::fmt::Debug for TextureArray {
 
 pub struct TextureManager {
     pub default_sampler: Arc<wgpu::Sampler>,
-    pub textures: parking_lot::RwLock<HashMap<String, TextureArray>>,
+    pub textures: OnceLock<HashMap<String, TextureArray>>,
 }
 
 impl TextureManager {
@@ -177,7 +178,7 @@ impl TextureManager {
 
         Self {
             default_sampler: Arc::new(sampler),
-            textures: parking_lot::RwLock::new(HashMap::new()),
+            textures: OnceLock::new(),
         }
     }
 }

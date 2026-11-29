@@ -1,15 +1,7 @@
 use crate::WmRenderer;
-use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::cell::RefCell;
-use std::cmp::min;
-use std::marker::PhantomData;
-use std::mem::{align_of, size_of};
-use std::ptr::drop_in_place;
 use std::sync::Arc;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{BindGroupDescriptor, BindGroupEntry, BufferAddress, BufferDescriptor};
-
-const ALIGN: usize = 8;
 
 #[derive(Debug)]
 ///There are a couple bind group layouts which are roughly the same, such as `ssbo` or `matrix` but have slightly different semantics; this
@@ -81,31 +73,3 @@ impl BindableBuffer {
     }
 }
 
-// pub struct AVec<T: Send + Sync> {
-//     capacity: AtomicUsize,
-//     length: AtomicUsize,
-//     data: *mut T
-// }
-//
-// impl<T: Send + Sync> AVec<T> {
-//     pub fn new(capacity: usize) -> Self {
-//         let layout = Layout::array::<T>(capacity)
-//             .unwrap();
-//         let data = unsafe {
-//             std::alloc::alloc(layout) as *mut T
-//         };
-//
-//         Self {
-//             capacity: AtomicUsize::new(capacity),
-//             length: AtomicUsize::new(0),
-//             data
-//         }
-//     }
-//
-//     pub fn insert(&self, t: T) {
-//         let index = self.length.fetch_add(1, Ordering::Acquire);
-//         if index - 1 > self.capacity.fetch_add(0, Ordering::AcqRel) {
-//
-//         }
-//     }
-// }

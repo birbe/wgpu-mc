@@ -9,9 +9,9 @@ use glam::{IVec2, ivec2};
 use indexmap::map::IndexMap;
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::multipart::StateValue;
-use parking_lot::{Mutex, RwLock};
 
-use crate::mc::entity::{BundledEntityInstances, Entity};
+
+use crate::mc::entity::BundledEntityInstances;
 use crate::mc::resource::ResourceProvider;
 use crate::render::texture_array::{TextureArray, TextureManager};
 use crate::render::pipeline::BLOCK_TEXTURES;
@@ -192,18 +192,18 @@ pub struct RenderEffectsData {
 }
 
 pub struct Scene {
-    pub section_storage: RwLock<SectionStorage>,
-    pub camera_section_pos: ArcSwap<IVec2>,
+    pub section_storage: SectionStorage,
+    pub camera_section_pos: IVec2,
     pub chunk_buffer: Arc<BindableBuffer>,
 
     pub indirect_buffer: Arc<wgpu::Buffer>,
 
-    pub entity_instances: Mutex<HashMap<String, BundledEntityInstances>>,
+    pub entity_instances: HashMap<String, BundledEntityInstances>,
     pub sky_state: ArcSwap<SkyState>,
 
     pub render_effects: ArcSwap<RenderEffectsData>,
 
-    pub depth_texture: RwLock<wgpu::Texture>,
+    pub depth_texture: wgpu::Texture,
 }
 
 impl Scene {
@@ -216,8 +216,8 @@ impl Scene {
         });
         let buffer_size = 100000000u64;
         Self {
-            section_storage: RwLock::new(SectionStorage::new((buffer_size / 4) as u32)),
-            camera_section_pos: ArcSwap::from_pointee(ivec2(0, 0)),
+            section_storage: SectionStorage::new((buffer_size / 4) as u32),
+            camera_section_pos: ivec2(0, 0),
             chunk_buffer: Arc::new(BindableBuffer::new_deferred(
                 wm,
                 buffer_size,
@@ -229,29 +229,25 @@ impl Scene {
             )),
             indirect_buffer: Arc::new(indirect_buffer),
 
-            entity_instances: Default::default(),
+            entity_instances: HashMap::new(),
             sky_state: Default::default(),
             render_effects: Default::default(),
-            depth_texture: wm
-                .gpu
-                .device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: framebuffer_size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Depth32Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-                .into(),
+            depth_texture: wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: framebuffer_size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            }),
         }
     }
 
-    pub fn resize_depth_texture(&self, wm: &WmRenderer, width: u32, height: u32) {
-        self.depth_texture.read().destroy();
-        *self.depth_texture.write() = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
+    pub fn resize_depth_texture(&mut self, wm: &WmRenderer, width: u32, height: u32) {
+        self.depth_texture.destroy();
+        self.depth_texture = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
                 width,
@@ -308,7 +304,7 @@ impl MinecraftState {
         wm: &WmRenderer,
         block_states: impl IntoIterator<Item = (impl AsRef<str>, &'a ResourcePath)>,
     ) -> BlockManager {
-        let textures = self.texture_manager.textures.read();
+        let textures = self.texture_manager.textures.get().expect("textures not initialised");
         let block_textures = textures.get(BLOCK_TEXTURES).unwrap();
         let mut blocks = IndexMap::new();
 

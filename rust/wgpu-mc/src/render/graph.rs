@@ -217,7 +217,7 @@ impl RenderGraph {
             let immediate_size: u32 = pipeline_config
                 .immediates
                 .iter()
-                .map(|(index, name)| match &name[..] {
+                .map(|(_index, name)| match &name[..] {
                     "@pc_mat4_model" => 64,
                     "@pc_section_position" => 12,
                     "@pc_total_sections" => 4,
@@ -410,7 +410,7 @@ impl RenderGraph {
             resources,
         };
 
-        let textures = wm.mc.texture_manager.textures.read();
+        let textures = wm.mc.texture_manager.textures.get().expect("textures not initialised");
 
         let block_textures = textures.get(BLOCK_TEXTURES).unwrap();
 
@@ -464,8 +464,8 @@ impl RenderGraph {
 
         pass.set_index_buffer(scene.chunk_buffer.buffer.slice(..), IndexFormat::Uint32);
 
-        let camera_pos = **scene.camera_section_pos.load();
-        let sections = scene.section_storage.read();
+        let camera_pos = scene.camera_section_pos;
+        let sections = &scene.section_storage;
 
         for (pos, section) in sections.iter() {
             let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
@@ -506,7 +506,7 @@ impl RenderGraph {
 
             let depth_view = pipeline_config.depth.as_ref().and_then(|depth_texture| {
                 if depth_texture == "@texture_depth" {
-                    Some(scene.depth_texture.read().create_view(
+                    Some(scene.depth_texture.create_view(
                         &wgpu::TextureViewDescriptor {
                             label: None,
                             format: Some(wgpu::TextureFormat::Depth32Float),
@@ -605,8 +605,8 @@ impl RenderGraph {
                         wgpu::IndexFormat::Uint32,
                     );
 
-                    let sections = scene.section_storage.read();
-                    let camera_pos = **scene.camera_section_pos.load();
+                    let sections = &scene.section_storage;
+                    let camera_pos = scene.camera_section_pos;
                     for (pos, section) in sections.iter() {
                         let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
                         let a: Vec3<f32> =
@@ -641,7 +641,7 @@ impl RenderGraph {
                 "@geo_entities" => {
                     render_pass.set_pipeline(&bound_pipeline.pipeline);
 
-                    let instances = { scene.entity_instances.lock().clone() };
+                    let instances = scene.entity_instances.clone();
 
                     for entity_instances in instances.values() {
                         for (index, bind_group) in bound_pipeline.bind_groups.iter() {
@@ -877,7 +877,7 @@ pub fn set_push_constants(
             .and_then(|others| others.get(resource))
         {
             None => unimplemented!("Unknown push constant resource value"),
-            Some((data, stages)) => render_pass.set_immediates(*offset as u32, data),
+            Some((data, _stages)) => render_pass.set_immediates(*offset as u32, data),
         }
     });
 }
