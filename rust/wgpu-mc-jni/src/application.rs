@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use once_cell::sync::OnceCell;
 use parking_lot::lock_api::Mutex;
 use wgpu_mc::{
     WmRenderer,
@@ -16,8 +15,6 @@ use wgpu_mc::render::{
     graph::{RenderGraph, ResourceBacking},
     shaderpack::ShaderPackConfig,
 };
-
-pub static SHOULD_STOP: OnceCell<()> = OnceCell::new();
 
 pub fn load_shaders(wm: &WmRenderer) {
     let shader_pack: ShaderPackConfig =

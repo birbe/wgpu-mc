@@ -4,12 +4,9 @@ extern crate core;
 pub extern crate wgpu_mc;
 
 use core::slice;
-use jni::objects::{
-    AutoElements, JByteArray, JClass, JString, JValue, JValueOwned, ReleaseMode, WeakRef,
-};
-use jni::sys::{jbyte, jstring};
+use jni::objects::{AutoElements, JByteArray, JClass, JValue, JValueOwned, ReleaseMode, WeakRef};
+use jni::sys::jbyte;
 use jni::{JNIEnv, JavaVM};
-use jni_fn::jni_fn;
 use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::Mutex;
 use wgpu_mc::mc::block::BlockstateKey;
@@ -108,15 +105,3 @@ impl ResourceProvider for MinecraftResourceManagerAdapter {
     }
 }
 
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn getBackend(env: JNIEnv, _class: JClass) -> jstring {
-    let renderer = RENDERER.get().expect("renderer not initialised");
-    env.new_string(renderer.get_backend_description())
-        .unwrap()
-        .into_raw()
-}
-
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn sendRunDirectory(mut env: JNIEnv, _class: JClass, dir: JString) {
-    let _dir: String = env.get_string(&dir).unwrap().into();
-}
