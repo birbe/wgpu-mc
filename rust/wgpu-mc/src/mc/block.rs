@@ -136,6 +136,12 @@ fn get_sprite_uv(
         .get_sprite(&(&face.texture.0).into())
         .map(|sprite| {
             let tw = (sprite.width, sprite.height);
+            let uv = [
+                (uv[0] as u32 * sprite.width as u32 / 16) as u16,
+                (uv[1] as u32 * sprite.height as u32 / 16) as u16,
+                (uv[2] as u32 * sprite.width as u32 / 16) as u16,
+                (uv[3] as u32 * sprite.height as u32 / 16) as u16,
+            ];
             let uvs = match face.rotation {
                 0 => ((uv[0], uv[1]), (uv[2], uv[3])),
                 90 => ((tw.1 - uv[1], uv[0]), (tw.1 - uv[3], uv[2])),
@@ -224,15 +230,12 @@ impl ModelMesh {
                         })
                         .collect();
 
-                    let unallocated_textures: Vec<(&ResourcePath, Vec<u8>)> = unallocated_textures
+                    let unallocated_textures: Vec<(ResourcePath, Vec<u8>)> = unallocated_textures
                         .iter()
-                        .map(|path| {
-                            (
-                                path,
-                                resource_provider
-                                    .get_bytes(&path.prepend("textures/").append(".png"))
-                                    .unwrap(),
-                            )
+                        .filter_map(|path| {
+                            resource_provider
+                                .get_bytes(&path.prepend("textures/").append(".png"))
+                                .map(|bytes| (path.clone(), bytes))
                         })
                         .collect();
 
@@ -240,7 +243,7 @@ impl ModelMesh {
                         block_textures.allocate(
                             unallocated_textures
                                 .iter()
-                                .map(|(path, data)| (*path, data)),
+                                .map(|(path, data)| (path, data)),
                         );
                     }
                 };

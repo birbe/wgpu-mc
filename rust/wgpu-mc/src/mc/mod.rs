@@ -59,7 +59,7 @@ impl Block {
         Some(match &self {
             Block::Multipart(multipart) => multipart.keys.get_index(key as usize)?.1.clone(),
             //TODO, random variant selection through weight and seed
-            Block::Variants(variants) => variants.get_index(key as usize)?.1[0].clone(),
+            Block::Variants(variants) => variants.get_index(key as usize)?.1.first()?.clone(),
         })
     }
 
@@ -121,7 +121,7 @@ impl Block {
                             )
                         })?;
 
-                Some((full.1.1[0].clone(), full.0 as u16))
+                Some((full.1.1.first()?.clone(), full.0 as u16))
             }
         }
     }
@@ -350,15 +350,14 @@ impl MinecraftState {
                                         variant
                                             .models()
                                             .iter()
-                                            .map(|variation| {
-                                                Arc::new(
-                                                    ModelMesh::bake(
-                                                        std::slice::from_ref(variation),
-                                                        &*self.resource_provider,
-                                                        block_textures,
-                                                    )
-                                                    .unwrap(),
+                                            .filter_map(|variation| {
+                                                ModelMesh::bake(
+                                                    std::slice::from_ref(variation),
+                                                    &*self.resource_provider,
+                                                    block_textures,
                                                 )
+                                                .ok()
+                                                .map(Arc::new)
                                             })
                                             .collect::<Vec<Arc<ModelMesh>>>(),
                                     )
