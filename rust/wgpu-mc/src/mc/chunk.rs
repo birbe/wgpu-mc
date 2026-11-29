@@ -92,6 +92,10 @@ impl SectionStorage {
     pub fn set_width(&mut self, w: i32) {
         self.width = w;
     }
+
+    pub fn width(&self) -> i32 {
+        self.width
+    }
     pub fn trim(&mut self, pos: IVec2) {
         let mut to_remove = vec![];
         for (k, section) in &self.storage {

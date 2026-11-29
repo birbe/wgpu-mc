@@ -467,9 +467,13 @@ impl RenderGraph {
 
         let camera_pos = scene.camera_section_pos;
         let sections = &scene.section_storage;
+        let radius = sections.width() + 2;
 
         for (pos, section) in sections.iter() {
             let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
+            if rel_pos.x.abs() > radius || rel_pos.z.abs() > radius {
+                continue;
+            }
 
             if let Some(layer) = &section.layers[RenderLayer::Solid as usize] {
                 let mut pc: HashMap<String, (Vec<u8>, ShaderStages)> = HashMap::new();
