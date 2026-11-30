@@ -78,6 +78,107 @@ impl MeshSink for GpuSink<'_> {
     }
 }
 
+struct CountSink {
+    faces: u32,
+}
+
+impl MeshSink for CountSink {
+    fn reserve_face(&mut self) -> Option<(u32, u32)> {
+        self.faces += 1;
+        Some((0, 0))
+    }
+    fn write_vertex(&mut self, _index: u32, _words: [u32; VERTEX_WORDS]) {}
+    fn write_index(&mut self, _index: u32, _value: u32) {}
+}
+
+#[spirv(compute(threads(64)))]
+pub fn main_batch_grid_count(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] sections: &[SectionInput],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] table: &ModelTable,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] counters: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] params: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] mesh_indices: &[u32],
+) {
+    let mesh_count = params[0] as usize;
+    let dims = [params[5] as i32, params[6] as i32, params[7] as i32];
+    let origin = [params[8] as i32, params[9] as i32, params[10] as i32];
+    let gid = global_id.x as usize;
+    if gid >= mesh_count * BLOCK_COUNT {
+        return;
+    }
+    let mesh_i = gid / BLOCK_COUNT;
+    let block = gid % BLOCK_COUNT;
+    let grid_index = mesh_indices[mesh_i] as usize;
+    let ix = (grid_index % dims[0] as usize) as i32;
+    let iz = ((grid_index / dims[0] as usize) % dims[2] as usize) as i32;
+    let iy = (grid_index / (dims[0] as usize * dims[2] as usize)) as i32;
+    let neighborhood = Neighborhood {
+        center: &sections[grid_index],
+        sections,
+        dims,
+        origin,
+        coords: [origin[0] + ix, origin[1] + iy, origin[2] + iz],
+    };
+    let mut sink = CountSink { faces: 0 };
+    mesh_block(&neighborhood, table, block, &mut sink);
+    if sink.faces > 0 {
+        unsafe {
+            atomic_i_add::<
+                u32,
+                { shared_mesh::ATOMIC_SCOPE_DEVICE },
+                { shared_mesh::ATOMIC_SEMANTICS_UNIFORM },
+            >(&mut counters[mesh_i * 4 + COUNTER_FACE], sink.faces);
+        }
+    }
+}
+
+#[spirv(compute(threads(64)))]
+pub fn main_batch_grid_compact(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] sections: &[SectionInput],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] table: &ModelTable,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] out_vertices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out_indices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counters: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] params: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] mesh_indices: &[u32],
+) {
+    let mesh_count = params[0] as usize;
+    let vertex_capacity = params[1];
+    let index_capacity = params[2];
+    let dims = [params[5] as i32, params[6] as i32, params[7] as i32];
+    let origin = [params[8] as i32, params[9] as i32, params[10] as i32];
+    let gid = global_id.x as usize;
+    if gid >= mesh_count * BLOCK_COUNT {
+        return;
+    }
+    let mesh_i = gid / BLOCK_COUNT;
+    let block = gid % BLOCK_COUNT;
+    let grid_index = mesh_indices[mesh_i] as usize;
+    let ix = (grid_index % dims[0] as usize) as i32;
+    let iz = ((grid_index / dims[0] as usize) % dims[2] as usize) as i32;
+    let iy = (grid_index / (dims[0] as usize * dims[2] as usize)) as i32;
+    let neighborhood = Neighborhood {
+        center: &sections[grid_index],
+        sections,
+        dims,
+        origin,
+        coords: [origin[0] + ix, origin[1] + iy, origin[2] + iz],
+    };
+    let mut sink = GpuSink {
+        vertices: out_vertices,
+        indices: out_indices,
+        counters,
+        vertex_word_offset: 0,
+        index_offset: 0,
+        counter_offset: mesh_i * 4,
+        vertex_capacity,
+        index_capacity,
+    };
+    mesh_block(&neighborhood, table, block, &mut sink);
+}
+
 #[spirv(compute(threads(64)))]
 pub fn main(
     #[spirv(global_invocation_id)] global_id: UVec3,

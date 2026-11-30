@@ -421,31 +421,29 @@ non-background frame. The full 40×40 dense centre is mostly ocean/air, so the
 player frame there drew only 1 section; the orbit view drew 154 of 973
 non-empty sections.
 
-Compaction is **not implemented yet**; it is the required next step. Fixed
-slots are the blocker: the full grid needs 6.87 GiB and still overflows. The
-measured compact output is 3.47M faces, i.e. roughly **305 MiB** at the current
-88 B/face (222 MiB vertices + 83 MiB indices), so a compact arena fits well
-under the 4 GiB binding cap. ### Real texture array
+Compaction is now implemented for the GPU-driven grid:
 
-The GPU-driven renderer now samples the actual jar textures:
+- pass 1 counts faces per section with a counting sink;
+- host builds exclusive vertex/index offsets (GPU count → host prefix, one-time);
+- pass 2 emits into a compact global arena with per-section atomic cursors;
+- culling derives draw ranges from the offset table, so zero-length sections
+  are skipped and there is no overflow.
 
-* deterministic sprite path → layer indices from the model bake are preserved;
-* used sprites: **413** at 40×40 (220 at 8×8), all resolved from the client jar;
-* array: **64×64 × 413 layers = 6.5 MiB** (8×8 scene: 16×16 × 220 = 0.2 MiB);
-* **0 missing**, **0 oversized/downscaled**, **20 animated** textures (15 in the
-  8×8 scene) — animated vertical strips upload **frame 0**;
-* texture format **`Rgba8UnormSrgb`**, sampled with nearest filtering; smoke
-  target `Rgba8UnormSrgb`, window target `Bgra8UnormSrgb`; tint/light/AO are
-  multiplied in linear space and the sRGB target re-encodes;
-* shader UVs are sprite-pixel UVs divided by the array layer size; fragment
-  samples `texture_2d_array` and discards alpha < 0.5 for cutout models.
+Full-height 40×40 compact result:
 
-8×8 textured smoke: 37.2% non-background; sampled colours include grass
-~(92,103,66), dirt ~(141,90,28), water ~(61,100,199), stone ~(90,90,90).
-`--verify` remains **0 mismatches**; textures do not affect meshing.
+```
+17,131 meshed / 973 non-empty sections
+12,167,762 faces
+48,671,048 vertices
+73,006,572 indices
+output buffers ~1.07 GiB (778 MiB vertices + 292 MiB indices)
+total mesh memory 2,261.9 MiB (includes 1.3 GiB section grid)
+0 overflow, mesh 2.60 s, drawn 973/973 non-empty at max-distance 50
+frame cull+draw image pass ~24 ms at 1280x720
+```
 
-`--grid 8` windowed bursts (2 × 20 s) created the window and rendered 40/582
-sections; the surface is still reported occluded by this background session.
+8×8 full-height compact result: 450,700 faces, 89.0 MiB total vs 451.3 MiB
+with fixed slots, 0 overflow, 555/582 drawn.
 
 Real textures are now wired; compaction is still pending.
 

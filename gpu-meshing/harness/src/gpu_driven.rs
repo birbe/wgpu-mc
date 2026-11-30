@@ -127,6 +127,7 @@ struct Draw {
 @group(0) @binding(3) var<storage, read_write> draws: array<Draw>;
 @group(0) @binding(4) var<storage, read_write> visible: array<u32>;
 @group(0) @binding(5) var<storage, read_write> stats: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read> offsets: array<u32>;
 
 @compute @workgroup_size(64)
 fn cull_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -135,13 +136,22 @@ fn cull_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= count) { return; }
 
     let base = i * 4u;
-    let vertex_count = counters[base];
-    let index_count = counters[base + 1u];
     let overflow = counters[base + 3u];
     if (overflow != 0u) {
         atomicAdd(&stats[1], 1u);
         return;
     }
+    let vbase = offsets[i * 2u];
+    let ibase = offsets[i * 2u + 1u];
+    let section_count = u32(scene.params.z);
+    var vend = scene.slots.y;
+    var iend = scene.slots.z;
+    if (i + 1u < section_count) {
+        vend = offsets[(i + 1u) * 2u];
+        iend = offsets[(i + 1u) * 2u + 1u];
+    }
+    let vertex_count = vend - vbase;
+    let index_count = iend - ibase;
     if (vertex_count == 0u) {
         atomicAdd(&stats[2], 1u);
         return;
@@ -171,14 +181,7 @@ fn cull_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let slot = atomicAdd(&stats[0], 1u);
     visible[slot] = i;
-    let index_capacity = scene.slots.x;
-    draws[slot] = Draw(
-        min(index_count, index_capacity),
-        1u,
-        i * scene.slots.z,
-        i32(i * scene.slots.y),
-        i,
-    );
+    draws[slot] = Draw(index_count, 1u, ibase, i32(vbase), i);
 }
 "#;
 
@@ -296,6 +299,8 @@ pub struct GpuDrivenTerrain {
     pub mesh_memory_bytes: u64,
     pub texture_memory_bytes: u64,
     pub texture_size: u32,
+    pub total_vertices: u32,
+    pub total_indices: u32,
     pub mesh_faces: u64,
     pub mesh_vertices: u64,
     pub mesh_nonempty: usize,
@@ -306,6 +311,7 @@ pub struct GpuDrivenTerrain {
     table_buf: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     counter_buf: wgpu::Buffer,
+    mesh_indices_buf: Option<wgpu::Buffer>,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     meta_buf: wgpu::Buffer,
@@ -317,6 +323,11 @@ pub struct GpuDrivenTerrain {
 
     mesh_pipeline: wgpu::ComputePipeline,
     mesh_bind: wgpu::BindGroup,
+    count_pipeline: wgpu::ComputePipeline,
+    count_bind: wgpu::BindGroup,
+    compact_pipeline: wgpu::ComputePipeline,
+    compact_layout: wgpu::BindGroupLayout,
+    offsets_buf: wgpu::Buffer,
     cull_pipeline: wgpu::ComputePipeline,
     cull_bind: wgpu::BindGroup,
     render_pipeline: wgpu::RenderPipeline,
@@ -441,6 +452,28 @@ impl GpuDrivenTerrain {
             label: Some("mesh layout"),
             entries: &mesh_entries,
         });
+        let count_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("count layout"),
+            entries: &[
+                storage_entry_compute(0, true),
+                storage_entry_compute(1, true),
+                storage_entry_compute(2, false),
+                storage_entry_compute(3, true),
+                storage_entry_compute(4, true),
+            ],
+        });
+        let compact_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compact mesh layout"),
+            entries: &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                storage_entry(4, false),
+                storage_entry(5, true),
+                storage_entry(6, true),
+            ],
+        });
         let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cull layout"),
             entries: &[
@@ -459,6 +492,7 @@ impl GpuDrivenTerrain {
                 storage_entry_compute(3, false),
                 storage_entry_compute(4, false),
                 storage_entry_compute(5, false),
+                storage_entry_compute(6, true),
             ],
         });
         let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -508,6 +542,32 @@ impl GpuDrivenTerrain {
             } else {
                 "main_batch"
             }),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let count_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("count pl"),
+            bind_group_layouts: &[Some(&count_layout)],
+            immediate_size: 0,
+        });
+        let count_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("count pipeline"),
+            layout: Some(&count_pl),
+            module: &mesh_module,
+            entry_point: Some("main_batch_grid_count"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let compact_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compact pl"),
+            bind_group_layouts: &[Some(&compact_layout)],
+            immediate_size: 0,
+        });
+        let compact_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("compact mesh pipeline"),
+            layout: Some(&compact_pl),
+            module: &mesh_module,
+            entry_point: Some("main_batch_grid_compact"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -638,6 +698,12 @@ impl GpuDrivenTerrain {
         } else {
             None
         };
+        let offsets_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("section mesh offsets"),
+            size: (mesh_count * 8) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let counter_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh counters"),
             size: (section_count * 16) as u64,
@@ -781,6 +847,35 @@ impl GpuDrivenTerrain {
             }))
             .collect::<Vec<_>>(),
         });
+        let count_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("count bind"),
+            layout: &count_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: section_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: counter_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: mesh_indices_buf
+                        .as_ref()
+                        .map(|b| b.as_entire_binding())
+                        .unwrap_or_else(|| offsets_buf.as_entire_binding()),
+                },
+            ],
+        });
         let cull_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cull bind"),
             layout: &cull_layout,
@@ -808,6 +903,10 @@ impl GpuDrivenTerrain {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: stats_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: offsets_buf.as_entire_binding(),
                 },
             ],
         });
@@ -867,6 +966,8 @@ impl GpuDrivenTerrain {
             slot_faces,
             mesh_ms: 0.0,
             stats: GpuStats::default(),
+            total_vertices: (section_count * vertices_per_slot as usize) as u32,
+            total_indices: (section_count * index_slot_words as usize) as u32,
             texture_memory_bytes,
             texture_size,
             texture,
@@ -884,7 +985,9 @@ impl GpuDrivenTerrain {
                 + section_count * 4
                 + 16
                 + ModelTable::gpu_bytes_len()) as u64,
-            draw_mode: if caps.multi_draw {
+            draw_mode: if grid_mode {
+                "compact arena: count + prefix + emit (1 multi-draw)"
+            } else if caps.multi_draw {
                 "1 multi-draw indirect (fixed max command count)"
             } else {
                 "one indirect draw per section slot"
@@ -893,6 +996,7 @@ impl GpuDrivenTerrain {
             table_buf,
             params_buf,
             counter_buf,
+            mesh_indices_buf,
             vertex_buf,
             index_buf,
             meta_buf,
@@ -903,6 +1007,11 @@ impl GpuDrivenTerrain {
             scene_buf,
             mesh_pipeline,
             mesh_bind,
+            count_pipeline,
+            count_bind,
+            compact_pipeline,
+            compact_layout,
+            offsets_buf,
             cull_pipeline,
             cull_bind,
             render_pipeline,
@@ -928,8 +1037,212 @@ impl GpuDrivenTerrain {
         Ok(terrain)
     }
 
+    fn mesh_all_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+        let total_start = Instant::now();
+        let mesh_count = self.section_count;
+        // Pass 1: count faces per meshed section.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("compact count"),
+        });
+        encoder.clear_buffer(&self.counter_buf, 0, Some((mesh_count * 16) as u64));
+        let per_dispatch = ((65535u64 * 64) / shared_mesh::BLOCK_COUNT as u64).max(1) as usize;
+        let mut start = 0usize;
+        while start < mesh_count {
+            let count = (mesh_count - start).min(per_dispatch);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compact count pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.count_pipeline);
+            pass.set_bind_group(0, &self.count_bind, &[]);
+            pass.dispatch_workgroups(
+                ((count * shared_mesh::BLOCK_COUNT) as u32).div_ceil(64),
+                1,
+                1,
+            );
+            start += count;
+        }
+        queue.submit(Some(encoder.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let count_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compact count staging"),
+            size: (mesh_count * 16) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut read_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("compact count readback"),
+        });
+        read_enc.copy_buffer_to_buffer(
+            &self.counter_buf,
+            0,
+            &count_staging,
+            0,
+            (mesh_count * 16) as u64,
+        );
+        queue.submit(Some(read_enc.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let counts = read_buffer(device, &count_staging, mesh_count * 16);
+        let mut faces = vec![0u32; mesh_count];
+        let mut total_faces = 0u64;
+        for i in 0..mesh_count {
+            faces[i] = u32::from_le_bytes(counts[i * 16 + 8..i * 16 + 12].try_into().unwrap());
+            total_faces += faces[i] as u64;
+        }
+        let total_vertices = total_faces * 4;
+        let total_indices = total_faces * 6;
+
+        let mut offsets = vec![0u8; mesh_count * 8];
+        let mut counters = vec![0u8; mesh_count * 16];
+        let mut vertex_base = 0u32;
+        let mut index_base = 0u32;
+        for i in 0..mesh_count {
+            let v = vertex_base;
+            let ix = index_base;
+            offsets[i * 8..i * 8 + 4].copy_from_slice(&v.to_le_bytes());
+            offsets[i * 8 + 4..i * 8 + 8].copy_from_slice(&ix.to_le_bytes());
+            counters[i * 16..i * 16 + 4].copy_from_slice(&v.to_le_bytes());
+            counters[i * 16 + 4..i * 16 + 8].copy_from_slice(&ix.to_le_bytes());
+            vertex_base += faces[i] * 4;
+            index_base += faces[i] * 6;
+        }
+        queue.write_buffer(&self.offsets_buf, 0, &offsets);
+        queue.write_buffer(&self.counter_buf, 0, &counters);
+
+        let mut params = [0u32; 16];
+        params[0] = mesh_count as u32;
+        params[1] = total_vertices as u32;
+        params[2] = total_indices as u32;
+        params[5] = self.scene.grid_dims[0];
+        params[6] = self.scene.grid_dims[1];
+        params[7] = self.scene.grid_dims[2];
+        params[8] = self.scene.grid_origin[0] as u32;
+        params[9] = self.scene.grid_origin[1] as u32;
+        params[10] = self.scene.grid_origin[2] as u32;
+        queue.write_buffer(&self.params_buf, 0, bytemuck::cast_slice(&params));
+
+        let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compact vertices"),
+            size: total_vertices * 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compact indices"),
+            size: total_indices * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDEX
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mesh_indices = self
+            .mesh_indices_buf
+            .as_ref()
+            .ok_or("missing mesh indices")?;
+        let mesh_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("compact mesh bind"),
+            layout: &self.compact_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.section_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vertex_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: index_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.counter_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: mesh_indices.as_entire_binding(),
+                },
+            ],
+        });
+        self.vertex_buf = vertex_buf;
+        self.index_buf = index_buf;
+        self.mesh_bind = mesh_bind;
+
+        // Pass 2: emit into the compact ranges.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("compact emit"),
+        });
+        let mut start = 0usize;
+        while start < mesh_count {
+            let count = (mesh_count - start).min(per_dispatch);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compact emit pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.compact_pipeline);
+            pass.set_bind_group(0, &self.mesh_bind, &[]);
+            pass.dispatch_workgroups(
+                ((count * shared_mesh::BLOCK_COUNT) as u32).div_ceil(64),
+                1,
+                1,
+            );
+            start += count;
+        }
+        queue.submit(Some(encoder.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        self.mesh_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        self.total_vertices = total_vertices as u32;
+        self.total_indices = total_indices as u32;
+        self.mesh_faces = total_faces;
+        self.mesh_vertices = total_vertices;
+        self.mesh_nonempty = faces.iter().filter(|&&f| f > 0).count();
+        self.mesh_overflow = 0;
+        self.mesh_memory_bytes = (self.section_buffer_count * std::mem::size_of::<SectionInput>()
+            + total_vertices as usize * 16
+            + total_indices as usize * 4
+            + mesh_count * std::mem::size_of::<SectionMeta>()
+            + mesh_count * std::mem::size_of::<DrawArgs>()
+            + mesh_count * 4
+            + mesh_count * 8
+            + 16
+            + ModelTable::gpu_bytes_len()) as u64;
+        println!(
+            "compact mesh: {} faces, {} vertices, {} indices, {:.1} MiB, {} non-empty sections",
+            total_faces,
+            total_vertices,
+            total_indices,
+            self.mesh_memory_bytes as f64 / (1024.0 * 1024.0),
+            self.mesh_nonempty
+        );
+        Ok(())
+    }
+
     /// One-time GPU meshing. Only called for initial load or changed sections.
     pub fn mesh_all(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+        if self.grid_mode {
+            return self.mesh_all_grid(device, queue);
+        }
+        // Fixed-slot fallback for the sampled/isolated mode.
+        let mut offsets = vec![0u8; self.section_count * 8];
+        for i in 0..self.section_count {
+            offsets[i * 8..i * 8 + 4]
+                .copy_from_slice(&(i as u32 * self.vertex_slot_words / 4).to_le_bytes());
+            offsets[i * 8 + 4..i * 8 + 8]
+                .copy_from_slice(&(i as u32 * self.index_slot_words).to_le_bytes());
+        }
+        queue.write_buffer(&self.offsets_buf, 0, &offsets);
         let mesh_start = Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("persistent mesh dispatch"),
@@ -1054,12 +1367,7 @@ impl GpuDrivenTerrain {
                 self.section_count as f32,
                 self.texture_size as f32,
             ],
-            slots: [
-                self.slot_faces as u32 * 6,
-                self.vertex_slot_words / 4, // vertices per section slot
-                self.index_slot_words,
-                0,
-            ],
+            slots: [0, self.total_vertices, self.total_indices, 0],
         };
         queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&scene));
     }
