@@ -50,6 +50,7 @@ struct Opts {
     verify: Option<usize>,
     slot_faces: usize,
     max_distance: f32,
+    camera_player: bool,
 }
 
 fn usage() -> &'static str {
@@ -58,7 +59,7 @@ fn usage() -> &'static str {
                --assets auto-detect (fabric-loom 26.3 client jar)\n\
                --grid 40 (full-height columns) --y-min -64 --y-max 319\n\
                --layers L limits each column to its top L sections (0 = full)\n\
-               --slot-faces 8192 --max-distance 9.5\n\
+               --slot-faces 8192 --max-distance 50 --camera orbit|player\n\
                --sections N switches to the old sampled mode\n\
      --smoke N renders N frames offscreen (no window) and exits.\n\
      --verify N compares N sections against the CPU reference.\n\
@@ -83,7 +84,8 @@ fn parse_args() -> Result<Opts, String> {
         classic: false,
         verify: None,
         slot_faces: 8192,
-        max_distance: 9.5,
+        max_distance: 50.0,
+        camera_player: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -172,6 +174,14 @@ fn parse_args() -> Result<Opts, String> {
                     .parse()
                     .map_err(|e| format!("--max-distance: {e}"))?
             }
+            "--camera" => {
+                let c = next("--camera")?;
+                o.camera_player = match c.as_str() {
+                    "player" => true,
+                    "orbit" => false,
+                    _ => return Err("--camera must be orbit|player".into()),
+                };
+            }
             "-h" | "--help" => {
                 std::process::exit(0);
             }
@@ -215,6 +225,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             center_chunk: opts.center_chunk,
             slot_faces: opts.slot_faces,
             max_distance: opts.max_distance,
+            player_camera: opts.camera_player,
             smoke: opts.smoke,
         });
     }

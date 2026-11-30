@@ -43,6 +43,7 @@ pub struct Options {
     pub center_chunk: Option<(i32, i32)>,
     pub slot_faces: usize,
     pub max_distance: f32,
+    pub player_camera: bool,
     pub smoke: Option<usize>,
 }
 
@@ -1188,6 +1189,9 @@ pub struct SceneData {
     pub center: [f32; 3],
     pub scale: f32,
     pub surface_y: f32,
+    pub player_surface_y: f32,
+    pub player_eye: [f32; 3],
+    pub player_target: [f32; 3],
     pub grid_sections: Vec<SectionInput>,
     pub grid_dims: [u32; 3],
     pub grid_origin: [i32; 3],
@@ -1215,6 +1219,7 @@ pub fn load_scene(
         .ok_or_else(|| format!("no region directories under {}", world.display()))?;
     println!("region dir {} ({} files)", region_dir.display(), files);
     let center = center_chunk.unwrap_or((0, 0));
+    let center_chunk_pos = center;
     let radius: i32 = if grid > 0 { (grid as i32 / 2) + 2 } else { 12 };
     let mut stems = Vec::new();
     let region_min_x = (center.0 - radius).div_euclid(32);
@@ -1366,6 +1371,12 @@ pub fn load_scene(
     }
     let scale = 4.0 / extent;
     let surface_y = (max[1] - center[1]) * scale;
+    // Player framing: the highest terrain near the centre, with a modest
+    // eye height, looking down into the scene. The exact centre is often
+    // ocean/air in this world, so this is the robust fallback.
+    let player_eye = [0.0, (max[1] + 1.6 - center[1]) * scale, 0.0];
+    let player_target = [0.0, player_eye[1] - 1.8, -3.0];
+    let player_surface_y = (max[1] - center[1]) * scale;
     let selected_count = sections.len();
     Ok(SceneData {
         world_name: world.display().to_string(),
@@ -1375,6 +1386,9 @@ pub fn load_scene(
         center,
         scale,
         surface_y,
+        player_surface_y,
+        player_eye,
+        player_target,
         grid_sections,
         grid_dims,
         grid_origin,
@@ -1741,19 +1755,29 @@ impl WindowState {
             self.fps = self.fps * 0.9 + (1.0 / dt) * 0.1;
         }
         self.orbit_zoom += (self.zoom_target - self.orbit_zoom) * (dt * 12.0).min(1.0);
-        let (eye, target) = if self.player_camera {
-            let y = self.terrain.scene.surface_y + 0.25;
-            (Vec3::new(0.0, y, 0.0), Vec3::new(0.0, y - 0.1, -3.0))
+        let (eye, target, near, far, cull_distance) = if self.player_camera {
+            let p = self.terrain.scene.player_eye;
+            let t = self.terrain.scene.player_target;
+            (
+                Vec3::from_array(p),
+                Vec3::from_array(t),
+                0.002,
+                4.0 * core::f32::consts::SQRT_2 * 1.5,
+                12.0,
+            )
         } else {
             let d = self.orbit_zoom;
             (
                 Vec3::new(self.angle.sin() * d, 4.2, self.angle.cos() * d),
                 Vec3::new(0.0, 0.2, 0.0),
+                0.05,
+                100.0,
+                self.opts.max_distance,
             )
         };
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
-        let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, 0.05, 100.0);
+        let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, near, far);
         let view_proj = proj * view;
 
         let raw = self.egui_state.take_egui_input(&self.window);
@@ -1841,7 +1865,7 @@ impl WindowState {
             self.config.height,
             view_proj,
             eye,
-            self.opts.max_distance,
+            cull_distance,
             readback,
         );
         {
@@ -1941,8 +1965,10 @@ impl ApplicationHandler for App {
             } => {
                 w.player_camera = !w.player_camera;
                 println!(
-                    "camera mode: {}",
-                    if w.player_camera { "player" } else { "orbit" }
+                    "camera mode: {} (player pos y={:.3}, grid scale={:.5})",
+                    if w.player_camera { "player" } else { "orbit" },
+                    w.terrain.scene.player_eye[1],
+                    w.terrain.scene.scale
                 );
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -2053,6 +2079,7 @@ fn init_window(
         terrain.mesh_memory_mib(),
         terrain.draw_mode
     );
+    let initial_player_camera = opts.player_camera;
     Ok(WindowState {
         window,
         surface,
@@ -2071,7 +2098,7 @@ fn init_window(
         occluded_printed: false,
         orbit_zoom: 7.0,
         zoom_target: 7.0,
-        player_camera: false,
+        player_camera: initial_player_camera,
         fps: 0.0,
     })
 }
@@ -2107,6 +2134,13 @@ pub fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         scene.sections.len(),
         scene.world_name,
         scene.data_versions
+    );
+    println!(
+        "player camera: surface_y={:.3}, eye_y={:.3}, normalized scale={:.5}, far={:.2}, cull=12",
+        scene.player_surface_y,
+        scene.player_surface_y + 1.6 * scene.scale,
+        scene.scale,
+        4.0 * core::f32::consts::SQRT_2 * 1.5
     );
     if let Some(frames) = opts.smoke {
         return run_smoke(&opts, scene, frames);
@@ -2206,15 +2240,49 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
     });
 
     let mut angle = 0.0f32;
-    for frame in 0..frames {
-        let eye = Vec3::new(angle.sin() * 7.0, 4.2, angle.cos() * 7.0);
-        let view = Mat4::look_at_rh(eye, Vec3::new(0.0, 0.2, 0.0), Vec3::Y);
-        let view_proj = Mat4::perspective_rh(
-            45f32.to_radians(),
-            width as f32 / height as f32,
+    let (eye, target, near, far, cull_distance) = if opts.player_camera {
+        let p = terrain.scene.player_eye;
+        let t = terrain.scene.player_target;
+        (
+            Vec3::from_array(p),
+            Vec3::from_array(t),
+            0.002,
+            4.0 * core::f32::consts::SQRT_2 * 1.5,
+            12.0,
+        )
+    } else {
+        (
+            Vec3::new(0.0, 4.2, 7.0),
+            Vec3::new(0.0, 0.2, 0.0),
             0.05,
             100.0,
-        ) * view;
+            opts.max_distance,
+        )
+    };
+    let dir = (target - eye).normalize();
+    println!(
+        "smoke camera: {} eye=({:.3},{:.3},{:.3}) target=({:.3},{:.3},{:.3}) yaw={:.1}° pitch={:.1}° near={:.4} far={:.2} cull={:.2}",
+        if opts.player_camera {
+            "player"
+        } else {
+            "orbit"
+        },
+        eye.x,
+        eye.y,
+        eye.z,
+        target.x,
+        target.y,
+        target.z,
+        dir.x.atan2(-dir.z).to_degrees(),
+        dir.y.asin().to_degrees(),
+        near,
+        far,
+        cull_distance
+    );
+    let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+    let view_proj =
+        Mat4::perspective_rh(45f32.to_radians(), width as f32 / height as f32, near, far) * view;
+    for frame in 0..frames {
         let readback_stats = frame == 0 || frame + 1 == frames;
         let hud = Hud {
             total: terrain.section_count(),
@@ -2228,7 +2296,11 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
             memory_mib: terrain.mesh_memory_mib(),
             draw_mode: terrain.draw_mode,
             have_stats: terrain.stats.valid,
-            camera: "orbit",
+            camera: if opts.player_camera {
+                "player"
+            } else {
+                "orbit"
+            },
             zoom: 7.0,
             fps: None,
         };
@@ -2270,7 +2342,7 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
             height,
             view_proj,
             eye,
-            opts.max_distance,
+            cull_distance,
             readback_stats,
         );
         {
@@ -2372,6 +2444,10 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
         terrain.section_count(),
         terrain.stats.overflow,
         terrain.stats.frame_ms
+    );
+    println!(
+        "non-background fraction: {:.3}",
+        non_bg as f64 / (width as f64 * height as f64)
     );
     if non_bg < 20_000 || bright < 100 {
         return Err(format!("smoke render looks empty ({non_bg}, {bright})").into());

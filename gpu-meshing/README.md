@@ -414,6 +414,13 @@ The low draw count is explained by the large selected set including
 underground/cave sections: only 973 emit faces, and 154 of those are in the
 current camera frustum. The small 4x4 full-height smoke drew 142/144.
 
+Player camera (current): surface at the highest terrain near the centre plus
+1.6 blocks; target toward the centre with -31° pitch; near 0.002, far 8.49,
+cull distance 12. On the 8×8 full-height smoke it produced a 77.2%
+non-background frame. The full 40×40 dense centre is mostly ocean/air, so the
+player frame there drew only 1 section; the orbit view drew 154 of 973
+non-empty sections.
+
 Compaction is **not implemented yet**; it is the required next step. Fixed
 slots are the blocker: the full grid needs 6.87 GiB and still overflows. The
 measured compact output is 3.47M faces, i.e. roughly **305 MiB** at the current
