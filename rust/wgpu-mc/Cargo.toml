@@ -9,6 +9,8 @@ default = []
 tracing = []
 
 [dependencies]
+shared-mesh = { path = "../shared-mesh" }
+naga = { version = "30.0.2", features = ["spv-in", "wgsl-out"] }
 # if you upgrade this, also change WmRenderer::get_backend_description in wgpu-mc/src/lib.rs
 wgpu = { version = "30.0.2", features = ["glsl", "wgsl", "naga-ir", "spirv"] }
 #wgpu = { git = "https://github.com/robertream-m42/wgpu.git", features = ["glsl", "wgsl"], branch = "fix/glsl-combined-sampler" }
@@ -23,16 +25,16 @@ serde_derive = "1.0"
 parking_lot = "0.12.1"
 crossbeam-channel = "0.5"
 arc-swap = "1.4.0"
-indexmap = { version = "2.0", features = ["std"] }
 minecraft-assets = { git = "https://github.com/wgpu-mc/minecraft-assets.git", rev = "cf7f49" }
 log = "0.4.17"
 treeculler = "0.4"
 range-alloc = "0.1.3"
-arrayvec = "0.7.6"
 itertools = "0.13"
 
 [dev-dependencies]
+pollster = "0.4"
 serde_norway = "0.9.42"
 
 [build-dependencies]
 cargo-lock = "10.0.1"
+spirv-builder = "0.11.0"

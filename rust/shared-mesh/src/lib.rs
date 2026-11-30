@@ -132,7 +132,8 @@ impl Vertex {
     }
 }
 
-/// One input block state. `indices` are palette indices, `light` is the
+/// One section. `indices` are palette indices (or dense IDs in direct mode),
+/// and `light` is the
 /// section-feed byte widened to `u32` (sky << 4 | block).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -149,10 +150,31 @@ pub struct SectionInput {
     /// Reserved for a future per-section id transport. The indirect demo uses
     /// `first_instance` instead, so real sprite layers are not packed/limited.
     pub section_id: u32,
+    /// One enables direct model IDs in `indices`; zero selects palette mode.
     pub _pad: u32,
 }
 
 impl SectionInput {
+    /// Dense model IDs in `indices`, bypassing the optional palette. This
+    /// represents all 4096 distinct states without a 256-entry palette cap.
+    pub const fn direct() -> Self {
+        let mut section = Self::air();
+        section._pad = 1;
+        section
+    }
+
+    #[inline]
+    pub fn state_at(&self, index: usize) -> u32 {
+        let local = self.indices[index];
+        if self._pad == 1 {
+            local
+        } else if local < self.palette_len {
+            self.palette[local as usize]
+        } else {
+            0
+        }
+    }
+
     /// Missing-neighbour cell: one air palette entry and full sky light.
     pub const fn air() -> Self {
         Self {
@@ -204,7 +226,12 @@ impl GpuFace {
     pub const SIZE: usize = 16;
 
     pub const fn empty() -> Self {
-        Self { w0: 0, w1: 0, w2: 0, w3: 0 }
+        Self {
+            w0: 0,
+            w1: 0,
+            w2: 0,
+            w3: 0,
+        }
     }
 
     /// Packs a (possibly rotated) rectangular face by storing three corners;
@@ -285,7 +312,8 @@ impl GpuFace {
             ((tint_index as u32) + 1).min(7)
         };
 
-        let w0 = v0[0] | (v0[1] << 5) | (v0[2] << 10) | (v1[0] << 15) | (v1[1] << 20) | (v1[2] << 25);
+        let w0 =
+            v0[0] | (v0[1] << 5) | (v0[2] << 10) | (v1[0] << 15) | (v1[1] << 20) | (v1[2] << 25);
         let w1 = v2[0] | (v2[1] << 5) | (v2[2] << 10) | (u0 << 15) | (v0uv << 23);
         let w2 = u1 | (v1uv << 8) | ((sprite_layer & 0xfff) << 16) | ((tint & 7) << 28);
         let w3 = (rot & 3)
@@ -325,12 +353,7 @@ impl GpuFace {
         let u1 = self.w2 & 0xff;
         let v1 = (self.w2 >> 8) & 0xff;
         let rot = self.w3 & 3;
-        let corners = [
-            [u0, v0],
-            [u0, v1],
-            [u1, v1],
-            [u1, v0],
-        ];
+        let corners = [[u0, v0], [u0, v1], [u1, v1], [u1, v0]];
         let mut out = [[0u32; 2]; 4];
         for i in 0..4 {
             out[i] = corners[((i as u32 + rot) & 3) as usize];
@@ -376,6 +399,7 @@ pub struct GpuModel {
     pub face_count: u32,
     /// Bit `d` set: the model has a full face in direction `d`.
     pub cull_mask: u32,
+    /// Renderer layer (0=solid, 1=cutout, 2=transparent); zero in the harness.
     pub _pad: u32,
 }
 
@@ -494,6 +518,15 @@ impl ModelTable {
 
     /// Serializes the heap-sized host table into the fixed-stride GPU layout.
     pub fn gpu_bytes(&self) -> Vec<u8> {
+        assert!(
+            self.models.len() <= MAX_MODELS,
+            "GPU model table capacity exceeded"
+        );
+        assert!(
+            self.faces.len() <= MAX_FACES,
+            "GPU face table capacity exceeded"
+        );
+        assert!(self.mapping_count as usize <= MAX_STATE_MAPPINGS);
         let mut bytes = alloc::vec![0u8; Self::gpu_bytes_len()];
         unsafe {
             let dst = bytes.as_mut_ptr();
@@ -593,12 +626,9 @@ impl<'a> Neighborhood<'a> {
         let sz = gz.div_euclid(16);
         let local = [gx - sx * 16, gy - sy * 16, gz - sz * 16];
         if sx == self.coords[0] && sy == self.coords[1] && sz == self.coords[2] {
-            let local_idx = self.center.indices[block_index(local[0], local[1], local[2])];
-            return if local_idx >= self.center.palette_len {
-                0
-            } else {
-                self.center.palette[local_idx as usize]
-            };
+            return self
+                .center
+                .state_at(block_index(local[0], local[1], local[2]));
         }
         let x = sx - self.origin[0];
         let y = sy - self.origin[1];
@@ -611,12 +641,7 @@ impl<'a> Neighborhood<'a> {
             return 0;
         }
         let section = &self.sections[idx];
-        let local_idx = section.indices[block_index(local[0], local[1], local[2])];
-        if local_idx >= section.palette_len {
-            0
-        } else {
-            section.palette[local_idx as usize]
-        }
+        section.state_at(block_index(local[0], local[1], local[2]))
     }
 
     #[inline]
@@ -651,12 +676,7 @@ pub fn block_state(section: &SectionInput, p: [i32; 3]) -> u32 {
     if !in_section(p) {
         return 0;
     }
-    let local = section.indices[block_index(p[0], p[1], p[2])];
-    if local >= section.palette_len {
-        0
-    } else {
-        section.palette[local as usize]
-    }
+    section.state_at(block_index(p[0], p[1], p[2]))
 }
 
 #[inline]
@@ -682,22 +702,80 @@ pub fn resolve_model(table: &ModelTable, state: u32) -> i32 {
     -1
 }
 
+/// Colour access is generic so the reference path needs no tint buffer.
+pub trait TintSource {
+    fn color(&self, block: usize, tint: usize, default: u32) -> u32;
+}
+pub struct FlatTint;
+impl TintSource for FlatTint {
+    fn color(&self, _block: usize, _tint: usize, default: u32) -> u32 {
+        default
+    }
+}
+pub struct BlockTints<'a> {
+    pub colors: &'a [u32],
+}
+impl TintSource for BlockTints<'_> {
+    fn color(&self, block: usize, tint: usize, _default: u32) -> u32 {
+        self.colors[block * 7 + tint]
+    }
+}
+
+/// Model access is independent of the kernel's storage layout. The harness
+/// uses state mappings; the renderer supplies dense model IDs in its palettes.
+pub trait ModelSource {
+    fn model(&self, state: u32) -> Option<GpuModel>;
+    fn face(&self, index: usize) -> GpuFace;
+}
+
+impl ModelSource for ModelTable {
+    fn model(&self, state: u32) -> Option<GpuModel> {
+        let index = resolve_model(self, state);
+        if index < 0 {
+            None
+        } else {
+            Some(self.models[index as usize])
+        }
+    }
+    fn face(&self, index: usize) -> GpuFace {
+        self.faces[index]
+    }
+}
+
+/// Runtime-sized renderer tables. Zero is air; other palette values are
+/// model indices plus one. No state hashing, linear mapping scan or fixed cap.
+pub struct DirectModels<'a> {
+    pub models: &'a [GpuModel],
+    pub faces: &'a [GpuFace],
+}
+
+impl ModelSource for DirectModels<'_> {
+    fn model(&self, state: u32) -> Option<GpuModel> {
+        if state == 0 || state as usize > self.models.len() {
+            return None;
+        }
+        Some(self.models[state as usize - 1])
+    }
+    fn face(&self, index: usize) -> GpuFace {
+        self.faces[index]
+    }
+}
+
 /// Same rule as the CPU mesher: cull if the neighbour model advertises a full
 /// face toward us (`(neighbour.cull >> opposite(dir)) & 1`).
 #[inline]
-pub fn neighbour_culls(
+pub fn neighbour_culls<T: ModelSource>(
     neighborhood: &Neighborhood<'_>,
-    table: &ModelTable,
+    table: &T,
     pos: [i32; 3],
     dir: u32,
 ) -> bool {
     let d = DIR_VECTORS[dir as usize];
     let np = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
-    let neighbour_model = resolve_model(table, neighborhood.state(np));
-    if neighbour_model < 0 {
+    let Some(model) = table.model(neighborhood.state(np)) else {
         return false;
-    }
-    (table.models[neighbour_model as usize].cull_mask & (1 << OPPOSITE[dir as usize])) != 0
+    };
+    (model.cull_mask & (1 << OPPOSITE[dir as usize])) != 0
 }
 
 /// Produces the 16 engine bytes as four u32 words. `local_pos` is in 1/16
@@ -742,28 +820,41 @@ pub fn pack_vertex_words(
     [w0, w1, w2, w3]
 }
 
-/// Simplified port of the CPU `bake_layers` inner loop for one block.
-///
-/// Differences from the real CPU mesher are documented in the README; the
-/// important ones are: solid layer only, same-section neighbours only, and
-/// AO/light are only computed for `cull_face < 6` full-cube faces.
-pub fn mesh_block<S: MeshSink>(
+/// Backend-independent meshing of one block, using the supplied neighbourhood
+/// for culling and corner light/AO. This wrapper emits all layers and uses the
+/// section tint; the renderer supplies per-block tints and a layer filter via
+/// `mesh_block_tinted`.
+pub fn mesh_block<S: MeshSink, T: ModelSource>(
     neighborhood: &Neighborhood<'_>,
-    table: &ModelTable,
+    table: &T,
     block: usize,
     sink: &mut S,
 ) {
+    mesh_block_tinted(neighborhood, table, block, sink, &FlatTint, u32::MAX);
+}
+
+/// Renderer entry: preserve the provider's colour for every block/tint index,
+/// and emit only the requested render layer. `FlatTint` uses the section tint.
+pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource>(
+    neighborhood: &Neighborhood<'_>,
+    table: &T,
+    block: usize,
+    sink: &mut S,
+    tints: &C,
+    layer: u32,
+) {
     let section = neighborhood.center();
     let pos = index_to_pos(block);
-    let model_index = resolve_model(table, neighborhood.state(pos));
-    if model_index < 0 {
+    let Some(model) = table.model(neighborhood.state(pos)) else {
+        return;
+    };
+    if layer != u32::MAX && model._pad != layer {
         return;
     }
-    let model = table.models[model_index as usize];
 
     let mut f = 0;
     while f < model.face_count {
-        let face = table.faces[(model.face_start + f) as usize];
+        let face = table.face((model.face_start + f) as usize);
         f += 1;
 
         let dir = face.cull_face();
@@ -788,7 +879,7 @@ pub fn mesh_block<S: MeshSink>(
             face.normal_code()
         };
         let color = if face.tint_index() != NO_TINT {
-            section.tint_color
+            tints.color(block, face.tint_index() as usize, section.tint_color)
         } else {
             0xffff_ffff
         };
@@ -809,16 +900,7 @@ pub fn mesh_block<S: MeshSink>(
                 (neighborhood.light(pos) & 0xff, 3)
             };
 
-            let words = pack_vertex_words(
-                pos,
-                lp,
-                normal_code,
-                uv,
-                sprite_layer,
-                light,
-                ao,
-                color,
-            );
+            let words = pack_vertex_words(pos, lp, normal_code, uv, sprite_layer, light, ao, color);
             sink.write_vertex(vertex_base + v as u32, words);
             v += 1;
         }
@@ -1126,6 +1208,9 @@ mod packed_tests {
         assert_eq!(got[1], [p[3], p[4], p[5]]);
         assert_eq!(got[2], [p[6], p[7], p[8]]);
         // v3 = v0 + v2 - v1 (the stored fourth corner is ignored).
-        assert_eq!(got[3], [p[0] + p[6] - p[3], p[1] + p[7] - p[4], p[2] + p[8] - p[5]]);
+        assert_eq!(
+            got[3],
+            [p[0] + p[6] - p[3], p[1] + p[7] - p[4], p[2] + p[8] - p[5]]
+        );
     }
 }

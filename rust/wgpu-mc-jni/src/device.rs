@@ -989,6 +989,9 @@ pub extern "C" fn reload_scene_storage(scene: *mut std::ffi::c_void, width: i32)
         return;
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    if let Some(wm) = RENDERER.get() {
+        wm.mesher.clear(wm);
+    }
     scene.section_storage.clear();
     scene.section_storage.set_width(width);
 }

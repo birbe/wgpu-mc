@@ -4,12 +4,12 @@ use spirv_builder::SpirvBuilder;
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let shader_dir = manifest_dir.join("../mesher-gpu");
+    let shader_dir = manifest_dir.join("../../rust/mesher-gpu");
 
     println!("cargo:rerun-if-changed={}", shader_dir.display());
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../shared-mesh/src").display()
+        manifest_dir.join("../../rust/shared-mesh/src").display()
     );
 
     // SPIR-V 1.5 with the "simple" logical memory model. Vulkan1.2 targets use

@@ -7,9 +7,8 @@ use core::slice;
 use jni::objects::{AutoElements, JByteArray, JClass, JValue, JValueOwned, ReleaseMode, WeakRef};
 use jni::sys::jbyte;
 use jni::{JNIEnv, JavaVM};
-use once_cell::sync::{Lazy, OnceCell};
+use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
-use wgpu_mc::mc::block::BlockstateKey;
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
 use wgpu_mc::render::graph::RenderGraph;
 use wgpu_mc::wgpu;
@@ -28,20 +27,6 @@ static BLITTER: OnceCell<(wgpu::RenderPipeline, wgpu::Sampler)> = OnceCell::new(
 static CLEAR_COLOR_PIPELINE: OnceCell<wgpu::RenderPipeline> = OnceCell::new();
 
 pub static RENDER_GRAPH: OnceCell<Mutex<RenderGraph>> = OnceCell::new();
-
-static AIR: Lazy<BlockstateKey> = Lazy::new(|| {
-    let wm = RENDERER.get().expect("renderer not initialised");
-    let manager = wm.mc.block_manager.load_full();
-    let manager = manager.as_ref().as_ref().expect("block manager not baked");
-    BlockstateKey {
-        block: manager
-            .blocks
-            .get_full("minecraft:air")
-            .expect("missing minecraft:air")
-            .0 as u16,
-        augment: 0,
-    }
-});
 
 pub static CLASSLOADER: OnceCell<WeakRef> = OnceCell::new();
 

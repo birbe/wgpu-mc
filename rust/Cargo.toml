@@ -5,5 +5,11 @@ resolver = "2"
 members = [
     "wgpu-mc",
     "wgpu-mc-jni",
-    "wgpu-mc-demo"
+    "wgpu-mc-demo",
+    "mesher-gpu",
+    "shared-mesh"
 ]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"

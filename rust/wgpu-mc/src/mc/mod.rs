@@ -6,7 +6,6 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use chunk::SectionStorage;
 use glam::{IVec2, ivec2};
-use indexmap::map::IndexMap;
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::multipart::StateValue;
 
@@ -30,12 +29,34 @@ pub mod resource;
 pub type BlockVariantFormatter = dyn Fn(&str, Option<&str>) -> String;
 
 pub struct BlockManager {
-    /// This maps block state keys to either a [VariantMesh] or a [Multipart] struct. How the keys are formatted
-    /// is defined by the user of wgpu-mc. For example `Block{minecraft:anvil}[facing=west]` or `minecraft:anvil#facing=west`
-    pub blocks: IndexMap<String, Block>,
+    /// Indexed by `BlockstateKey::block`. Names are only resolved during registration.
+    pub blocks: Vec<Block>,
+    /// Parallel to `blocks`, retained for resource registration.
+    pub names: Vec<String>,
+    pub(crate) mesh_models: std::sync::OnceLock<Arc<crate::mesher::BlockModels>>,
 }
 
 impl BlockManager {
+    /// Freeze dense meshing data after resolving the registered state variants.
+    pub fn mesh_models(&self) -> Arc<crate::mesher::BlockModels> {
+        self.mesh_models
+            .get_or_init(|| Arc::new(crate::mesher::BlockModels::build(self)))
+            .clone()
+    }
+
+    pub fn block_index(&self, name: &str) -> Option<u16> {
+        self.names
+            .iter()
+            .position(|entry| entry == name)
+            .and_then(|i| i.try_into().ok())
+    }
+
+    pub fn get_model(&self, key: block::BlockstateKey) -> Option<&Arc<ModelMesh>> {
+        self.blocks
+            .get(key.block as usize)?
+            .get_model(key.augment, 0)
+    }
+
     pub fn get_model_by_key<'a>(
         &mut self,
         block_name: &str,
@@ -43,23 +64,28 @@ impl BlockManager {
         resource_provider: &dyn ResourceProvider,
         block_textures: &TextureArray,
     ) -> Option<(Arc<ModelMesh>, u16)> {
-        let block = self.blocks.get_mut(block_name)?;
+        let index = self.block_index(block_name)? as usize;
+        let _ = self.mesh_models.take();
+        let block = self.blocks.get_mut(index)?;
         block.get_model_by_key(key, resource_provider, block_textures, 0)
     }
 }
 
+pub type VariantKey = Vec<(String, StateValue)>;
+pub type BlockVariants = Vec<(VariantKey, Vec<Arc<ModelMesh>>)>;
+
 #[derive(Debug)]
 pub enum Block {
     Multipart(Multipart),
-    Variants(IndexMap<Vec<(String, StateValue)>, Vec<Arc<ModelMesh>>>),
+    Variants(BlockVariants),
 }
 
 impl Block {
-    pub fn get_model(&self, key: u16, _seed: u8) -> Option<Arc<ModelMesh>> {
+    pub fn get_model(&self, key: u16, _seed: u8) -> Option<&Arc<ModelMesh>> {
         Some(match &self {
-            Block::Multipart(multipart) => multipart.keys.get_index(key as usize)?.1.clone(),
+            Block::Multipart(multipart) => &multipart.keys.get(key as usize)?.1,
             //TODO, random variant selection through weight and seed
-            Block::Variants(variants) => variants.get_index(key as usize)?.1.first()?.clone(),
+            Block::Variants(variants) => variants.get(key as usize)?.1.first()?,
         })
     }
 
@@ -96,13 +122,18 @@ impl Block {
 
         match self {
             Block::Multipart(multipart) => {
-                if let Some(full) = multipart.keys.get_full(&key_string) {
-                    return Some((full.2.clone(), full.0 as u16));
+                if let Some((index, (_, mesh))) = multipart
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (k, _))| k == &key_string)
+                {
+                    return Some((mesh.clone(), index as u16));
                 }
 
                 let mesh = multipart.generate_mesh(key, resource_provider, block_textures);
                 let index = multipart.keys.len() as u16;
-                multipart.keys.insert(key_string, mesh.clone());
+                multipart.keys.push((key_string, mesh.clone()));
 
                 Some((mesh, index))
             }
@@ -130,7 +161,7 @@ impl Block {
 #[derive(Debug)]
 pub struct Multipart {
     pub cases: Vec<schemas::blockstates::multipart::Case>,
-    pub keys: IndexMap<String, Arc<ModelMesh>>,
+    pub keys: Vec<(String, Arc<ModelMesh>)>,
 }
 
 impl Multipart {
@@ -309,7 +340,8 @@ impl MinecraftState {
             .get()
             .expect("textures not initialised");
         let block_textures = textures.get(BLOCK_TEXTURES).unwrap();
-        let mut blocks = IndexMap::new();
+        let mut blocks = Vec::new();
+        let mut names = Vec::new();
 
         block_states
             .into_iter()
@@ -335,61 +367,72 @@ impl MinecraftState {
                         let mut sorted_variants = variants.iter().collect::<Vec<_>>();
                         sorted_variants.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-                        let meshes: IndexMap<Vec<(String, StateValue)>, Vec<Arc<ModelMesh>>> =
-                            sorted_variants
-                                .into_iter()
-                                .map(|(variant_id, variant)| {
-                                    let key_iter = if !variant_id.is_empty() {
-                                        variant_id
-                                            .split(',')
-                                            .filter_map(|kv_pair| {
-                                                let mut split = kv_pair.split('=');
-                                                if kv_pair.is_empty() {
-                                                    return None;
-                                                }
-                                                Some((
-                                                    split.next().unwrap().to_string(),
-                                                    match split.next().unwrap() {
-                                                        "true" => StateValue::Bool(true),
-                                                        "false" => StateValue::Bool(false),
-                                                        other => StateValue::String(other.into()),
-                                                    },
-                                                ))
-                                            })
-                                            .collect::<Vec<_>>()
-                                    } else {
-                                        vec![]
-                                    };
-                                    (
-                                        key_iter,
-                                        variant
-                                            .models()
-                                            .iter()
-                                            .filter_map(|variation| {
-                                                ModelMesh::bake(
-                                                    std::slice::from_ref(variation),
-                                                    &*self.resource_provider,
-                                                    block_textures,
-                                                )
-                                                .ok()
-                                                .map(Arc::new)
-                                            })
-                                            .collect::<Vec<Arc<ModelMesh>>>(),
-                                    )
-                                })
-                                .collect();
+                        let meshes: BlockVariants = sorted_variants
+                            .into_iter()
+                            .map(|(variant_id, variant)| {
+                                let key_iter = if !variant_id.is_empty() {
+                                    variant_id
+                                        .split(',')
+                                        .filter_map(|kv_pair| {
+                                            let mut split = kv_pair.split('=');
+                                            if kv_pair.is_empty() {
+                                                return None;
+                                            }
+                                            Some((
+                                                split.next().unwrap().to_string(),
+                                                match split.next().unwrap() {
+                                                    "true" => StateValue::Bool(true),
+                                                    "false" => StateValue::Bool(false),
+                                                    other => StateValue::String(other.into()),
+                                                },
+                                            ))
+                                        })
+                                        .collect::<Vec<_>>()
+                                } else {
+                                    vec![]
+                                };
+                                (
+                                    key_iter,
+                                    variant
+                                        .models()
+                                        .iter()
+                                        .filter_map(|variation| {
+                                            ModelMesh::bake(
+                                                std::slice::from_ref(variation),
+                                                &*self.resource_provider,
+                                                block_textures,
+                                            )
+                                            .ok()
+                                            .map(Arc::new)
+                                        })
+                                        .collect::<Vec<Arc<ModelMesh>>>(),
+                                )
+                            })
+                            .collect();
                         Block::Variants(meshes)
                     }
                     schemas::BlockStates::Multipart { cases } => Block::Multipart(Multipart {
                         cases: cases.clone(),
-                        keys: IndexMap::new(),
+                        keys: Vec::new(),
                     }),
                 };
-                blocks.insert(String::from(block_name.as_ref()), block);
+                names.push(String::from(block_name.as_ref()));
+                blocks.push(block);
             });
 
         block_textures.upload(wm);
-        BlockManager { blocks }
+        BlockManager {
+            blocks,
+            names,
+            mesh_models: Default::default(),
+        }
+    }
+
+    /// Publish one complete resource generation, preparing dense mesh data
+    /// before chunk providers (including JNI critical regions) are sampled.
+    pub fn set_block_manager(&self, manager: BlockManager) {
+        let _ = manager.mesh_models();
+        self.block_manager.store(Arc::new(Some(Arc::new(manager))));
     }
 
     pub fn bake_blocks<'a>(
@@ -398,6 +441,6 @@ impl MinecraftState {
         block_states: impl IntoIterator<Item = (impl AsRef<str>, &'a ResourcePath)>,
     ) {
         let manager = self.build_blocks(wm, block_states);
-        self.block_manager.store(Arc::new(Some(Arc::new(manager))));
+        self.set_block_manager(manager);
     }
 }

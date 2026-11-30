@@ -1,8 +1,8 @@
 //! Section data feed from Minecraft 26.3.
 //!
 //! The first integration path borrows the section arrays directly with JNI critical
-//! regions, builds the engine's palette, and runs the existing CPU mesher. The
-//! provider is only alive for the duration of the synchronous bake call.
+//! regions and captures an owned neighbourhood for the GPU mesher. The
+//! provider is released before asynchronous GPU work starts.
 
 use std::slice;
 
@@ -11,13 +11,13 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, ReleaseMode};
 use jni::sys::jint;
 use jni_fn::jni_fn;
-use wgpu_mc::mc::block::{BlockstateKey, ChunkBlockState};
+use wgpu_mc::mc::block::ChunkBlockState;
 use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, bake_section};
 
 use crate::RENDERER;
 
 struct SimpleSectionProvider<'a> {
-    palette: Vec<BlockstateKey>,
+    palette: Vec<ChunkBlockState>,
     indices: &'a [u8],
     light: &'a [u8],
 }
@@ -33,17 +33,16 @@ impl BlockStateProvider for SimpleSectionProvider<'_> {
             return ChunkBlockState::Air;
         };
         let local = u32::from_le_bytes(local.try_into().unwrap()) as usize;
-        let Some(key) = self.palette.get(local).copied() else {
-            return ChunkBlockState::Air;
-        };
-        if key == *crate::AIR {
-            ChunkBlockState::Air
-        } else {
-            ChunkBlockState::State(key)
-        }
+        self.palette
+            .get(local)
+            .copied()
+            .unwrap_or(ChunkBlockState::Air)
     }
 
     fn get_light_level(&self, pos: glam::IVec3) -> LightLevel {
+        if pos.x < 0 || pos.y < 0 || pos.z < 0 || pos.x > 15 || pos.y > 15 || pos.z > 15 {
+            return LightLevel::from_sky_and_block(15, 0);
+        }
         let index = ((pos.y << 8) | (pos.z << 4) | pos.x) as usize;
         let packed = self.light.get(index).copied().unwrap_or(0xf0);
         LightLevel::from_sky_and_block(packed >> 4, packed & 0xf)
@@ -98,11 +97,15 @@ pub fn bakeSectionSimple(
         return;
     }
 
-    let palette: Vec<BlockstateKey> = bytes[palette_start..indices_start]
+    let keys = crate::registry::state_keys();
+    let palette: Vec<ChunkBlockState> = bytes[palette_start..indices_start]
         .chunks_exact(4)
         .map(|chunk| {
             let id = u32::from_le_bytes(chunk.try_into().unwrap());
-            crate::registry::state_key(id).unwrap_or(*crate::AIR)
+            keys.get(id as usize)
+                .copied()
+                .flatten()
+                .map_or(ChunkBlockState::Air, ChunkBlockState::State)
         })
         .collect();
 

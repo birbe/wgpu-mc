@@ -42,9 +42,8 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use glam::IVec3;
+use crate::mesher::{ChunkMeshInput, Mesher};
 use mc::Scene;
-use mc::chunk::BakedLayer;
 pub use minecraft_assets;
 use parking_lot::Mutex;
 pub use wgpu;
@@ -56,6 +55,7 @@ use crate::render::pipeline::{BLOCK_TEXTURES, ENTITY_TEXTURES, create_bind_group
 use crate::render::texture_array::TextureArray;
 
 pub mod mc;
+pub mod mesher;
 pub mod render;
 pub mod texture;
 pub mod util;
@@ -71,8 +71,8 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
 }
 
-/// Tuple of chunk positions and baked layers
-pub type ChunkUpdateData = (IVec3, Vec<BakedLayer>);
+/// Owned chunk input queued for meshing
+pub type ChunkUpdateData = ChunkMeshInput;
 
 /// The main wgpu-mc renderer struct
 /// Resources pertaining to Minecraft go in `MinecraftState`.
@@ -82,15 +82,26 @@ pub struct WmRenderer {
     pub gpu: Arc<Gpu>,
     pub bind_group_layouts: Arc<HashMap<String, BindGroupLayout>>,
     pub mc: MinecraftState,
+    pub mesher: Mesher,
     pub chunk_update_queue: (Sender<ChunkUpdateData>, Receiver<ChunkUpdateData>),
 }
 
 impl WmRenderer {
     pub fn new(display: Arc<Gpu>, resource_provider: Arc<dyn ResourceProvider>) -> WmRenderer {
+        let mesher = Mesher::new(&display);
+        Self::with_mesher(display, resource_provider, mesher)
+    }
+
+    pub fn with_mesher(
+        display: Arc<Gpu>,
+        resource_provider: Arc<dyn ResourceProvider>,
+        mesher: Mesher,
+    ) -> Self {
         let mc = MinecraftState::new(&display, resource_provider);
         let (sender, receiver) = unbounded();
         Self {
             bind_group_layouts: Arc::new(create_bind_group_layouts(&display.device)),
+            mesher,
             gpu: display,
             mc,
             chunk_update_queue: (sender, receiver),
@@ -107,25 +118,19 @@ impl WmRenderer {
     }
 
     pub fn submit_chunk_updates(&self, scene: &mut Scene) {
-        let updates = self.chunk_update_queue.1.try_iter();
+        self.mesher.submit_chunk_updates(self, scene);
+    }
 
-        updates.for_each(|(pos, layers)| {
-            let section = scene.section_storage.replace(pos, &layers);
-            for (i, ranges) in section.layers.iter().enumerate() {
-                if let Some(ranges) = ranges {
-                    self.gpu.queue.write_buffer(
-                        &scene.chunk_buffer.buffer,
-                        ranges.vertex_range.start as u64 * 4,
-                        &layers[i].vertices,
-                    );
-                    self.gpu.queue.write_buffer(
-                        &scene.chunk_buffer.buffer,
-                        ranges.index_range.start as u64 * 4,
-                        &layers[i].indices,
-                    );
-                }
-            }
-        });
+    /// Explicit blocking drain for offline rendering/tests. Interactive callers
+    /// should call `submit_chunk_updates` each frame instead.
+    pub fn finish_chunk_updates(&self, scene: &mut Scene) {
+        while !self.chunk_update_queue.1.is_empty() || !self.mesher.is_idle() {
+            self.submit_chunk_updates(scene);
+            self.gpu
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("mesh GPU poll failed");
+        }
     }
 
     pub fn get_backend_description(&self) -> String {

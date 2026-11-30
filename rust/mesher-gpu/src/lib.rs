@@ -315,3 +315,90 @@ const _: () = {
     assert!(MAX_VERTICES % VERTICES_PER_FACE as usize == 0);
     assert!(MAX_INDICES == MAX_VERTICES / 4 * 6);
 };
+
+/// Renderer count pass: three layers share one neighbourhood. Only the small
+/// counter buffer is read by the host; geometry stays on the device.
+#[spirv(compute(threads(64)))]
+pub fn engine_count(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] sections: &[SectionInput],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] models: &[shared_mesh::GpuModel],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] faces: &[shared_mesh::GpuFace],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] counters: &mut [u32],
+) {
+    if id.x >= BLOCK_COUNT as u32 || id.y >= 3 {
+        return;
+    }
+    let neighborhood = Neighborhood {
+        center: &sections[13],
+        sections,
+        dims: [3, 3, 3],
+        origin: [-1, -1, -1],
+        coords: [0, 0, 0],
+    };
+    let table = shared_mesh::DirectModels { models, faces };
+    let mut sink = CountSink { faces: 0 };
+    shared_mesh::mesh_block_tinted(
+        &neighborhood,
+        &table,
+        id.x as usize,
+        &mut sink,
+        &shared_mesh::FlatTint,
+        id.y,
+    );
+    if sink.faces != 0 {
+        unsafe {
+            atomic_i_add::<
+                u32,
+                { shared_mesh::ATOMIC_SCOPE_DEVICE },
+                { shared_mesh::ATOMIC_SEMANTICS_UNIFORM },
+            >(&mut counters[id.y as usize * 4 + COUNTER_FACE], sink.faces);
+        }
+    }
+}
+
+/// Renderer emission pass. Each layer has exact, count-pass-sized output
+/// ranges, with layer-local indices compatible with the scene allocator.
+#[spirv(compute(threads(64)))]
+pub fn engine_mesh(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] sections: &[SectionInput],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] models: &[shared_mesh::GpuModel],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] faces: &[shared_mesh::GpuFace],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] tints: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] vertices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] indices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] counters: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] params: &[u32],
+) {
+    if id.x >= BLOCK_COUNT as u32 || id.y >= 3 {
+        return;
+    }
+    let neighborhood = Neighborhood {
+        center: &sections[13],
+        sections,
+        dims: [3, 3, 3],
+        origin: [-1, -1, -1],
+        coords: [0, 0, 0],
+    };
+    let table = shared_mesh::DirectModels { models, faces };
+    let offset = id.y as usize * 4;
+    let mut sink = GpuSink {
+        vertices,
+        indices,
+        counters,
+        vertex_word_offset: params[offset] as usize,
+        index_offset: params[offset + 1] as usize,
+        counter_offset: offset,
+        vertex_capacity: params[offset + 2],
+        index_capacity: params[offset + 3],
+    };
+    shared_mesh::mesh_block_tinted(
+        &neighborhood,
+        &table,
+        id.x as usize,
+        &mut sink,
+        &shared_mesh::BlockTints { colors: tints },
+        id.y,
+    );
+}

@@ -1,7 +1,7 @@
 //! Minimal standalone terrain viewer.
 //!
 //! This is intentionally a viewer, not a Minecraft client. It builds a synthetic
-//! 16x16 heightmap, bakes it with the real CPU section mesher, uploads it through
+//! 16x16 heightmap, bakes it with the GPU section mesher, uploads it through
 //! the engine's texture arrays and chunk buffer, and renders one offscreen frame.
 //! The resulting image is written to `terrain_viewer.png`.
 //!
@@ -167,13 +167,13 @@ fn main() {
     let manager = wm
         .mc
         .build_blocks(&wm, blockstates.iter().map(|(name, path)| (*name, path)));
-    let index_of = |name: &str| -> u16 { manager.blocks.get_full(name).unwrap().0 as u16 };
+    let index_of = |name: &str| -> u16 { manager.block_index(name).unwrap() };
     let terrain = Terrain {
         grass: index_of("minecraft:grass_block"),
         dirt: index_of("minecraft:dirt"),
         stone: index_of("minecraft:stone"),
     };
-    wm.mc.block_manager.store(Arc::new(Some(Arc::new(manager))));
+    wm.mc.set_block_manager(manager);
 
     let mut scene = Scene::new(
         &wm,
@@ -187,7 +187,7 @@ fn main() {
 
     let bake_start = Instant::now();
     bake_section(ivec3(0, 0, 0), &wm, &terrain);
-    wm.submit_chunk_updates(&mut scene);
+    wm.finish_chunk_updates(&mut scene);
     let quads = scene
         .section_storage
         .iter()

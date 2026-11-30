@@ -4,9 +4,6 @@
 //! key). Rust bakes the block models once and keeps the global-id -> engine-key table
 //! so section meshing never has to call back into Java per state.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni_fn::jni_fn;
@@ -26,16 +23,12 @@ struct BulkState {
 }
 
 static BULK_STATES: Lazy<RwLock<Vec<BulkState>>> = Lazy::new(|| RwLock::new(Vec::new()));
-static STATE_KEYS: Lazy<RwLock<HashMap<u32, BlockstateKey>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
-static AIR_GLOBAL_ID: OnceLock<u32> = OnceLock::new();
+static STATE_KEYS: Lazy<RwLock<Vec<Option<BlockstateKey>>>> = Lazy::new(|| RwLock::new(Vec::new()));
 
-pub fn state_key(global_id: u32) -> Option<BlockstateKey> {
-    STATE_KEYS.read().get(&global_id).copied()
-}
-
-pub fn is_air(global_id: u32) -> bool {
-    AIR_GLOBAL_ID.get().copied() == Some(global_id)
+/// Keep this guard while capturing a section so its state IDs and the renderer
+/// model generation cannot be interleaved with a resource reload.
+pub fn state_keys() -> parking_lot::RwLockReadGuard<'static, Vec<Option<BlockstateKey>>> {
+    STATE_KEYS.read()
 }
 
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
@@ -119,11 +112,7 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
             .map(|(name, resource)| (name.as_str(), resource)),
     );
 
-    let fallback = manager
-        .blocks
-        .get_full("minecraft:bedrock")
-        .map(|(index, _, _)| index as u16)
-        .unwrap_or(0);
+    let fallback = manager.block_index("minecraft:bedrock").unwrap_or(0);
 
     let textures = wm
         .mc
@@ -134,14 +123,18 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
     let atlas = textures.get(BLOCK_TEXTURES).unwrap();
     let mut keys = STATE_KEYS.write();
     keys.clear();
+    keys.resize(
+        states
+            .iter()
+            .map(|state| state.global_id as usize + 1)
+            .max()
+            .unwrap_or(0),
+        None,
+    );
 
     for state in &states {
         let key_iter = parse_state_key(&state.state_key);
-        let Some((index, _)) = manager
-            .blocks
-            .get_full(&state.block_name)
-            .map(|(i, _, _)| (i, ()))
-        else {
+        let Some(index) = manager.block_index(&state.block_name) else {
             continue;
         };
 
@@ -157,7 +150,7 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
 
         let key = match model {
             Some((_, augment)) => BlockstateKey {
-                block: index as u16,
+                block: index,
                 augment,
             },
             None => BlockstateKey {
@@ -166,16 +159,13 @@ pub extern "C" fn bake_registry(wm: &WmRenderer) {
             },
         };
 
-        if state.block_name == "minecraft:air" {
-            let _ = AIR_GLOBAL_ID.set(state.global_id);
-        }
-
-        keys.insert(state.global_id, key);
+        keys[state.global_id as usize] = match state.block_name.as_str() {
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" => None,
+            _ => Some(key),
+        };
     }
 
+    atlas.upload(wm);
+    wm.mc.set_block_manager(manager);
     drop(keys);
-    drop(textures);
-    wm.mc
-        .block_manager
-        .store(std::sync::Arc::new(Some(std::sync::Arc::new(manager))));
 }

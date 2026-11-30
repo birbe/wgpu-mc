@@ -7,6 +7,17 @@ fn main() {
         .expect("CARGO_MANIFEST_DIR is not set")
         .into();
 
+    let shader_dir = manifest_dir.join("../mesher-gpu");
+    println!("cargo:rerun-if-changed={}", shader_dir.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("../shared-mesh/src").display()
+    );
+    let mut builder = spirv_builder::SpirvBuilder::new(shader_dir, "spirv-unknown-spv1.5");
+    builder.build_script.defaults = true;
+    builder.build_script.env_shader_spv_path = Some(true);
+    builder.build().expect("failed to compile the block mesher");
+
     let lockfile_path = manifest_dir
         .ancestors()
         .find_map(|p| {
