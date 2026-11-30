@@ -34,6 +34,7 @@ const DEFAULT_WORLD: &str = "/Users/river/wgpu-mc/fabric/run/saves/NewWorld";
 #[derive(Clone, Debug)]
 struct Opts {
     world: PathBuf,
+    assets: Option<PathBuf>,
     sections: usize,
     cpu_seconds: f64,
     gpu_seconds: f64,
@@ -47,7 +48,8 @@ struct Opts {
 fn usage() -> &'static str {
     "demo [--world PATH] [--sections N] [--cpu-seconds S] [--gpu-seconds S] [--smoke N]\n\
      Defaults: GPU-driven mode, --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld\n\
-               --sections 256 --slot-faces 4096 --max-distance 9.5\n\
+               --assets auto-detect (fabric-loom 26.3 client jar)\n\
+               --sections 256 --slot-faces 8192 --max-distance 9.5\n\
      --smoke N renders N frames offscreen (no window) and exits.\n\
      --verify N compares N sections against the CPU reference.\n\
      --classic runs the old alternating CPU/GPU demo with --cpu-seconds/--gpu-seconds."
@@ -56,13 +58,14 @@ fn usage() -> &'static str {
 fn parse_args() -> Result<Opts, String> {
     let mut o = Opts {
         world: PathBuf::from(DEFAULT_WORLD),
+        assets: None,
         sections: 256,
         cpu_seconds: 5.0,
         gpu_seconds: 5.0,
         smoke: None,
         classic: false,
         verify: None,
-        slot_faces: 4096,
+        slot_faces: 8192,
         max_distance: 9.5,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,6 +80,7 @@ fn parse_args() -> Result<Opts, String> {
         };
         match a.as_str() {
             "--world" => o.world = PathBuf::from(next("--world")?),
+            "--assets" => o.assets = Some(PathBuf::from(next("--assets")?)),
             "--sections" => {
                 o.sections = next("--sections")?
                     .parse()
@@ -135,11 +139,12 @@ fn parse_args() -> Result<Opts, String> {
 fn main() -> Result<(), Box<dyn Error>> {
     let opts = parse_args()?;
     if let Some(n) = opts.verify {
-        return gpu_driven::run_verify(&opts.world, opts.sections, n);
+        return gpu_driven::run_verify(&opts.world, opts.assets.as_deref(), opts.sections, n);
     }
     if !opts.classic {
         return gpu_driven::run(gpu_driven::Options {
             world: opts.world,
+            assets: opts.assets,
             sections: opts.sections,
             slot_faces: opts.slot_faces,
             max_distance: opts.max_distance,
@@ -202,6 +207,7 @@ fn load_demo_data(opts: &Opts) -> Result<DemoData, String> {
         target_sections: 1_000_000,
         center_chunk: Some(center),
         chunk_radius: radius,
+        keep_non_air: true,
     })?;
     if loaded.sections.is_empty() {
         println!("no terrain near chunk {center:?}; falling back to a sampled world load");
@@ -212,6 +218,7 @@ fn load_demo_data(opts: &Opts) -> Result<DemoData, String> {
             target_sections: 20_000,
             center_chunk: None,
             chunk_radius: 0,
+            keep_non_air: true,
         })?;
     }
     println!(
@@ -1124,7 +1131,7 @@ impl Clone for DemoData {
             world_name: self.world_name.clone(),
             data_versions: self.data_versions.clone(),
             sections: self.sections.clone(),
-            table: self.table,
+            table: self.table.clone(),
         }
     }
 }

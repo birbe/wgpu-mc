@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpu_meshing_harness::cmp::{self, CpuMesh, mesh_cpu, percentile};
+use gpu_meshing_harness::real_models::{AssetStore, build_real_model_table};
 use gpu_meshing_harness::world::{
-    LoadOptions, SectionSource, build_model_table, discover_region_dirs, load_world,
-    shuffled_indices,
+    LoadOptions, SectionSource, discover_region_dirs, load_world, shuffled_indices,
 };
 use shared_mesh::{
     COUNTER_FACE, COUNTER_INDEX, COUNTER_OVERFLOW, COUNTER_VERTEX, MAX_INDICES, MAX_VERTEX_WORDS,
@@ -26,6 +26,7 @@ const DEFAULT_WORLD: &str = "/Users/river/wgpu-mc/fabric/run/saves/NewWorld";
 #[derive(Clone, Debug)]
 struct Opts {
     world: PathBuf,
+    assets: Option<PathBuf>,
     region_dir: Option<PathBuf>,
     regions: Option<Vec<String>>,
     max_regions: Option<usize>,
@@ -48,6 +49,7 @@ fn usage() -> &'static str {
 fn parse_args() -> Result<Opts, String> {
     let mut o = Opts {
         world: PathBuf::from(DEFAULT_WORLD),
+        assets: None,
         region_dir: None,
         regions: None,
         max_regions: None,
@@ -70,6 +72,7 @@ fn parse_args() -> Result<Opts, String> {
         };
         match a.as_str() {
             "--world" => o.world = PathBuf::from(next("--world")?),
+            "--assets" => o.assets = Some(PathBuf::from(next("--assets")?)),
             "--region-dir" => o.region_dir = Some(PathBuf::from(next("--region-dir")?)),
             "--regions" => {
                 o.regions = Some(
@@ -190,6 +193,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         target_sections,
         center_chunk: None,
         chunk_radius: 0,
+        keep_non_air: true,
     })?;
     let load_elapsed = load_start.elapsed();
     println!(
@@ -222,13 +226,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let model_table = build_model_table(&world.registry)?;
+    let assets = match &opts.assets {
+        Some(path) => AssetStore::open(path)?,
+        None => AssetStore::auto_detect()?,
+    };
+    let (model_table, real_stats) = build_real_model_table(&assets, &world.registry)?;
     println!(
-        "model table: {} models, {} faces, {} mappings, {:.1} KiB",
-        model_table.model_count,
-        model_table.face_count,
-        model_table.mapping_count,
-        std::mem::size_of::<ModelTable>() as f64 / 1024.0
+        "real models: assets={} blockstates={} variants={} multipart_cases={}",
+        real_stats.source,
+        real_stats.blockstate_files,
+        real_stats.variant_keys,
+        real_stats.multipart_cases
+    );
+    println!(
+        "model table: states {}/{} resolved ({} missing), {} models, {} faces, {} sprites, {} missing textures, {} clamped vertices, {:.1} KiB",
+        real_stats.states_resolved,
+        real_stats.states_total,
+        real_stats.states_missing,
+        real_stats.models,
+        real_stats.faces,
+        real_stats.sprites,
+        real_stats.missing_textures,
+        real_stats.clamped_vertices,
+        real_stats.table_bytes as f64 / 1024.0
+    );
+    println!(
+        "model table GPU mirror: {:.1} KiB (fixed stride)",
+        real_stats.gpu_table_bytes as f64 / 1024.0
     );
 
     let n = world.sections.len();
@@ -788,7 +812,7 @@ impl GpuMesher {
         });
         let table_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model table"),
-            size: std::mem::size_of::<ModelTable>() as u64,
+            size: ModelTable::gpu_bytes_len() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -894,7 +918,7 @@ impl GpuMesher {
 
     fn buffer_bytes(&self) -> usize {
         (self.batch_capacity * std::mem::size_of::<SectionInput>()
-            + std::mem::size_of::<ModelTable>()
+            + ModelTable::gpu_bytes_len()
             + self.batch_capacity * MAX_VERTEX_WORDS * 4
             + self.batch_capacity * MAX_INDICES * 4
             + self.batch_capacity * 16
@@ -905,8 +929,8 @@ impl GpuMesher {
     }
 
     fn upload_table(&mut self, table: &ModelTable) {
-        self.queue
-            .write_buffer(&self.table_buf, 0, struct_bytes(table));
+        let table_bytes = table.gpu_bytes();
+        self.queue.write_buffer(&self.table_buf, 0, &table_bytes);
     }
 
     /// Uploads inputs, params and zeroed counters, then submits one dispatch.
@@ -915,7 +939,16 @@ impl GpuMesher {
         let upload = Instant::now();
         let bytes = input_bytes(inputs);
         self.queue.write_buffer(&self.section_buf, 0, bytes);
-        let params = [inputs.len() as u32, 0, 0, 0];
+        let params = [
+            inputs.len() as u32,
+            MAX_VERTICES as u32,
+            MAX_INDICES as u32,
+            MAX_VERTEX_WORDS as u32,
+            MAX_INDICES as u32,
+            0,
+            0,
+            0,
+        ];
         self.queue.write_buffer(&self.params_buf, 0, unsafe {
             std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), std::mem::size_of_val(&params))
         });
@@ -1150,12 +1183,6 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
             min_binding_size: None,
         },
         count: None,
-    }
-}
-
-fn struct_bytes<T>(value: &T) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
     }
 }
 

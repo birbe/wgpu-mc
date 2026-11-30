@@ -15,6 +15,9 @@ fastanvil = { version = "0.32", default-features = false }
 fastnbt = "2"
 serde = { version = "1", features = ["derive"] }
 libc = "0.2"
+minecraft-assets = { git = "https://github.com/wgpu-mc/minecraft-assets.git", rev = "cf7f49" }
+serde_json = "1"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 egui = { version = "0.36.2", features = ["default_fonts"] }
 egui-wgpu = "0.36.2"
 egui-winit = "0.36.2"

@@ -16,8 +16,8 @@ use fastnbt::Value;
 use serde::Deserialize;
 
 use shared_mesh::{
-    BLOCK_COUNT, GpuModel, MAX_MODELS, MAX_STATE_MAPPINGS, ModelTable, NO_TINT, SectionInput,
-    StateMapping, block_index, full_cube_face,
+    BLOCK_COUNT, GpuModel, MAX_STATE_MAPPINGS, ModelTable, NO_TINT, SectionInput, StateMapping,
+    block_index, full_cube_face,
 };
 
 #[derive(Deserialize, Debug)]
@@ -56,11 +56,25 @@ pub struct StateInfo {
 pub struct StateRegistry {
     pub states: Vec<StateInfo>,
     by_key: HashMap<String, u32>,
+    /// Real-model mode keeps liquids/plants/cutouts as distinct states; the
+    /// synthetic stress mapping collapses them to air.
+    pub keep_non_air: bool,
 }
 
 impl StateRegistry {
+    pub fn real() -> Self {
+        Self {
+            keep_non_air: true,
+            ..Default::default()
+        }
+    }
+
     pub fn intern(&mut self, key: &str, name: &str) -> u32 {
-        if is_empty_like(name) {
+        if self.keep_non_air {
+            if is_air_only(name) {
+                return 0;
+            }
+        } else if is_empty_like(name) {
             return 0;
         }
         if let Some(&id) = self.by_key.get(key) {
@@ -104,6 +118,13 @@ pub fn stable_hash(s: &str) -> u32 {
 
 /// Blocks treated as empty by the stress mapping. Everything else is a full
 /// cube, including leaves/logs etc. The mapping is documented in the README.
+pub fn is_air_only(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
+}
+
 pub fn is_empty_like(name: &str) -> bool {
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
     matches!(
@@ -265,6 +286,8 @@ pub struct LoadOptions {
     /// Keep only sections whose chunk is within `chunk_radius` of this center.
     pub center_chunk: Option<(i32, i32)>,
     pub chunk_radius: i32,
+    /// Keep all non-air states (real models) instead of collapsing liquids/plants.
+    pub keep_non_air: bool,
 }
 
 pub struct LoadedWorld {
@@ -342,7 +365,10 @@ pub fn load_world(opts: &LoadOptions) -> Result<LoadedWorld, String> {
         ));
     }
 
-    let mut registry = StateRegistry::default();
+    let mut registry = StateRegistry {
+        keep_non_air: opts.keep_non_air,
+        ..Default::default()
+    };
     let mut sections = Vec::new();
     let mut data_versions = Vec::new();
     let mut statuses: HashMap<String, usize> = HashMap::new();
@@ -545,50 +571,52 @@ pub fn load_world(opts: &LoadOptions) -> Result<LoadedWorld, String> {
 /// Variants 0..8 are tinted, 8..64 are untinted. Every model has six cullable
 /// faces. Air/liquids/small plants were mapped to state 0 and get no mapping.
 pub fn build_model_table(registry: &StateRegistry) -> Result<ModelTable, String> {
+    const SYNTHETIC_VARIANTS: usize = 64;
     const TINTED_VARIANTS: usize = 8;
-    if registry.solid_count() > MAX_STATE_MAPPINGS {
+    if registry.states.len() > MAX_STATE_MAPPINGS {
         return Err(format!(
-            "{} solid states exceed MAX_STATE_MAPPINGS={MAX_STATE_MAPPINGS}",
-            registry.solid_count()
+            "{} states exceed MAX_STATE_MAPPINGS={MAX_STATE_MAPPINGS}",
+            registry.states.len()
         ));
     }
 
-    let mut table = ModelTable::empty();
-    for variant in 0..MAX_MODELS {
-        let model_index = variant as u32;
-        let face_start = table.face_count;
+    let mut models = Vec::new();
+    let mut faces = Vec::new();
+    for variant in 0..SYNTHETIC_VARIANTS {
+        let face_start = faces.len() as u32;
         let tinted = variant < TINTED_VARIANTS;
         for dir in 0..6u32 {
             let mut face = full_cube_face(dir, (variant % 8) as u32, NO_TINT);
             if tinted {
                 face.tint_index = 1;
             }
-            table.faces[table.face_count as usize] = face;
-            table.face_count += 1;
+            faces.push(face);
         }
-        table.models[model_index as usize] = GpuModel {
+        models.push(GpuModel {
             face_start,
             face_count: 6,
             cull_mask: 0b11_1111,
             _pad: 0,
-        };
-        table.model_count += 1;
+        });
     }
 
-    for (i, state) in registry.states.iter().enumerate() {
+    let mut mappings = Vec::with_capacity(registry.states.len());
+    for state in &registry.states {
         let h = stable_hash(&state.key) as usize;
         let model = if state.tint_index != NO_TINT {
             h % TINTED_VARIANTS
         } else {
-            TINTED_VARIANTS + h % (MAX_MODELS - TINTED_VARIANTS)
+            TINTED_VARIANTS + h % (SYNTHETIC_VARIANTS - TINTED_VARIANTS)
         };
-        table.mappings[i] = StateMapping {
-            state: (i + 1) as u32,
+        mappings.push(StateMapping {
+            state: 0, // filled below
             model: model as i32,
-        };
-        table.mapping_count += 1;
+        });
     }
-    Ok(table)
+    for (i, mapping) in mappings.iter_mut().enumerate() {
+        mapping.state = (i + 1) as u32;
+    }
+    Ok(ModelTable::from_vecs(models, faces, mappings))
 }
 
 /// Deterministic Fisher-Yates shuffle so correctness/throughput selections are

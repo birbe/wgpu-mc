@@ -89,7 +89,7 @@ cargo run -p gpu-meshing-harness
 # per-frame GPU culling, indirect draws, spinning camera.
 cargo run --release -p gpu-meshing-harness --bin demo -- \
   --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld \
-  --sections 256 --slot-faces 4096 --max-distance 9.5
+  --sections 256 --slot-faces 8192 --max-distance 9.5
 
 # GPU-driven headless smoke: offscreen frames + HUD, pixel check, then exits.
 cargo run --release -p gpu-meshing-harness --bin demo -- --smoke 5
@@ -131,8 +131,10 @@ SPIR-V module is written under
   order `(y << 8) | (z << 4) | x`, 4096 light words, palette length, and one
   biome tint colour. `block_state` treats palette index 0 as a normal entry;
   state id 0 is the air/empty sentinel.
-* `ModelTable`: 64 full-cube model variants (384 faces) and up to 4096
-  state→model mappings. `GpuFace` stores four vertices as `[i32; 12]`
+* `ModelTable`: host table is heap-sized (`Box<[GpuModel]>` / `Box<[GpuFace]>`)
+  with dynamic models/faces and a fixed-capacity state-mapping array. The GPU
+  consumes a fixed-stride serialized mirror because the SPIR-V kernel is
+  array-based. `GpuFace` stores four vertices as `[i32; 12]`
   positions in 1/16 block units plus `[u32; 8]` UVs, normal code, tint index,
   sprite layer and cull direction. `GpuModel` stores `face_start`,
   `face_count` and the full-face `cull_mask` used by the CPU mesher's
@@ -177,87 +179,58 @@ chunk-section entries, and **129,249 sections with solid blocks**. It
 reservoir-samples 20,000 of those (deterministic seed `0x5eed1234`) so the run
 covers every region file without holding all 129k sections in memory.
 
-### Block-state mapping
+### Block-state mapping (real models)
 
-This is synthetic geometry for stress, not real block models/textures:
-
-* Air (`air`, `cave_air`, `void_air`), liquids (`water`, `lava`,
-  `bubble_column`, kelp/seagrass), and small plants/flowers/crops/decoration
-  (saplings, mushrooms, torches, rails, redstone wire, …) map to state 0 with
-  **no model**.
-* Every other block maps to a **full cube** with six cullable faces.
-* 64 shared cube model variants are uploaded: 8 tinted and 56 untinted. Each
-  distinct solid state is mapped deterministically with FNV-1a over its full
-  state key (name + sorted properties) to one of the 64 variants. The mapping
-  table has one entry per distinct solid state (1,272 in the run below).
-* Tinted variants use the section tint colour `0x0059bd91`; untinted faces use
-  white. Sprite layers are synthetic.
-* The world has **no light region files**, so light is synthetic: sky nibble 15
-  for empty cells, 0 for solid cells, block nibble 0. This is documented here
-  rather than silently invented as real light.
-
-### Results (single run, Apple M5 Max / Metal)
+The stress harness now uses real Minecraft block models. Assets are loaded from
+the client jar with:
 
 ```
-loaded 20000 solid sections (reservoir sample) from 32 region file(s),
-  18424 chunks, 442176 chunk sections seen, 129249 solid candidates in 3.373 s
-data versions: [5023]
-fastanvil::CurrentJavaChunk FAILED: invalid type: string "minecraft:air",
-  expected struct BlockRaw; using local modern-palette decoder
-distinct solid states: 1272
-model table: 64 models, 384 faces, 1272 mappings, 69.0 KiB
-
-CPU throughput: 3.367 s total, 20000 sections, 30684912 faces, 122739648 vertices
-  5940.0 sections/s, 9.11 Mfaces/s, 36.45 Mvertices/s
-  max 3512 faces/section; CPU overflows=0
-CPU per-section: median 0.153 ms, p95 0.259 ms, mean 0.165 ms
-
-CPU correctness: 7666008 faces, median 0.153 ms/section, p95 0.273 ms/section
-GPU correctness: 5000 sections, 7666008 faces, 30664032 vertices, mismatches=0
-GPU correctness upload: median 0.192 ms/batch, p95 0.350 ms/batch (157 batches)
-GPU correctness dispatch submit: median 0.056 ms/batch, p95 0.070 ms/batch
-GPU correctness readback (copy+map): median 2.553 ms/batch, p95 5.228 ms/batch
-
-GPU kernel bench: 32 sections/batch, 22 iterations
-  wall (reset+dispatch+sync): median 1.059 ms/batch, p95 1.145 ms/batch
-  GPU timestamp kernel: median 0.449 ms/batch, p95 0.461 ms/batch
-    -> 71315.7 sections/s, 106.36 Mfaces/s
-
-GPU throughput (20000 sections, no readback): 0.404 s total
-  49480.3 sections/s, 75.91 Mfaces/s, 303.66 Mvertices/s
-  upload enqueue 111.6 ms, dispatch enqueue 55.5 ms, 625 batches
-
-dense worst case: 32 sections x 1536 faces = 49152 faces, mismatches=0
-  wall: median 0.306 ms/batch, p95 0.326 ms/batch (104447 sections/s, 160.43 Mfaces/s)
-  GPU timestamp kernel: median 0.157 ms/batch, p95 0.159 ms/batch
-    -> 204201.4 sections/s, 313.65 Mfaces/s
-
-peak RSS: 750.9 MiB; decoded section cache: 157.1 MiB; GPU buffers: 23.1 MiB
+--assets /Users/river/.gradle/caches/fabric-loom/26.3/minecraft-client.jar
 ```
 
-Methodology:
+(auto-detected by default). The jar contains 1,288 blockstate files, 8,896
+variant keys, and 1,161 multipart cases. The harness copies the engine's
+model-baking semantics (parent resolution, element/face transforms, UVs, tint
+index, cull mask, multipart `when` matching) and uses a deterministic
+texture-path → sprite-layer map (482 sprites in the 20k stress data, 0 missing
+textures). 654 model vertices outside the 0..16 block range were clamped in
+this world. Light remains synthetic because the save has no light region files.
 
-* Correctness sections are the first 5,000 of the deterministic shuffle; GPU
-  and CPU consume the same `SectionInput`s. Comparison checks face/vertex/index
-  counts, the sorted vertex multiset, the sorted per-face vertex-quad multiset,
-  and the `[1,3,0,2,3,1]` index topology. Exact ordering is not compared
-  because atomics assign slots in a non-deterministic order.
-* CPU throughput includes `SectionSource -> SectionInput` conversion and
-  `mesh_section`; outputs are discarded. Per-section timings exclude
-  conversion.
-* GPU “throughput” includes conversion, `queue.write_buffer` uploads, dispatch
-  encoding and GPU execution, with **no readback**. Upload/dispatch enqueue
-  times are reported separately.
-* GPU timestamp numbers use `TIMESTAMP_QUERY` around the compute pass only
-  (counter clear is outside the pass), so they exclude upload/readback/sync.
-* The correctness pass copies full per-section output slots (16,384 vertices /
-  24,576 indices) even though the largest real section has 3,512 faces; the
-  readback numbers reflect that conservative copy.
-* Dense is synthetic: 32 copies of a 16×16×16 solid-stone section (1,536
-  boundary faces each).
-* Peak RSS comes from `getrusage(RUSAGE_SELF)` on macOS. The reservation
-  happens while parsing 442k section entries; the retained cache is only
-  157 MiB.
+Real-model table for the 20k stress selection:
+
+```
+states: 1332/1456 resolved, 124 missing
+models: 1332, faces: 10516, sprites: 482, missing textures: 0
+host table: 1017.1 KiB (models 21.3 KiB + faces 985.9 KiB + mappings 8.6 KiB + header)
+GPU mirror: 1632.0 KiB fixed-stride (2048 models / 16384 faces / 8192 mappings max)
+```
+
+The 124 unresolved states are mostly states with no blockstate asset or
+multipart combinations whose model/texture could not be resolved; they are
+reported, not replaced by cubes. Air/liquids/plants are kept as real states in
+this mode so their actual models can be selected.
+
+### Real-model stress results (single run, Apple M5 Max / Metal)
+
+```
+real models: assets=.../26.3/minecraft-client.jar blockstates=1288
+             variants=8896 multipart_cases=1161
+model table: states 1332/1456 resolved (124 missing), 1332 models,
+             10516 faces, 482 sprites, 0 missing textures,
+             654 clamped vertices, 1017.1 KiB host / 1632.0 KiB GPU mirror
+
+CPU throughput: 20000 sections, 28694844 faces, 114779376 vertices
+  17.940 s, ~1115 sections/s, ~1.60 Mfaces/s
+  max 6708 faces/section, no CPU overflow (slot capacity 8192 faces)
+GPU correctness: 1000 sections, 1453615 faces, 0 mismatches
+GPU throughput (20000 sections, no readback): 8642 sections/s,
+  12.40 Mfaces/s, 49.60 Mvertices/s
+peak RSS: 1445.9 MiB (correctness readback uses full 8192-face slots)
+```
+
+Real models roughly halve CPU face throughput versus the old synthetic cube
+mapping because stairs/fences/plants emit real geometry. GPU meshing remains
+faster in the throughput path.
 
 ## GPU-driven terrain pipeline
 
@@ -295,7 +268,7 @@ buffer; the buffer is cleared each frame so unused commands have
    work). The default demo never re-uploads or re-meshes after startup.
 2. **One-time fixed-slot GPU meshing.** `main_batch` writes each section into a
    private vertex/index slot. The slot stride is explicit
-   (`--slot-faces`, default 4096 faces). Overflow is detected per section from
+   (`--slot-faces`, default 8192 faces). Overflow is detected per section from
    the atomic counters and counted in the stats buffer; a section that
    overflows is not drawn (neighbors are never touched).
 3. **GPU culling.** A `cull_main` compute pass reads per-section sphere
@@ -306,9 +279,9 @@ buffer; the buffer is cleared each frame so unused commands have
    vertices_per_slot`.
 4. **Indirect rendering.** A packed-vertex shader decodes the existing 16-byte
    vertex layout directly (position, normal/light/AO/tint) and reads the
-   section origin from a metadata storage buffer. The section id is packed into
-   the high bits of the vertex `sprite_layer` field (low 3 bits remain the
-   sprite layer), so no extra vertex attribute is needed.
+   section origin from a metadata storage buffer. The section id is passed via
+   indirect `first_instance` / `@builtin(instance_index)`, so real sprite
+   layers are not packed or limited.
 5. **No mesh readback.** The mesh pass never reads vertices/indices back.
    Draw-call decisions are entirely GPU-side. A 16-byte stats buffer (visible /
    overflow / empty counts) plus timestamp results are copied back roughly
@@ -328,7 +301,7 @@ cd /Users/river/wgpu-mc-gpumeshing/gpu-meshing
 
 # Windowed GPU-driven demo (default).
 cargo run --release -p gpu-meshing-harness --bin demo -- \
-  --sections 256 --slot-faces 4096 --max-distance 9.5
+  --sections 256 --slot-faces 8192 --max-distance 9.5
 
 # Headless GPU-driven smoke (default demo path; writes target/gpu_driven_smoke.ppm).
 cargo run --release -p gpu-meshing-harness --bin demo -- --smoke 5
@@ -345,52 +318,49 @@ cargo run --release -p gpu-meshing-harness --bin demo -- --classic --sections 12
 
 ### Measured GPU-driven results
 
-Smoke, 256 sections / 4096-face slots / max-distance 9.5 (one run):
+Real-model smoke, 256 sections / 8192-face slots / max-distance 9.5:
 
 ```
-GPU mesh: 14.39 ms, 256 sections, 96.3 MiB mesh memory
-smoke render: 5 frames, drawn 254 / 256, overflow 0,
-              frame 0.008 ms (cull timestamp; render timestamp reordered),
-              347409 non-bg px, 3364 text px
+real models: 817/900 states resolved, 817 models, 5731 faces,
+             335 sprites, host table 556.4 KiB, GPU mirror 1632.0 KiB
+GPU mesh: 26.47 ms, 256 sections, 185.9 MiB mesh memory
+smoke render: 5 frames, drawn 250/256, culled 6, overflow 0,
+              1.502 ms cull+draw when ordered; 0.005 ms cull-only fallback,
+              346873 non-bg px, 3413 text px
 SMOKE PASS
 ```
 
-During the same 5-frame smoke run the first stats readback reported
-`drawn 251/256`, `cull+draw 1.790 ms`; the final readback reported 254/256 and a
-reordered render timestamp, so the HUD fell back to cull-only 0.008 ms. The
-cull+draw GPU time is therefore roughly 1–2 ms when Metal orders both timestamp
-pairs; the render-pass timestamp is not always ordered.
+Earlier/all-ordered timestamp readbacks showed cull+draw around 1.2–3.5 ms.
+Normal windowed bursts drew 247–251/256 sections with max-distance 9.5.
 
-Culling behavior:
-
-* `--max-distance 9.5`: 252–254 of 256 sections drawn, 2–4 culled; terrain is
-  visually complete.
-* `--max-distance 8`: ~123/256 drawn (visible holes, useful for demonstrating
-  culling).
-* `--slot-faces 512` overflow test: mesh 10.16 ms, 54/256 drawn,
-  **202 overflow**, 19.3 MiB mesh memory. Overflow is counted and those
-  sections are skipped; no neighbor corruption.
-
-Correctness: `--verify 256` compared 256 sections / 317,466 faces against
-`mesh_cpu` and `cmp::compare`:
+Correctness:
 
 ```
-verify: 256 sections, 317466 faces, 0 mismatches
-VERIFY PASS
+demo --verify 256:
+  256 sections, 323904 faces, 0 mismatches -> VERIFY PASS
+
+stress --sections 20000 --correctness 1000 --batch 16 --iters 5:
+  1000 sections, 1453615 faces, 0 mismatches
+  dense 16x1536 faces: 0 mismatches
 ```
 
-Windowed verification (three 20 s bursts, 256 sections, max-distance 9.5):
-all three created a 2560×1440 window, logged `GPU mesh: 18.74 / 90.37 /
-16.81 ms`, stayed alive until killed, and left no processes. In this
-background/locked macOS session the Metal surface reported
-`timeout/occluded`, so the HUD was not captured from the window; the identical
-GPU-driven render path and HUD were verified by the pixel-checked offscreen
-smoke image. Window creation is logged
-(`window: visible=Some(true) minimized=Some(false)`).
+Windowed verification (three 20 s bursts, 256 sections, slot 8192):
+
+| Burst | GPU mesh | drawn/culled | frame cull+draw |
+| --- | --- | --- | --- |
+| 1 | 165.60 ms (cold) | 247–251 / 5–9 | 0.017–3.767 ms |
+| 2 | 185.68 ms (cold) | 247–251 / 5–9 | 0.030–2.421 ms |
+| 3 | 26.07 ms (warm) | 247–251 / 5–9 | 0.521–2.355 ms |
+
+All bursts created a 2560×1440 window, stayed alive, and left no processes.
+The surface initially reported occluded in this background session, then
+rendered stats/indirect frames; no HUD screenshot could be captured from this
+session. The offscreen smoke image (`target/gpu_driven_smoke.ppm`) verifies the
+same renderer/HUD pixels.
 
 ### Memory math and limits
 
-Per section (16-byte vertices, 32-bit indices):
+Per section (16-byte vertices, 32-bit indices, F = `--slot-faces`):
 
 ```
 SectionInput            33,808 B
@@ -401,37 +371,38 @@ meta + draw + counters     68 B
 total                 ~F*88 + 33,876 B
 ```
 
-For `F=4096`, that is ~394 KB/section. The measured 256-section mesh buffer is
-96.3 MiB (64 MiB vertices + 24 MiB indices + 8.5 MiB inputs + metadata).
+At the default F=8192, one section owns ~754 KB of vertex/index/input memory.
+The 256-section demo measured 185.9 MiB mesh memory (128 MiB vertices + 48 MiB
+indices + 8.5 MiB inputs + metadata/table padding).
 
-| Sections | Mesh memory @ F=4096 | Single vertex buffer |
+| Sections | Mesh memory @ F=8192 | Single vertex buffer |
 | --- | --- | --- |
-| 256 (default) | 96.3 MiB | 64 MiB |
-| 1,089 (RD 16) | ~409 MiB | ~273 MiB |
-| 4,225 (RD 32) | ~1.55 GiB | ~1.03 GiB |
+| 256 (default) | ~186 MiB | 128 MiB |
+| 1,089 (RD 16) | ~765 MiB | ~545 MiB |
+| 4,225 (RD 32) | ~2.97 GiB | ~2.02 GiB |
 
-RD 16/32 exceeds the WebGPU default 128 MiB storage-binding limit for the
-single vertex buffer; this adapter allows 4 GiB, but a portable engine must
-split buffers or use multiple bind groups. The fixed 4096-face slot covers the
-largest real section observed in this world (3,512 faces); smaller slots
-(e.g. 512) overflow and are counted/skipped. RD 32 with fixed slots is the
-point where memory, not culling, becomes the limiting factor.
+RD 16/32 exceeds the WebGPU default 128 MiB single-binding limit; this adapter
+allows 4 GiB, but a portable engine must split buffers. The fixed GPU table
+mirror is 1,632 KiB (ABI max), while the host table grows with actual models and
+faces (556 KiB demo / 1,017 KiB 20k stress). The largest real section observed
+is 6,708 faces, so 8192 slots cover the tested world; smaller slots overflow
+and those sections are counted/skipped, not corrupted.
 
 Known limits/caveats:
 
+* Host tables are heap-sized; the GPU mirror keeps fixed strides because the
+  SPIR-V kernel is array-based. Upload pads to that mirror.
 * No `MULTI_DRAW_INDIRECT_COUNT`: one multi-draw with `section_count` command
-  slots per frame; culled slots are zero-count commands. This is O(total
-  sections) command-buffer work, not O(visible).
-* Mesh update API is partial: a single changed section can be re-uploaded, but
-  the demo re-meshes the whole resident set if that happens. Dirty-list mesh
-  dispatch is future work.
-* Stats/timestamps use a throttled, non-blocking-for-submission readback for
-  HUD numbers; no mesh vertices are ever read back.
-* Metal timestamp writes across render passes are not always ordered; the HUD
-  detects and falls back to cull-only timing.
-* This macOS session is a background launchd session: windows are created and
-  visible but the Metal surface is occluded. An interactive login session is
-  required to see the window; the offscreen smoke path proves the renderer.
+  slots; culled slots are zero-count commands.
+* Mesh update API is partial: `upload_section` re-uploads one section, but the
+  demo re-meshes the whole resident set if changed. Dirty-list dispatch is
+  future work.
+* Stats/timestamps are copied back roughly once/second for the HUD only; no
+  mesh data is read back.
+* Metal render-pass timestamp ordering is not stable; the HUD falls back to
+  cull-only timing when needed.
+* The opaque `Mesher` backend abstraction is still pending; current callers
+  use the GPU batch/persistent mesher directly.
 
 ## Classic CPU-vs-GPU demo (`--classic`)
 
@@ -454,10 +425,10 @@ textures are used. `Esc` or closing the window exits.
 
 Terrain selection: the loader scans the overworld region files near chunk
 `(0,0)`, picks each nearby chunk's highest solid section plus the section below
-for depth, and takes the closest `--sections` (default 128) sections. Geometry
+for depth, and takes the closest `--sections` (default 256) sections. Geometry
 is normalized to fit a ~4-unit box. Block colours are derived from sprite
-layer + tint + light/AO/normal shading; the mapping is synthetic as in the
-stress harness.
+layer + tint + light/AO/normal shading; real model geometry is used, while
+colours remain a deterministic layer palette (no texture sampling).
 
 ### Demo commands
 
@@ -566,21 +537,22 @@ RESULT: PASS - CPU and GPU meshes match.
 6. Fixed capacities: 256 palette entries, 64 models / 384 faces, 4096 state
    mappings, 16,384 output vertices (4,096 faces), 24,576 indices. Overflow
    sets a flag and stops emitting; there is no compaction/retry.
-7. State-to-model resolution is a linear scan over up to 4096 mappings. The
+7. State-to-model resolution is a linear scan over up to 8192 mappings. The
    real engine should use a hash/dense table.
 8. The CPU reference iterates blocks 0..4096; the GPU runs one invocation per
    block and uses atomics, so output order differs.
 9. `Vertex::new`'s u8 wraparound and 256-flag behaviour is reproduced exactly
    in `pack_vertex_words`.
-10. The stress block mapping is synthetic (full cubes for everything not
-    air/liquid/small-plant), not the real block models.
+10. Real block models are used now. Model vertices outside 0..16 block units
+    are clamped in the compact face table; light remains synthetic.
 
 ## Integration work needed in the real engine
 
 * Upload one `ModelTable` per asset reload from `BlockManager`'s `ModelMesh`s,
   mapping `BlockstateKey` (`block << 16 | augment`) to a model index with a
-  hash/dense table. The 64-variant table used by the stress harness is only a
-  stand-in; real models can have more faces and non-cube geometry.
+  hash/dense table. The stress/demo harness now bakes real models from the
+  client jar; the engine should upload its already-baked `ModelMesh` tables
+  through the same fixed-stride GPU mirror.
 * Feed `SectionInput` from `section_feed.rs` (palette + 4096 indices + light
   bytes). Consider packing four light bytes per `u32` to cut bandwidth.
 * Provide the 3x3x3 neighbourhood for boundary culling, AO and light. Either

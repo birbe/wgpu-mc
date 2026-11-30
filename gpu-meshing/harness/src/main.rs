@@ -54,7 +54,7 @@ impl MeshSink for CpuSink {
 fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(core::mem::size_of::<Vertex>(), Vertex::LEN);
     assert_eq!(core::mem::size_of::<SectionInput>() % 4, 0);
-    assert_eq!(core::mem::size_of::<ModelTable>() % 4, 0);
+    assert_eq!(ModelTable::gpu_bytes_len() % 4, 0);
 
     let args: Vec<String> = std::env::args().collect();
     let dense = args.iter().any(|a| a == "--dense");
@@ -264,9 +264,10 @@ async fn run_gpu(
         contents: struct_bytes(section),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
+    let table_bytes = table.gpu_bytes();
     let table_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("model table"),
-        contents: struct_bytes(table),
+        contents: &table_bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
     let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {

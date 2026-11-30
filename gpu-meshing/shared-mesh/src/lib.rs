@@ -22,6 +22,14 @@
 
 #![no_std]
 #![allow(clippy::needless_range_loop)]
+#![allow(unexpected_cfgs)]
+#[cfg(not(target_arch = "spirv"))]
+extern crate alloc;
+
+#[cfg(not(target_arch = "spirv"))]
+use alloc::boxed::Box;
+#[cfg(not(target_arch = "spirv"))]
+use alloc::vec::Vec;
 
 pub const SECTION_DIM: i32 = 16;
 pub const BLOCK_COUNT: usize = 4096;
@@ -32,18 +40,18 @@ pub const NO_TINT: i32 = -1;
 
 pub const MAX_PALETTE: usize = 256;
 /// Number of shared full-cube model variants (8 tinted + 56 untinted).
-pub const MAX_MODELS: usize = 64;
-pub const MAX_FACES: usize = MAX_MODELS * 6;
+pub const MAX_MODELS: usize = 2048;
+pub const MAX_FACES: usize = 16384;
 /// One mapping per distinct solid block state seen in the selected world.
-pub const MAX_STATE_MAPPINGS: usize = 4096;
+pub const MAX_STATE_MAPPINGS: usize = 8192;
 
 pub const VERTEX_WORDS: usize = 4;
 pub const VERTICES_PER_FACE: u32 = 4;
 pub const INDICES_PER_FACE: u32 = 6;
 /// 4096 faces is above the largest real section observed in the demo world
 /// (2,772 faces); the old 2048-face cap was too small.
-pub const MAX_VERTICES: usize = 16384;
-pub const MAX_INDICES: usize = 24576;
+pub const MAX_VERTICES: usize = 32768;
+pub const MAX_INDICES: usize = 49152;
 pub const MAX_VERTEX_WORDS: usize = MAX_VERTICES * VERTEX_WORDS;
 
 /// Counter buffer indices.
@@ -138,9 +146,8 @@ pub struct SectionInput {
     pub palette_len: u32,
     /// ARGB colour returned by the biome tint provider for tinted faces.
     pub tint_color: u32,
-    /// Demo/GPU-driven render path packs this into the high bits of the vertex
-    /// `sprite_layer` field (low 3 bits remain the sprite layer). 0 for the
-    /// CPU/stress paths.
+    /// Reserved for a future per-section id transport. The indirect demo uses
+    /// `first_instance` instead, so real sprite layers are not packed/limited.
     pub section_id: u32,
     pub _pad: u32,
 }
@@ -229,9 +236,26 @@ impl StateMapping {
     }
 }
 
-/// Per-state model table uploaded once (per asset reload in the real engine).
+/// Host-side per-state model table. `models`/`faces` are heap-sized; there is
+/// no fixed-capacity construction limit. The GPU consumes a fixed-stride
+/// mirror ([`GpuModelTable`]) so the SPIR-V kernel can stay array-based.
+#[cfg(not(target_arch = "spirv"))]
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub struct ModelTable {
+    pub models: Box<[GpuModel]>,
+    pub faces: Box<[GpuFace]>,
+    pub mappings: [StateMapping; MAX_STATE_MAPPINGS],
+    pub model_count: u32,
+    pub face_count: u32,
+    pub mapping_count: u32,
+    pub _pad: u32,
+}
+
+/// SPIR-V-side table layout. Fixed strides are a GPU ABI detail, not a host
+/// construction cap.
+#[cfg(target_arch = "spirv")]
+#[repr(C)]
 pub struct ModelTable {
     pub models: [GpuModel; MAX_MODELS],
     pub faces: [GpuFace; MAX_FACES],
@@ -242,17 +266,91 @@ pub struct ModelTable {
     pub _pad: u32,
 }
 
+/// Serialized GPU mirror with fixed strides.
+#[cfg(not(target_arch = "spirv"))]
+#[repr(C)]
+pub struct GpuModelTable {
+    pub models: [GpuModel; MAX_MODELS],
+    pub faces: [GpuFace; MAX_FACES],
+    pub mappings: [StateMapping; MAX_STATE_MAPPINGS],
+    pub model_count: u32,
+    pub face_count: u32,
+    pub mapping_count: u32,
+    pub _pad: u32,
+}
+
+#[cfg(not(target_arch = "spirv"))]
 impl ModelTable {
-    pub const fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
-            models: [GpuModel::empty(); MAX_MODELS],
-            faces: [GpuFace::empty(); MAX_FACES],
+            models: Box::new([]),
+            faces: Box::new([]),
             mappings: [StateMapping::empty(); MAX_STATE_MAPPINGS],
             model_count: 0,
             face_count: 0,
             mapping_count: 0,
             _pad: 0,
         }
+    }
+
+    /// Builds a host table from dynamic vectors. `mappings` stays fixed-capacity.
+    pub fn from_vecs(
+        models: Vec<GpuModel>,
+        faces: Vec<GpuFace>,
+        mappings: Vec<StateMapping>,
+    ) -> Self {
+        assert!(
+            mappings.len() <= MAX_STATE_MAPPINGS,
+            "state mappings exceed MAX_STATE_MAPPINGS={MAX_STATE_MAPPINGS}"
+        );
+        let mut table = Self::empty();
+        table.models = models.into_boxed_slice();
+        table.faces = faces.into_boxed_slice();
+        for (i, mapping) in mappings.iter().enumerate() {
+            table.mappings[i] = *mapping;
+        }
+        table.model_count = table.models.len() as u32;
+        table.face_count = table.faces.len() as u32;
+        table.mapping_count = mappings.len() as u32;
+        table
+    }
+
+    /// Size of the fixed-stride GPU mirror in bytes.
+    pub fn gpu_bytes_len() -> usize {
+        core::mem::size_of::<GpuModelTable>()
+    }
+
+    /// Serializes the heap-sized host table into the fixed-stride GPU layout.
+    pub fn gpu_bytes(&self) -> Vec<u8> {
+        let mut bytes = alloc::vec![0u8; Self::gpu_bytes_len()];
+        unsafe {
+            let dst = bytes.as_mut_ptr();
+            let models_off = core::mem::offset_of!(GpuModelTable, models);
+            let faces_off = core::mem::offset_of!(GpuModelTable, faces);
+            let mappings_off = core::mem::offset_of!(GpuModelTable, mappings);
+            let model_count_off = core::mem::offset_of!(GpuModelTable, model_count);
+            core::ptr::copy_nonoverlapping(
+                self.models.as_ptr().cast::<u8>(),
+                dst.add(models_off),
+                self.models.len() * core::mem::size_of::<GpuModel>(),
+            );
+            core::ptr::copy_nonoverlapping(
+                self.faces.as_ptr().cast::<u8>(),
+                dst.add(faces_off),
+                self.faces.len() * core::mem::size_of::<GpuFace>(),
+            );
+            core::ptr::copy_nonoverlapping(
+                self.mappings.as_ptr().cast::<u8>(),
+                dst.add(mappings_off),
+                self.mapping_count as usize * core::mem::size_of::<StateMapping>(),
+            );
+            core::ptr::copy_nonoverlapping(
+                (&self.model_count as *const u32).cast::<u8>(),
+                dst.add(model_count_off),
+                core::mem::size_of::<u32>() * 4,
+            );
+        }
+        bytes
     }
 }
 
@@ -449,7 +547,7 @@ pub fn mesh_block<S: MeshSink>(
                 lp,
                 normal_code,
                 uv,
-                face.sprite_layer | (section.section_id << 3),
+                face.sprite_layer,
                 light,
                 ao,
                 color,
@@ -580,86 +678,41 @@ pub fn full_cube_face(dir: u32, sprite_layer: u32, tint_index: i32) -> GpuFace {
     }
 }
 
+/// Small synthetic table used by the hand-built sample harness: stone, dirt,
+/// and grass (tinted top) full cubes. State ids 1/2/3 map to models 0/1/2.
+#[cfg(not(target_arch = "spirv"))]
+pub fn sample_table() -> ModelTable {
+    let mut models = Vec::new();
+    let mut faces = Vec::new();
+    let mut mappings = Vec::new();
+    for (model, (sprite, tinted_top)) in [(0u32, false), (1u32, false), (2u32, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let face_start = faces.len() as u32;
+        for dir in 0..6u32 {
+            let mut face = full_cube_face(dir, sprite, NO_TINT);
+            if tinted_top && dir == 3 {
+                face.tint_index = 1;
+            }
+            faces.push(face);
+        }
+        models.push(GpuModel {
+            face_start,
+            face_count: 6,
+            cull_mask: 0b11_1111,
+            _pad: 0,
+        });
+        mappings.push(StateMapping {
+            state: (model + 1) as u32,
+            model: model as i32,
+        });
+    }
+    ModelTable::from_vecs(models, faces, mappings)
+}
+
 fn set_block(section: &mut SectionInput, x: i32, y: i32, z: i32, local_palette: u32) {
     section.indices[block_index(x, y, z)] = local_palette;
-}
-
-impl ModelTable {
-    fn push_face(&mut self, face: GpuFace) {
-        let i = self.face_count as usize;
-        self.faces[i] = face;
-        self.face_count += 1;
-    }
-
-    fn push_model(&mut self, model: GpuModel) -> u32 {
-        let i = self.model_count as usize;
-        self.models[i] = model;
-        self.model_count += 1;
-        i as u32
-    }
-
-    fn push_mapping(&mut self, state: u32, model: u32) {
-        let i = self.mapping_count as usize;
-        self.mappings[i] = StateMapping {
-            state,
-            model: model as i32,
-        };
-        self.mapping_count += 1;
-    }
-}
-
-/// Builds three full-cube models: stone, dirt, grass (tinted top).
-pub fn sample_table() -> ModelTable {
-    let mut table = ModelTable::empty();
-
-    // Model 0: stone, all six faces on layer 0.
-    let stone_start = table.face_count;
-    let mut d = 0;
-    while d < DIR_COUNT {
-        table.push_face(full_cube_face(d as u32, 0, NO_TINT));
-        d += 1;
-    }
-    let stone = table.push_model(GpuModel {
-        face_start: stone_start,
-        face_count: 6,
-        cull_mask: 0b11_1111,
-        _pad: 0,
-    });
-
-    // Model 1: dirt, all six faces on layer 1.
-    let dirt_start = table.face_count;
-    d = 0;
-    while d < DIR_COUNT {
-        table.push_face(full_cube_face(d as u32, 1, NO_TINT));
-        d += 1;
-    }
-    let dirt = table.push_model(GpuModel {
-        face_start: dirt_start,
-        face_count: 6,
-        cull_mask: 0b11_1111,
-        _pad: 0,
-    });
-
-    // Model 2: grass. Down = dirt, Up = tinted grass top, sides = grass side.
-    let grass_start = table.face_count;
-    table.push_face(full_cube_face(0, 2, NO_TINT));
-    table.push_face(full_cube_face(1, 2, NO_TINT));
-    table.push_face(full_cube_face(2, 1, NO_TINT));
-    table.push_face(full_cube_face(3, 3, 1));
-    table.push_face(full_cube_face(4, 2, NO_TINT));
-    table.push_face(full_cube_face(5, 2, NO_TINT));
-    let grass = table.push_model(GpuModel {
-        face_start: grass_start,
-        face_count: 6,
-        cull_mask: 0b11_1111,
-        _pad: 0,
-    });
-
-    table.push_mapping(1, stone);
-    table.push_mapping(2, dirt);
-    table.push_mapping(3, grass);
-
-    table
 }
 
 /// Builds a small section:

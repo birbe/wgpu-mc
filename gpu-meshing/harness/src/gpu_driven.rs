@@ -24,15 +24,16 @@ use winit::window::{Window, WindowId};
 
 use crate::cmp::{self, mesh_cpu};
 use crate::gpu_batch::BatchMesher;
+use crate::real_models::{AssetStore, build_real_model_table};
 use crate::terrain::select_sections;
 use crate::world::{
-    LoadOptions, SectionSource, build_model_table, discover_region_dirs, load_world,
-    shuffled_indices,
+    LoadOptions, SectionSource, discover_region_dirs, load_world, shuffled_indices,
 };
 
 #[derive(Clone, Debug)]
 pub struct Options {
     pub world: PathBuf,
+    pub assets: Option<PathBuf>,
     pub sections: usize,
     pub slot_faces: usize,
     pub max_distance: f32,
@@ -169,7 +170,7 @@ fn cull_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         1u,
         i * scene.slots.z,
         i32(i * scene.slots.y),
-        0u,
+        i,
     );
 }
 "#;
@@ -227,15 +228,14 @@ fn normal_shade(code: u32) -> f32 {
 }
 
 @vertex
-fn vs_main(in: VsIn) -> VsOut {
+fn vs_main(in: VsIn, @builtin(instance_index) section_id: u32) -> VsOut {
     let flags = in.pos_flags.w & 7u;
     var p = vec3<u32>(in.pos_flags.x, in.pos_flags.y, in.pos_flags.z);
     if ((flags & 1u) != 0u) { p.x = p.x + 256u; }
     if ((flags & 2u) != 0u) { p.y = p.y + 256u; }
     if ((flags & 4u) != 0u) { p.z = p.z + 256u; }
 
-    let section_id = in.sprite_light.x >> 3u;
-    let layer = in.sprite_light.x & 7u;
+    let layer = in.sprite_light.x % 8u;
     let light = in.sprite_light.y & 0xffu;
     let ao = (in.sprite_light.y >> 8u) & 0xffu;
     let normal_code = in.pos_flags.w >> 3u;
@@ -342,6 +342,9 @@ impl GpuDrivenTerrain {
         let index_capacity = index_slot_words;
         let vertex_capacity = vertices_per_slot;
 
+        if !caps.indirect_first_instance {
+            return Err("INDIRECT_FIRST_INSTANCE is required for per-section origins".into());
+        }
         let mesh_wgsl = spirv_to_wgsl(include_bytes!(env!("mesher_gpu.spv")))?;
         let mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("persistent mesh module"),
@@ -507,7 +510,7 @@ impl GpuDrivenTerrain {
         });
         let table_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("resident model table"),
-            size: std::mem::size_of::<ModelTable>() as u64,
+            size: ModelTable::gpu_bytes_len() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -710,9 +713,9 @@ impl GpuDrivenTerrain {
             .sections
             .iter()
             .enumerate()
-            .map(|(i, s)| {
+            .map(|(_, s)| {
                 let mut input = s.to_input();
-                input.section_id = i as u32;
+                input.section_id = 0;
                 input
             })
             .collect();
@@ -722,7 +725,8 @@ impl GpuDrivenTerrain {
                 std::mem::size_of_val(inputs.as_slice()),
             )
         });
-        queue.write_buffer(&table_buf, 0, struct_bytes(&scene.table));
+        let table_bytes = scene.table.gpu_bytes();
+        queue.write_buffer(&table_buf, 0, &table_bytes);
         let terrain = Self {
             scene,
             slot_faces,
@@ -735,7 +739,7 @@ impl GpuDrivenTerrain {
                 + section_count * std::mem::size_of::<DrawArgs>()
                 + section_count * 4
                 + 16
-                + std::mem::size_of::<ModelTable>()) as u64,
+                + ModelTable::gpu_bytes_len()) as u64,
             draw_mode: if caps.multi_draw {
                 "1 multi-draw indirect (fixed max command count)"
             } else {
@@ -1015,12 +1019,12 @@ pub struct SceneData {
     pub world_name: String,
     pub data_versions: Vec<i32>,
     pub sections: Vec<SectionSource>,
-    pub table: ModelTable,
+    pub table: Box<ModelTable>,
     pub center: [f32; 3],
     pub scale: f32,
 }
 
-pub fn load_scene(world: &Path, count: usize) -> Result<SceneData, String> {
+pub fn load_scene(world: &Path, count: usize, assets: &AssetStore) -> Result<SceneData, String> {
     let candidates = discover_region_dirs(world);
     let (region_dir, _, files) = candidates
         .first()
@@ -1045,6 +1049,7 @@ pub fn load_scene(world: &Path, count: usize) -> Result<SceneData, String> {
         target_sections: 1_000_000,
         center_chunk: Some(center),
         chunk_radius: radius,
+        keep_non_air: true,
     })?;
     if loaded.sections.is_empty() {
         loaded = load_world(&LoadOptions {
@@ -1054,6 +1059,7 @@ pub fn load_scene(world: &Path, count: usize) -> Result<SceneData, String> {
             target_sections: 20_000,
             center_chunk: None,
             chunk_radius: 0,
+            keep_non_air: true,
         })?;
     }
     println!(
@@ -1068,7 +1074,30 @@ pub fn load_scene(world: &Path, count: usize) -> Result<SceneData, String> {
         .iter()
         .map(|&i| loaded.sections[i].clone())
         .collect();
-    let table = build_model_table(&loaded.registry)?;
+    let (table, real_stats) = build_real_model_table(assets, &loaded.registry)?;
+    println!(
+        "real models: assets={} blockstates={} variants={} multipart_cases={}",
+        real_stats.source,
+        real_stats.blockstate_files,
+        real_stats.variant_keys,
+        real_stats.multipart_cases
+    );
+    println!(
+        "real models: states {}/{} resolved ({} missing), {} models, {} faces, {} sprites, {} missing textures, {} clamped vertices, table {:.1} KiB",
+        real_stats.states_resolved,
+        real_stats.states_total,
+        real_stats.states_missing,
+        real_stats.models,
+        real_stats.faces,
+        real_stats.sprites,
+        real_stats.missing_textures,
+        real_stats.clamped_vertices,
+        real_stats.table_bytes as f64 / 1024.0
+    );
+    println!(
+        "model table GPU mirror: {:.1} KiB (fixed stride)",
+        real_stats.gpu_table_bytes as f64 / 1024.0
+    );
 
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -1540,7 +1569,7 @@ fn init_window(
     print_caps(&caps);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("gpu-driven demo"),
-        required_features: timestamp_features(&caps),
+        required_features: device_features(&caps),
         required_limits: adapter.limits(),
         experimental_features: Default::default(),
         memory_hints: Default::default(),
@@ -1614,16 +1643,23 @@ fn init_window(
     })
 }
 
-fn timestamp_features(caps: &Caps) -> wgpu::Features {
+fn device_features(caps: &Caps) -> wgpu::Features {
+    let mut features = wgpu::Features::empty();
     if caps.timestamp_query {
-        wgpu::Features::TIMESTAMP_QUERY
-    } else {
-        wgpu::Features::empty()
+        features |= wgpu::Features::TIMESTAMP_QUERY;
     }
+    if caps.indirect_first_instance {
+        features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+    }
+    features
 }
 
 pub fn run(opts: Options) -> Result<(), Box<dyn Error>> {
-    let scene = load_scene(&opts.world, opts.sections)?;
+    let assets = match &opts.assets {
+        Some(path) => AssetStore::open(path)?,
+        None => AssetStore::auto_detect()?,
+    };
+    let scene = load_scene(&opts.world, opts.sections, &assets)?;
     println!(
         "scene: {} sections from {}, data versions {:?}",
         scene.sections.len(),
@@ -1666,7 +1702,7 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
     print_caps(&caps);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("gpu-driven smoke"),
-        required_features: timestamp_features(&caps),
+        required_features: device_features(&caps),
         required_limits: adapter.limits(),
         experimental_features: Default::default(),
         memory_hints: Default::default(),
@@ -1896,8 +1932,17 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
 // --verify: sample GPU meshing vs CPU reference
 // ---------------------------------------------------------------------------
 
-pub fn run_verify(world: &Path, sections: usize, verify: usize) -> Result<(), Box<dyn Error>> {
-    let scene = load_scene(world, sections)?;
+pub fn run_verify(
+    world: &Path,
+    assets: Option<&Path>,
+    sections: usize,
+    verify: usize,
+) -> Result<(), Box<dyn Error>> {
+    let assets = match assets {
+        Some(path) => AssetStore::open(path)?,
+        None => AssetStore::auto_detect()?,
+    };
+    let scene = load_scene(world, sections, &assets)?;
     let n = verify.min(scene.sections.len()).max(1);
     let order = shuffled_indices(scene.sections.len(), 0xA11CE);
     println!("verify: {n} of {} sections", scene.sections.len());

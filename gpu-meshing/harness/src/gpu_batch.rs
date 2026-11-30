@@ -75,7 +75,7 @@ impl BatchMesher {
         });
         let table_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("demo model table"),
-            size: std::mem::size_of::<ModelTable>() as u64,
+            size: ModelTable::gpu_bytes_len() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -191,7 +191,8 @@ impl BatchMesher {
             ));
         }
 
-        queue.write_buffer(&self.table_buf, 0, struct_bytes(table));
+        let table_bytes = table.gpu_bytes();
+        queue.write_buffer(&self.table_buf, 0, &table_bytes);
         queue.write_buffer(&self.section_buf, 0, unsafe {
             std::slice::from_raw_parts(inputs.as_ptr().cast::<u8>(), std::mem::size_of_val(inputs))
         });
@@ -310,12 +311,6 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
             min_binding_size: None,
         },
         count: None,
-    }
-}
-
-fn struct_bytes<T>(value: &T) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
     }
 }
 
