@@ -46,6 +46,12 @@ public class WgpuNative {
 
     public static native long create_device();
 
+    /** Re-bakes the block registry and reloads the engine shader graph. */
+    public static native boolean reloadEngine();
+
+    /** Whether a GUI screen is open (scopes native draw logging). */
+    public static native void setInScreen(boolean inScreen);
+
     public static native void registerBlockStates(String payload);
 
     public static native void bakeSectionSimple(int x, int y, int z, byte[] payload);

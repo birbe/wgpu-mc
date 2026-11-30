@@ -1,5 +1,7 @@
 package dev.birb.wgpu.backend;
 
+import dev.birb.wgpu.WgpuMcMod;
+
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
@@ -38,12 +40,54 @@ public class WgpuRenderPass implements RenderPassBackend {
     private final MemorySegment nativePass;
     private final WgpuDevice device;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final int scissorX;
+    private final int scissorY;
+    private final int scissorWidth;
+    private final int scissorHeight;
     private static volatile WgpuRenderPass current;
+    private static final java.util.concurrent.atomic.AtomicInteger LOGGED = new java.util.concurrent.atomic.AtomicInteger();
 
     public WgpuRenderPass(WgpuDevice device, WgpuCommandEncoder encoder, RenderPassDescriptor descriptor) {
         this.device = device;
 
+        RenderPass.RenderArea area = descriptor.renderArea();
+        if (area != null) {
+            this.scissorX = area.x();
+            this.scissorY = area.y();
+            this.scissorWidth = area.width();
+            this.scissorHeight = area.height();
+        } else {
+            int width = 0;
+            int height = 0;
+            for (RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment : descriptor.colorAttachments()) {
+                if (attachment != null && attachment.textureView() != null) {
+                    width = attachment.textureView().getWidth(0);
+                    height = attachment.textureView().getHeight(0);
+                    break;
+                }
+            }
+            this.scissorX = 0;
+            this.scissorY = 0;
+            this.scissorWidth = width;
+            this.scissorHeight = height;
+        }
+
         RpSpecWriter writer = new RpSpecWriter();
+        if (System.getenv("WGPU_MC_PASS_LOG") != null && LOGGED.getAndIncrement() < 60) {
+            StringBuilder sb = new StringBuilder("pass attachments:");
+            int index = 0;
+            for (RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment : descriptor.colorAttachments()) {
+                sb.append(" [").append(index++).append("]=");
+                sb.append(attachment == null || attachment.textureView() == null
+                        ? "null"
+                        : Long.toHexString(((WgpuTexture) attachment.textureView().texture()).texture.address()));
+            }
+            var depth = descriptor.depthAttachment();
+            sb.append(" depth=").append(depth == null || depth.textureView() == null
+                    ? "null"
+                    : Long.toHexString(((WgpuTexture) depth.textureView().texture()).texture.address()));
+            System.out.println(sb);
+        }
         writer.u32(MAGIC);
         writer.u16(VERSION);
         writer.u32(descriptor.colorAttachments().size());
@@ -109,9 +153,15 @@ public class WgpuRenderPass implements RenderPassBackend {
     public void popDebugGroup() {
     }
 
+    private String currentPipeline = "";
+    private static final java.util.concurrent.atomic.AtomicInteger TEX_BIND_LOGS =
+            new java.util.concurrent.atomic.AtomicInteger();
+
     @Override
     public void setPipeline(@NonNull BackendRenderPipeline pipeline) {
-        WM.rp_bind_pipeline(this.nativePass, ((WgpuBackendRenderPipeline) pipeline).getNativePipeline());
+        WgpuBackendRenderPipeline wgpuPipeline = (WgpuBackendRenderPipeline) pipeline;
+        this.currentPipeline = wgpuPipeline.getName();
+        WM.rp_bind_pipeline(this.nativePass, wgpuPipeline.getNativePipeline());
     }
 
     @Override
@@ -125,6 +175,20 @@ public class WgpuRenderPass implements RenderPassBackend {
                     slice.length()
             );
         } else if (value instanceof TextureViewAndSampler texture) {
+            if (System.getenv("WGPU_MC_TEX_BIND_LOG") != null
+                    && currentPipeline.toLowerCase().contains("item")
+                    && TEX_BIND_LOGS.getAndIncrement() % 20 == 0) {
+                WgpuTextureView view = (WgpuTextureView) texture.view();
+                WgpuMcMod.LOGGER.info(
+                        "texture bind: pipeline={} index={} size={}x{} mips={} format={}",
+                        currentPipeline,
+                        index,
+                        view.getWidth(0),
+                        view.getHeight(0),
+                        view.mipLevels(),
+                        view.texture().getFormat()
+                );
+            }
             WM.rp_set_uniform_texture(
                     this.nativePass,
                     index,
@@ -156,6 +220,9 @@ public class WgpuRenderPass implements RenderPassBackend {
 
     @Override
     public void disableScissor() {
+        if (this.scissorWidth > 0 && this.scissorHeight > 0) {
+            WM.rp_set_scissor(this.nativePass, this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
+        }
     }
 
     @Override

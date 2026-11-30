@@ -19,12 +19,39 @@ use std::num::NonZeroIsize;
 use std::sync::Arc;
 use wgpu_mc::wgpu::util::{BufferInitDescriptor, DeviceExt, StagingBelt};
 use wgpu_mc::wgpu::{
-    self, Extent3d, Limits, Operations, Origin3d, SurfaceTexture, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo,
+    self, Extent3d, Limits, Operations, Origin3d, SurfaceCapabilities, SurfaceTexture,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
 };
 use wgpu_mc::{Gpu, WmRenderer};
 
 type BeltAllocation = (wgpu::Buffer, u64, u64);
+
+/// The blit pipeline is built for `Bgra8Unorm`, so prefer it but never assume the
+/// platform actually offers it (Metal, Vulkan and GL differ on sRGB variants).
+fn preferred_surface_format(caps: &SurfaceCapabilities) -> wgpu::TextureFormat {
+    if caps.formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
+        return wgpu::TextureFormat::Bgra8Unorm;
+    }
+    if caps.formats.contains(&wgpu::TextureFormat::Bgra8UnormSrgb) {
+        return wgpu::TextureFormat::Bgra8UnormSrgb;
+    }
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|format| !format.is_srgb())
+        .unwrap_or(caps.formats[0]);
+    log::warn!("surface does not offer Bgra8Unorm; blitting into {format:?} instead");
+    format
+}
+
+fn preferred_present_mode(caps: &SurfaceCapabilities, requested: wgpu::PresentMode) -> wgpu::PresentMode {
+    if caps.present_modes.contains(&requested) {
+        requested
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn configure_surface(
@@ -36,23 +63,47 @@ pub unsafe extern "C" fn configure_surface(
     let lock = wm.gpu.surface.lock();
     let surface = lock.as_ref().unwrap();
 
+    let caps = surface.get_capabilities(&wm.gpu.adapter);
+
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if (std::env::var_os("WGPU_MC_DUMP_SURFACE").is_some()
+        || std::env::var_os("WGPU_MC_DUMP_SURFACE_EVERY").is_some())
+        && caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
+    {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
+
+    let requested_present_mode = match present_mode {
+        0 => wgpu::PresentMode::Immediate,
+        1 => wgpu::PresentMode::Mailbox,
+        2 => wgpu::PresentMode::Fifo,
+        3 => wgpu::PresentMode::FifoRelaxed,
+        _ => wgpu::PresentMode::Fifo,
+    };
+
+    let alpha_mode = if caps
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::Opaque)
+    {
+        wgpu::CompositeAlphaMode::Opaque
+    } else {
+        caps.alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+    };
+
     surface.configure(
         &wm.gpu.device,
         &wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage,
+            format: preferred_surface_format(&caps),
             width,
             height,
-            present_mode: match present_mode {
-                0 => wgpu::PresentMode::Immediate,
-                1 => wgpu::PresentMode::Mailbox,
-                2 => wgpu::PresentMode::Fifo,
-                3 => wgpu::PresentMode::FifoRelaxed,
-                _ => wgpu::PresentMode::Fifo,
-            },
-            desired_maximum_frame_latency: 0,
-            alpha_mode: Default::default(),
-            view_formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            present_mode: preferred_present_mode(&caps, requested_present_mode),
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
             color_space: Default::default(),
         },
     );
@@ -68,7 +119,7 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
     let _ = env_logger::builder().parse_default_env().try_init();
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: wgpu::Backends::PRIMARY,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),
         backend_options: Default::default(),
@@ -98,6 +149,12 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
         trace: Default::default(),
     }))
     .unwrap();
+
+    // A validation error in one optional host pipeline must not abort the whole
+    // process (panics in FFI land are fatal). Log it and let the frame continue.
+    device.on_uncaptured_error(std::sync::Arc::new(|error| {
+        log::error!("wgpu uncaptured error: {error}");
+    }));
 
     let gpu = Gpu {
         instance,
@@ -240,7 +297,17 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
     wm.init();
     let _ = RENDERER.set(wm);
     let wm = RENDERER.get().unwrap();
-    crate::application::load_shaders(wm);
+    // Minecraft's main pass is reversed-Z: depth is cleared to 0 and the test
+    // is GREATER_EQUAL. The engine graph must match the pass it records into.
+    crate::application::load_shaders(
+        wm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::CompareFunction::GreaterEqual,
+        // The engine applies the same OpenGL->WGPU clip-space Y flip as the
+        // GLSL preprocessing, which reverses triangle winding.
+        wgpu::FrontFace::Cw,
+    );
 
     wm as *const WmRenderer as usize as jlong
 }
@@ -284,7 +351,29 @@ pub unsafe extern "C" fn create_surface(wm: &WmRenderer, display: u64, window: u
         unsafe { wm.gpu.instance.create_surface_unsafe(handle).unwrap() }
     };
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let surface = {
+        use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle};
+        use std::ptr::NonNull;
+
+        // SDL only hands us the NSWindow; Metal surfaces need the content view.
+        let _ = display;
+        let ns_window = window as *mut objc2::runtime::AnyObject;
+        assert!(!ns_window.is_null(), "create_surface: null NSWindow");
+
+        let ns_view: *mut objc2::runtime::AnyObject =
+            unsafe { objc2::msg_send![ns_window, contentView] };
+        let ns_view = NonNull::new(ns_view as *mut std::ffi::c_void)
+            .expect("create_surface: NSWindow has no content view");
+
+        let handle = wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::AppKit(AppKitDisplayHandle::new())),
+            raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(ns_view)),
+        };
+        unsafe { wm.gpu.instance.create_surface_unsafe(handle).unwrap() }
+    };
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let surface = {
         use raw_window_handle::{XlibDisplayHandle, XlibWindowHandle};
 
@@ -350,17 +439,33 @@ pub extern "C" fn create_texture_view(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn clear_depth_texture(encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
-    encoder.clear_texture(
-        texture,
-        &wgpu::ImageSubresourceRange {
-            aspect: Default::default(),
-            base_mip_level: 0,
-            mip_level_count: None,
-            base_array_layer: 0,
-            array_layer_count: None,
-        },
-    );
+pub extern "C" fn clear_depth_texture(
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    depth: f32,
+) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::info!("clear_depth_texture: first clear value = {depth}");
+    }
+    // `CommandEncoder::clear_texture` always clears to zero; depth usually needs
+    // 1.0, so clear through a depth-only render pass with the requested value.
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("wgpu-mc clear depth"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(depth),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -384,6 +489,11 @@ pub extern "C" fn clear_color_texture(
     });
 
     let col = col.min(u32::MAX - 1);
+    let col = if std::env::var_os("WGPU_MC_TEST_CLEAR").is_some() {
+        0xFFFF00FF // magenta, to prove clears reach the attachment
+    } else {
+        col
+    };
 
     pass.set_pipeline(CLEAR_COLOR_PIPELINE.get().unwrap());
     pass.set_immediates(0, &col.to_ne_bytes());
@@ -449,9 +559,22 @@ pub unsafe extern "C" fn write_to_buffer(
     length: u64,
     data: *const u8,
 ) {
-    wm.gpu
-        .queue
-        .write_buffer(buffer, start, std::slice::from_raw_parts(data, length as _));
+    let bytes = std::slice::from_raw_parts(data, length as _);
+    if std::env::var_os("WGPU_MC_UNIFORM_LOG").is_some()
+        && buffer.usage().contains(wgpu::BufferUsages::UNIFORM)
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+            let floats: Vec<f32> = bytes
+                .chunks_exact(4)
+                .take(16)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            log::info!("uniform write size={length} head={floats:?}");
+        }
+    }
+    wm.gpu.queue.write_buffer(buffer, start, bytes);
 }
 
 #[unsafe(no_mangle)]
@@ -651,9 +774,140 @@ pub extern "C" fn acquire_next_texture(wm: &WmRenderer) -> *mut SurfaceTexture {
     }
 }
 
+static FRAME_DUMP_REQUEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Debug hotkey (F7): dump the presented frame and every live texture.
+#[unsafe(no_mangle)]
+pub extern "C" fn request_frame_dump() {
+    FRAME_DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn present_surface(wm: &WmRenderer, surface_texture: Box<SurfaceTexture>) {
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static PRESENTS: AtomicU32 = AtomicU32::new(0);
+        let present = PRESENTS.fetch_add(1, Ordering::Relaxed);
+        if std::env::var_os("WGPU_MC_DUMP_TEXES_AT").is_some()
+            && present % 150 == 100
+        {
+            log::info!("dumping all textures at present {present}");
+            dump_all_textures(wm, "/tmp/wgpu_mc_tex");
+        }
+    }
+    if FRAME_DUMP_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        dump_surface_texture_to(wm, &surface_texture, "/tmp/wgpu_mc_surface.ppm");
+        dump_all_textures(wm, "/tmp/wgpu_mc_tex");
+        log::info!("frame dump written to /tmp/wgpu_mc_surface.ppm and /tmp/wgpu_mc_tex/");
+    }
+    dump_surface_texture(wm, &surface_texture);
     wm.gpu.queue.present(*surface_texture);
+}
+
+/// Debug helper: dump the presented surface texture (what the window shows).
+fn dump_surface_texture(wm: &WmRenderer, surface_texture: &SurfaceTexture) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FRAME: AtomicU32 = AtomicU32::new(0);
+
+    let Ok(path) = std::env::var("WGPU_MC_DUMP_SURFACE") else {
+        if let Ok(every) = std::env::var("WGPU_MC_DUMP_SURFACE_EVERY") {
+            let every: u32 = every.parse().unwrap_or(120).max(1);
+            let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+            if frame % every == 0 {
+                let path = format!("/tmp/wgpu_mc_surface_{:05}.ppm", frame / every);
+                dump_surface_texture_to(wm, surface_texture, &path);
+            }
+        }
+        return;
+    };
+    let target: u32 = std::env::var("WGPU_MC_DUMP_SURFACE_FRAME")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(300);
+    if FRAME.fetch_add(1, Ordering::Relaxed) != target {
+        return;
+    }
+    dump_surface_texture_to(wm, surface_texture, &path);
+}
+
+fn dump_surface_texture_to(wm: &WmRenderer, surface_texture: &SurfaceTexture, path: &str) {
+    let texture = &surface_texture.texture;
+    if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        log::warn!("surface texture has no COPY_SRC; cannot dump");
+        return;
+    }
+    let format = texture.format();
+    let width = texture.width();
+    let height = texture.height();
+    let bpp = format.block_copy_size(None).unwrap_or(4);
+    let row_bytes = width * bpp;
+    let padded_row_bytes = row_bytes.next_multiple_of(256);
+    let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wgpu-mc surface dump"),
+        size: (padded_row_bytes * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = wm
+        .gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgpu-mc surface dump"),
+        });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    wm.gpu.queue.submit([encoder.finish()]);
+    let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let Ok(view) = slice.get_mapped_range() else {
+        return;
+    };
+
+    let bgra = matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
+    let mut out = Vec::with_capacity((width * height * 3) as usize + 32);
+    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for y in 0..height {
+        let row = &view[(y * padded_row_bytes) as usize..(y * padded_row_bytes + row_bytes) as usize];
+        for x in 0..width {
+            let i = (x * bpp) as usize;
+            let (r, g, b) = if bgra {
+                (row[i + 2], row[i + 1], row[i])
+            } else {
+                (row[i], row[i + 1], row[i + 2])
+            };
+            out.extend_from_slice(&[r, g, b]);
+        }
+    }
+    match std::fs::write(path, out) {
+        Ok(()) => log::info!("wrote surface dump {path} ({format:?} {width}x{height})"),
+        Err(error) => log::warn!("failed to write {path}: {error}"),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -675,7 +929,48 @@ pub extern "C" fn copy_buffer_to_texture(
     mip_level: u32,
     layer: u32,
 ) {
+    if std::env::var_os("WGPU_MC_TEX_LOG").is_some() && destination.width() >= 256 {
+        log::info!(
+            "copy_buffer_to_texture {:?} {}x{} src {source_x},{source_y} {source_width}x{source_height} -> {destination_x},{destination_y} {copy_width}x{copy_height} mip={mip_level} layer={layer} buffer_start={buffer_start} buffer_size={}",
+            destination.format(), destination.width(), destination.height(), buffer.size()
+        );
+    }
     let buffer_size = buffer.size();
+
+    let texel_size_direct = destination.format().block_copy_size(None).unwrap() as u64;
+    let src_row_bytes_direct = source_width as u64 * texel_size_direct;
+    if src_row_bytes_direct % 256 == 0 {
+        // The common case: rows are already 256-byte aligned, so upload
+        // straight from the source buffer instead of copying row by row.
+        let source_offset = buffer_start
+            + (source_x as u64 + source_y as u64 * source_width as u64) * texel_size_direct;
+        encoder.copy_buffer_to_texture(
+            TexelCopyBufferInfo {
+                buffer,
+                layout: TexelCopyBufferLayout {
+                    offset: source_offset,
+                    bytes_per_row: Some(src_row_bytes_direct as u32),
+                    rows_per_image: Some(copy_height),
+                },
+            },
+            TexelCopyTextureInfo {
+                texture: destination,
+                mip_level,
+                origin: Origin3d {
+                    x: destination_x,
+                    y: destination_y,
+                    z: layer,
+                },
+                aspect: Default::default(),
+            },
+            Extent3d {
+                width: copy_width,
+                height: copy_height,
+                depth_or_array_layers: 1,
+            },
+        );
+        return;
+    }
 
     let source_width_u64 = source_width as u64;
     let source_height_u64 = source_height as u64;
@@ -764,8 +1059,81 @@ pub extern "C" fn write_to_texture(
     width: u32,
     height: u32,
 ) {
-    wm.gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+    if std::env::var_os("WGPU_MC_TEX_LOG").is_some() && destination.width() >= 256 {
+        log::info!(
+            "write_to_texture {:?} {}x{} mip={mip_level} layer={depth_or_array_layers} at {dest_x},{dest_y} {width}x{height} bytes={source_size}",
+            destination.format(), destination.width(), destination.height()
+        );
+    }
+    let texel_size = destination.format().block_copy_size(None).unwrap();
+    let row_bytes = texel_size * width;
+    let padded_row_bytes = row_bytes.next_multiple_of(256);
+    let src = unsafe { std::slice::from_raw_parts(source, source_size as _) };
+
+    if padded_row_bytes == row_bytes {
+        wm.gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &destination,
+                mip_level,
+                origin: Origin3d {
+                    x: dest_x,
+                    y: dest_y,
+                    z: depth_or_array_layers,
+                },
+                aspect: Default::default(),
+            },
+            src,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        return;
+    }
+
+    // `queue.write_texture` requires 256-byte-aligned rows. Small uploads such
+    // as the 16x16 lightmap (64-byte rows) would otherwise be rejected, leaving
+    // the texture black; stage them through a padded staging buffer instead.
+    let mut staged = vec![0u8; (padded_row_bytes * height) as usize];
+    for row in 0..height {
+        let src_start = (row * row_bytes) as usize;
+        let src_end = src_start + row_bytes as usize;
+        if src_end > src.len() {
+            break;
+        }
+        let dst_start = (row * padded_row_bytes) as usize;
+        staged[dst_start..dst_start + row_bytes as usize]
+            .copy_from_slice(&src[src_start..src_end]);
+    }
+    let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wgpu-mc texture staging"),
+        size: staged.len() as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    wm.gpu.queue.write_buffer(&buffer, 0, &staged);
+    let mut encoder = wm
+        .gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgpu-mc texture staging copy"),
+        });
+    encoder.copy_buffer_to_texture(
+        TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        TexelCopyTextureInfo {
             texture: &destination,
             mip_level,
             origin: Origin3d {
@@ -775,18 +1143,13 @@ pub extern "C" fn write_to_texture(
             },
             aspect: Default::default(),
         },
-        unsafe { std::slice::from_raw_parts(source, source_size as _) },
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(destination.format().block_copy_size(None).unwrap() * width),
-            rows_per_image: Some(height),
-        },
         Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         },
     );
+    wm.gpu.queue.submit([encoder.finish()]);
 }
 
 #[unsafe(no_mangle)]
@@ -794,24 +1157,375 @@ pub extern "C" fn submit_command_encoder(wm: &WmRenderer, encoder: Box<wgpu::Com
     wm.gpu.queue.submit([encoder.finish()]);
 }
 
+/// Debug helper: capture a Metal GPU trace with Xcode's capture manager.
+///
+/// Set `WGPU_MC_CAPTURE=/path/frame.gputrace` (and optionally
+/// `WGPU_MC_CAPTURE_FRAMES=N`, default 3). The trace can be opened in Xcode's
+/// Metal debugger to inspect every draw call and attachment.
+#[cfg(target_os = "macos")]
+fn capture_step(device: &wgpu::Device, frame: u32) {
+    use objc2_foundation::{NSString, NSURL};
+    use objc2_metal::{
+        MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager, MTLCreateSystemDefaultDevice,
+    };
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::OnceLock;
+
+    static STATE: AtomicI32 = AtomicI32::new(-2);
+
+    if std::env::var_os("WGPU_MC_CAPTURE").is_none() {
+        return;
+    }
+    let delay: u32 = std::env::var("WGPU_MC_CAPTURE_DELAY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    if frame < delay {
+        return;
+    }
+    let frames: i32 = std::env::var("WGPU_MC_CAPTURE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3);
+    let path: &'static str = {
+        static PATH: OnceLock<String> = OnceLock::new();
+        PATH.get_or_init(|| std::env::var("WGPU_MC_CAPTURE").unwrap())
+    };
+
+    let state = STATE.load(Ordering::Relaxed);
+    if state == -2 {
+        // First blit: start capturing.
+        let started = unsafe {
+            let Some(mtl_device) = MTLCreateSystemDefaultDevice() else {
+                log::error!("Metal capture: no system default device");
+                return;
+            };
+            let manager = MTLCaptureManager::sharedCaptureManager();
+            if manager.isCapturing() {
+                false
+            } else {
+                let descriptor = MTLCaptureDescriptor::new();
+                let capture_object: &objc2::runtime::AnyObject = mtl_device.as_ref();
+                descriptor.setCaptureObject(Some(capture_object));
+                descriptor.setDestination(MTLCaptureDestination::GPUTraceDocument);
+                let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+                descriptor.setOutputURL(Some(&url));
+                match manager.startCaptureWithDescriptor_error(&descriptor) {
+                    Ok(()) => {
+                        log::info!("Metal capture started -> {path} ({frames} frames)");
+                        true
+                    }
+                    Err(error) => {
+                        log::error!("Metal capture failed to start: {error:?}");
+                        false
+                    }
+                }
+            }
+        };
+        STATE.store(if started { frames } else { -1 }, Ordering::Relaxed);
+        return;
+    }
+
+    if state > 0 {
+        let remaining = state - 1;
+        STATE.store(remaining, Ordering::Relaxed);
+        if remaining == 0 {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            unsafe {
+                let manager = MTLCaptureManager::sharedCaptureManager();
+                if manager.isCapturing() {
+                    manager.stopCapture();
+                    log::info!("Metal capture written to {path}");
+                }
+            }
+        }
+    }
+    let _ = frame;
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_step(_device: &wgpu::Device, _frame: u32) {}
+
+/// Debug helper: log cumulative render-pass/draw counters every 120 frames.
+fn log_render_counters() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FRAMES: AtomicU32 = AtomicU32::new(0);
+
+    let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
+    if frame % 120 == 0 {
+        log::info!(
+            "frame {frame}: render_passes={} draw_calls={} vertices={}",
+            rp::RENDER_PASSES.load(Ordering::Relaxed),
+            rp::DRAW_CALLS.load(Ordering::Relaxed),
+            rp::DRAWN_VERTICES.load(Ordering::Relaxed),
+        );
+    }
+    frame
+}
+
+/// Registry of created textures, used by `WGPU_MC_DUMP_TEXES`.
+type TextureRegistry =
+    parking_lot::Mutex<Vec<(String, u32, wgpu::TextureFormat, Option<wgpu::Texture>)>>;
+
+static TEXTURE_REGISTRY: std::sync::OnceLock<TextureRegistry> = std::sync::OnceLock::new();
+
+fn texture_registry() -> &'static TextureRegistry {
+    TEXTURE_REGISTRY.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+fn dump_all_textures(wm: &WmRenderer, dir: &str) {
+    let entries: Vec<(String, u32, wgpu::TextureFormat, wgpu::Texture)> = texture_registry()
+        .lock()
+        .iter()
+        .filter_map(|(label, mips, format, texture)| {
+            texture
+                .as_ref()
+                .map(|texture| (label.clone(), *mips, *format, texture.clone()))
+        })
+        .collect();
+    let _ = std::fs::create_dir_all(dir);
+
+    for (index, (label, _mips, format, texture)) in entries.iter().enumerate() {
+        let width = texture.width();
+        let height = texture.height();
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > 4096
+            || format.is_depth_stencil_format()
+            || (width > 32 && width < 512)
+        {
+            continue;
+        }
+        if !texture
+            .usage()
+            .contains(wgpu::TextureUsages::COPY_SRC)
+        {
+            continue;
+        }
+        let bpp = format.block_copy_size(None).unwrap_or(4);
+        let row_bytes = width * bpp;
+        let padded_row_bytes = row_bytes.next_multiple_of(256);
+        let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wgpu-mc texture dump"),
+            size: (padded_row_bytes * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = wm
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        wm.gpu.queue.submit([encoder.finish()]);
+        let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let Ok(view) = slice.get_mapped_range() else {
+            continue;
+        };
+        let bgra = matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut out = Vec::with_capacity((width * height * 3) as usize + 32);
+        out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+        for y in 0..height {
+            let row = &view[(y * padded_row_bytes) as usize..(y * padded_row_bytes + row_bytes) as usize];
+            for x in 0..width {
+                let i = (x * bpp) as usize;
+                let (r, g, b) = if bgra {
+                    (row[i + 2], row[i + 1], row[i])
+                } else {
+                    (row[i], row[i + 1], row[i + 2])
+                };
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let safe: String = label
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let path = format!("{dir}/tex-{index:03}-{safe}-{width}x{height}.ppm");
+        if std::fs::write(&path, out).is_ok() {
+            log::info!("dumped {path}");
+        }
+    }
+}
+
+/// Debug helper: dump the blit source texture to a PPM at `WGPU_MC_DUMP_FRAME`.
+///
+/// The copy is recorded into the frame's own encoder so it runs after that
+/// frame's draws; the buffer is read back on a later frame.
+fn maybe_dump_texture(
+    wm: &WmRenderer,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    frame: u32,
+) {
+    use std::sync::Mutex;
+
+    struct Pending {
+        buffer: wgpu::Buffer,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    }
+
+    static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+    let Ok(path) = std::env::var("WGPU_MC_DUMP") else {
+        return;
+    };
+    let target: u32 = std::env::var("WGPU_MC_DUMP_FRAME")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(180);
+
+    // Read back the previous frame's copy.
+    if frame > target {
+        let pending = PENDING.lock().unwrap().take();
+        if let Some(Pending {
+            buffer,
+            width,
+            height,
+            format,
+        }) = pending
+        {
+            let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            if let Ok(view) = slice.get_mapped_range() {
+                let bpp = format.block_copy_size(None).unwrap_or(4);
+                let row_bytes = width * bpp;
+                let padded_row_bytes = row_bytes.next_multiple_of(256);
+                let mut out = Vec::with_capacity((width * height * 3) as usize + 32);
+                out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+                let bgra = matches!(
+                    format,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                );
+                for y in 0..height {
+                    let row = &view[(y * padded_row_bytes) as usize
+                        ..(y * padded_row_bytes + row_bytes) as usize];
+                    for x in 0..width {
+                        let i = (x * bpp) as usize;
+                        let (r, g, b) = if bgra {
+                            (row[i + 2], row[i + 1], row[i])
+                        } else {
+                            (row[i], row[i + 1], row[i + 2])
+                        };
+                        out.extend_from_slice(&[r, g, b]);
+                    }
+                }
+                match std::fs::write(&path, out) {
+                    Ok(()) => log::info!("wrote {path}"),
+                    Err(error) => log::warn!("failed to write {path}: {error}"),
+                }
+            }
+        }
+        return;
+    }
+
+    if frame != target {
+        return;
+    }
+
+    if let Ok(dir) = std::env::var("WGPU_MC_DUMP_TEXES") {
+        dump_all_textures(wm, &dir);
+    }
+
+    let format = texture.format();
+    let width = texture.width();
+    let height = texture.height();
+    log::info!(
+        "recording frame dump {format:?} {width}x{height} usage {:?} to {path}",
+        texture.usage()
+    );
+    if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        log::warn!("frame texture has no COPY_SRC usage; cannot dump");
+        return;
+    }
+
+    let bpp = format.block_copy_size(None).unwrap_or(4);
+    let padded_row_bytes = (width * bpp).next_multiple_of(256);
+    let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wgpu-mc frame dump"),
+        size: (padded_row_bytes * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    *PENDING.lock().unwrap() = Some(Pending {
+        buffer,
+        width,
+        height,
+        format,
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn blit_from_texture(
     wm: &WmRenderer,
+    encoder: &mut wgpu::CommandEncoder,
     texture_view: &wgpu::TextureView,
+    texture: &wgpu::Texture,
     surface_texture: &SurfaceTexture,
 ) {
     let (blitter, sampler) = BLITTER.get().unwrap();
 
-    let mut encoder = wm
-        .gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let frame = log_render_counters();
+    capture_step(&wm.gpu.device, frame);
+
+    maybe_dump_texture(wm, encoder, texture, frame);
 
     let surface_view = surface_texture
         .texture
         .create_view(&wgpu::TextureViewDescriptor {
             label: None,
-            format: Some(wgpu::TextureFormat::Bgra8Unorm),
+            format: Some(surface_texture.texture.format()),
             dimension: Some(wgpu::TextureViewDimension::D2),
             usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
             aspect: Default::default(),
@@ -857,9 +1571,9 @@ pub extern "C" fn blit_from_texture(
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);
 
+    // The caller owns this encoder and submits it once the whole frame is
+    // recorded; submitting here would blit before the frame's draws run.
     drop(pass);
-
-    wm.gpu.queue.submit([encoder.finish()]);
 }
 
 #[unsafe(no_mangle)]
@@ -872,6 +1586,22 @@ pub extern "C" fn create_buffer_init(
 ) -> Box<wgpu::Buffer> {
     let label = unsafe { CStr::from_ptr(label) };
     let data = unsafe { std::slice::from_raw_parts(data, size as _) };
+
+    if std::env::var_os("WGPU_MC_VERTEX_LOG").is_some() && usage & 32 != 0 {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
+            let floats: Vec<f32> = data
+                .chunks_exact(4)
+                .take(16)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            log::info!(
+                "vertex buffer init label={:?} size={size} head={floats:?}",
+                label.to_str()
+            );
+        }
+    }
 
     let diff = data.len().next_multiple_of(16) - data.len();
 
@@ -920,6 +1650,15 @@ pub extern "C" fn create_texture(
     let format = rp::texture_format(format_id);
 
     let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
+    {
+        let mut registry = texture_registry().lock();
+        if registry.len() < 4096 {
+            registry.push((name.to_string(), mips, format, None));
+        }
+    }
+    if std::env::var_os("WGPU_MC_TEX_LOG").is_some() {
+        log::info!("create_texture {name} {format:?} {width}x{height} layers={depth_or_layers} mips={mips} usage={usage}");
+    }
     let texture = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some(name),
         size: wgpu::Extent3d {
@@ -934,6 +1673,12 @@ pub extern "C" fn create_texture(
         usage: wgpu_usage_flags,
         view_formats: &[],
     });
+
+    if let Some(entry) = texture_registry().lock().last_mut() {
+        if entry.3.is_none() {
+            entry.3 = Some(texture.clone());
+        }
+    }
 
     Box::new(texture)
 }
@@ -955,6 +1700,15 @@ pub extern "C" fn max_texture_size(wm: &WmRenderer) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn min_uniform_offset_alignment(wm: &WmRenderer) -> u32 {
     wm.gpu.device.limits().min_uniform_buffer_offset_alignment
+}
+
+/// Whether the engine terrain pipeline compiled (used to guard the F6 toggle).
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_terrain_available() -> bool {
+    crate::RENDER_GRAPH
+        .get()
+        .map(|graph| graph.lock().has_pipeline("terrain"))
+        .unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
@@ -980,7 +1734,13 @@ pub extern "C" fn set_scene_camera_pos(scene: *mut std::ffi::c_void, x: i32, z: 
         return;
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
-    scene.camera_section_pos = glam::ivec2(x, z);
+    let pos = glam::ivec2(x, z);
+    if scene.camera_section_pos != pos {
+        scene.camera_section_pos = pos;
+        // Free buffer ranges for sections that left the view distance; without
+        // this the shared section buffer fills up after the player moves.
+        scene.section_storage.trim(pos);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -989,6 +1749,10 @@ pub extern "C" fn reload_scene_storage(scene: *mut std::ffi::c_void, width: i32)
         return;
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    log::info!(
+        "reload_scene_storage: width {width}, dropping {} sections",
+        scene.section_storage.iter().count()
+    );
     if let Some(wm) = RENDERER.get() {
         wm.mesher.clear(wm);
     }

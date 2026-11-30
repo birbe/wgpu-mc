@@ -51,6 +51,13 @@ public class WgpuSurface implements GpuSurfaceBackend {
             throw new UnsupportedOperationException("Wayland surfaces are not implemented yet");
         }
 
+        long cocoaWindow = SDLProperties.SDL_GetPointerProperty(
+                properties, SDLVideo.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0L);
+        if (cocoaWindow != 0L) {
+            WM.create_surface(device.getWm(), 0L, cocoaWindow);
+            return;
+        }
+
         throw new IllegalStateException("Unsupported SDL window platform");
     }
 
@@ -94,9 +101,16 @@ public class WgpuSurface implements GpuSurfaceBackend {
 
     @Override
     public void blitFromTexture(@NonNull CommandEncoderBackend commandEncoder, @NonNull GpuTextureView textureView) {
+        WgpuTextureView view = (WgpuTextureView) textureView;
+        if (System.getenv("WGPU_MC_PASS_LOG") != null) {
+            System.out.println("blit source texture=" + Long.toHexString(((WgpuTexture) view.texture()).texture.address())
+                    + " size=" + view.getWidth(0) + "x" + view.getHeight(0));
+        }
         WM.blit_from_texture(
                 device.getWm(),
-                ((WgpuTextureView) textureView).getNative(),
+                ((WgpuCommandEncoder) commandEncoder).getNativeCommandEncoder(),
+                view.getNative(),
+                ((WgpuTexture) view.texture()).texture,
                 Objects.requireNonNull(this.nextTexture)
         );
     }

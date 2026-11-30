@@ -41,5 +41,10 @@ cbindgen = "0.29"
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["windef", "libloaderapi", "winuser"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+
 [lib]
 crate-type = ["cdylib", "rlib"]

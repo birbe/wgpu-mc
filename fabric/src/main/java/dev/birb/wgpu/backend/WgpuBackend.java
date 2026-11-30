@@ -9,6 +9,7 @@ import dev.birb.wgpu.rust.WgpuNative;
 import org.jetbrains.annotations.Nullable;
 import org.jspecify.annotations.NonNull;
 import org.lwjgl.sdl.SDLVideo;
+import org.lwjgl.system.Platform;
 
 public class WgpuBackend implements GpuBackend {
 
@@ -42,14 +43,23 @@ public class WgpuBackend implements GpuBackend {
 
     @Override
     public long createWindow(@Nullable String title, int width, int height, long flags) {
+        long backendFlag = Platform.get() == Platform.MACOSX
+                ? SDLVideo.SDL_WINDOW_METAL
+                : SDLVideo.SDL_WINDOW_VULKAN;
         long window = SDLVideo.SDL_CreateWindow(
                 title == null ? "Minecraft" : title,
                 width,
                 height,
-                SDLVideo.SDL_WINDOW_VULKAN | flags
+                backendFlag | flags
         );
         if (window == 0L) {
             throw new IllegalStateException("SDL_CreateWindow failed: " + org.lwjgl.sdl.SDLError.SDL_GetError());
+        }
+        // Dev aid: keep the window visible during scripted runs, otherwise the
+        // Metal layer stops vending drawables when the terminal covers it.
+        if (System.getenv("WGPU_MC_ONTOP") != null) {
+            SDLVideo.SDL_SetWindowAlwaysOnTop(window, true);
+            SDLVideo.SDL_RaiseWindow(window);
         }
         return window;
     }

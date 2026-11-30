@@ -15,7 +15,9 @@ use glsl::visitor::HostMut;
 
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
 
-use crate::preprocessing::{MatrixPatcher, RemovePointSize, UniformAnnotator, shim_samplers};
+use crate::preprocessing::{
+    ForceWhite, MatrixPatcher, RemovePointSize, UniformAnnotator, shim_samplers,
+};
 
 /// Resolve `#include <minecraft:foo.glsl>` directives using Minecraft's shader
 /// include files. SPIR-V's OpSource keeps these directives even though the compiled
@@ -72,6 +74,7 @@ pub fn shim_stage(
     directives: &str,
     stage: naga::ShaderStage,
     uniform_map: &HashMap<String, (u32, u32)>,
+    pipeline_name: &str,
 ) -> Result<String, String> {
     // SPIR-V's OpSource retains `#extension` directives, which cyntax does not
     // understand. They only affect GLSL compilation, not the shimmed AST.
@@ -81,7 +84,14 @@ pub fn shim_stage(
         .collect::<Vec<_>>()
         .join("\n");
     let source = format!("{directives}\n{source_without_extensions}");
-    let preprocessed = cyntax::preprocess_str(&source, &[]);
+    let source_prefixed = source.clone();
+    // cyntax (rev 20c1b1f) lexes `*=` as `-=`, which silently turns every
+    // multiply-assign in Minecraft's shaders into a subtract (e.g.
+    // `color *= lightMapColor`). Hide it from the preprocessor and restore it
+    // afterwards until the fork is fixed upstream.
+    const MUL_ASSIGN: &str = "__WGPU_MC_MUL_ASSIGN__";
+    let protected = source.replace("*=", MUL_ASSIGN);
+    let preprocessed = cyntax::preprocess_str(&protected, &[]).replace(MUL_ASSIGN, "*=");
 
     let mut shader =
         ShaderStage::parse(preprocessed).map_err(|e| format!("GLSL parse failed: {e:?}"))?;
@@ -92,6 +102,18 @@ pub fn shim_stage(
         }
         naga::ShaderStage::Fragment => {
             shim_samplers(&mut shader, false);
+            // Diagnostic: `WGPU_MC_FORCE_WHITE=item` replaces the fragment
+            // output with solid white for matching pipelines, to separate
+            // geometry/placement bugs from color or texture sampling bugs.
+            if std::env::var("WGPU_MC_FORCE_WHITE").is_ok_and(|filter| {
+                filter == "1"
+                    || (!filter.is_empty()
+                        && pipeline_name
+                            .to_ascii_lowercase()
+                            .contains(&filter.to_ascii_lowercase()))
+            }) {
+                shader.visit_mut(&mut ForceWhite);
+            }
         }
         other_stage => {
             return Err(format!("unsupported shader stage {other_stage:?}"));
@@ -118,6 +140,32 @@ pub fn shim_stage(
 
     let mut out = String::new();
     show_translation_unit(&mut out, &shader);
+
+    if std::env::var("WGPU_MC_DUMP_SHADER").is_ok_and(|filter| {
+        filter == "1"
+            || (!filter.is_empty()
+                && pipeline_name
+                    .to_ascii_lowercase()
+                    .contains(&filter.to_ascii_lowercase()))
+    }) {
+        let stage_name = match stage {
+            naga::ShaderStage::Vertex => "vert",
+            naga::ShaderStage::Fragment => "frag",
+            _ => "other",
+        };
+        let safe: String = pipeline_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let dir = std::env::temp_dir().join("wgpu_mc_shaders");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join(format!("{safe}.{stage_name}.in.glsl")),
+            source_prefixed,
+        );
+        let _ = std::fs::write(dir.join(format!("{safe}.{stage_name}.out.glsl")), &out);
+    }
+
 
     // naga's GLSL frontend only understands layout(binding = N); the annotator
     // emits layout(set = N, binding = M) because the engine's older path used

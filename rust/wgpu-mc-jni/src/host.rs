@@ -2,11 +2,22 @@
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, ReleaseMode};
-use jni::sys::{jfloat, jint};
+use jni::sys::{jboolean, jfloat, jint};
 use jni_fn::jni_fn;
 use wgpu_mc::render::graph::ResourceBacking;
 
 use crate::{RENDER_GRAPH, RENDERER};
+
+/// Marks whether a GUI screen is open so draw logging can be scoped to the
+/// GUI pass (and its budget reset), without the native side polling Minecraft.
+#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
+pub fn setInScreen(_env: JNIEnv, _class: JClass, in_screen: jboolean) {
+    let open = in_screen != 0;
+    crate::IN_SCREEN.store(open, std::sync::atomic::Ordering::Relaxed);
+    if open {
+        crate::rp::reset_draw_log_budget();
+    }
+}
 
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
 pub fn setMatrix(mut env: JNIEnv, _class: JClass, id: jint, float_array: JFloatArray) {

@@ -25,6 +25,8 @@ import java.util.Optional;
 
 public class WgpuCommandEncoder implements CommandEncoderBackend {
 
+    private static final java.util.concurrent.atomic.AtomicInteger CLEAR_LOGGED = new java.util.concurrent.atomic.AtomicInteger();
+
     private final MemorySegment nativeCommandEncoder;
     private final WgpuDevice device;
     private final WgpuTransientMemory transientMemory;
@@ -68,6 +70,11 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void clearColorTexture(@NonNull GpuTexture colorTexture, @NonNull Vector4fc clearColor) {
+        if (System.getenv("WGPU_MC_PASS_LOG") != null && CLEAR_LOGGED.getAndIncrement() < 20) {
+            System.out.println("clear color texture="
+                    + Long.toHexString(((WgpuTexture) colorTexture).texture.address())
+                    + " color=" + clearColor.x() + "," + clearColor.y() + "," + clearColor.z() + "," + clearColor.w());
+        }
         var view = device.createTextureView(colorTexture, 0, colorTexture.getMipLevels());
         WM.clear_color_texture(
                 this.nativeCommandEncoder,
@@ -94,7 +101,7 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void clearDepthTexture(@NonNull GpuTexture depthTexture, double clearDepth) {
-        WM.clear_depth_texture(this.nativeCommandEncoder, ((WgpuTexture) depthTexture).texture);
+        WM.clear_depth_texture(this.nativeCommandEncoder, ((WgpuTexture) depthTexture).texture, (float) clearDepth);
     }
 
     @Override

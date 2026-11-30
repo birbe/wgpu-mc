@@ -2,6 +2,7 @@ package dev.birb.wgpu;
 
 import dev.birb.wgpu.backend.WgpuDevice;
 import dev.birb.wgpu.backend.WgpuRenderPass;
+import dev.birb.wm.WM;
 import net.minecraft.client.Minecraft;
 
 /**
@@ -10,6 +11,17 @@ import net.minecraft.client.Minecraft;
  */
 public final class EngineTerrain {
     private static volatile boolean enabled;
+
+    /**
+     * Section (16-block) coordinates of the camera used to build this frame's
+     * view matrix. The section offsets fed to the engine must use the same
+     * sample: {@code player.chunkPosition()} is the tick position, which can be
+     * on the other side of a chunk boundary while the interpolated render
+     * camera is not, producing a one-frame jump when crossing.
+     */
+    private static int cameraSectionX;
+    private static int cameraSectionZ;
+    private static boolean haveCameraSection;
 
     private EngineTerrain() {
     }
@@ -24,7 +36,19 @@ public final class EngineTerrain {
     }
 
     public static void toggle() {
+        if (!enabled && !WM.engine_terrain_available()) {
+            WgpuMcMod.LOGGER.warn(
+                    "engine terrain pipeline is unavailable; staying on Minecraft terrain"
+            );
+            return;
+        }
         setEnabled(!enabled);
+    }
+
+    public static void setCameraSection(int sectionX, int sectionZ) {
+        cameraSectionX = sectionX;
+        cameraSectionZ = sectionZ;
+        haveCameraSection = true;
     }
 
     public static void renderIfEnabled() {
@@ -34,9 +58,12 @@ public final class EngineTerrain {
 
         Minecraft minecraft = Minecraft.getInstance();
         WgpuDevice device = WgpuDevice.getInstance();
-        if (device != null && minecraft.player != null) {
-            var chunk = minecraft.player.chunkPosition();
-            device.updateScene(chunk.x(), chunk.z(), minecraft.options.renderDistance().get());
+        if (device != null && haveCameraSection) {
+            device.updateScene(
+                    cameraSectionX,
+                    cameraSectionZ,
+                    minecraft.options.renderDistance().get()
+            );
         }
 
         WgpuRenderPass pass = WgpuRenderPass.current();

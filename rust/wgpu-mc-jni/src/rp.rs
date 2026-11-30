@@ -184,6 +184,8 @@ pub struct RpRenderPass {
     bind_groups: Vec<Option<wgpu::BindGroup>>,
     dirty: bool,
     index_format: wgpu::IndexFormat,
+    viewport: Option<[f32; 4]>,
+    scissor: Option<[u32; 4]>,
 }
 
 fn read_bool(cursor: &mut Cursor<&[u8]>) -> bool {
@@ -202,6 +204,42 @@ fn read_bytes(cursor: &mut Cursor<&[u8]>) -> Vec<u8> {
     let mut bytes = vec![0; len];
     cursor.read_exact(&mut bytes).unwrap();
     bytes
+}
+
+/// One-shot log of a host pipeline's depth state, to confirm the depth convention
+/// of the pass the engine terrain records into (reversed-Z uses GREATER + clear 0).
+fn log_depth_state_once(name: &str, test: u32, write: bool) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::info!("host pipeline depth state: name={name} test={test} write={write}");
+    }
+}
+
+/// `WGPU_MC_NO_DEPTH=1` disables depth testing for every pipeline; any other
+/// non-empty value disables it only for pipelines whose name contains it
+/// (case-insensitive), e.g. `WGPU_MC_NO_DEPTH=item`.
+fn no_depth_for(name: &str) -> bool {
+    match std::env::var("WGPU_MC_NO_DEPTH") {
+        Ok(value) if value == "1" => true,
+        Ok(value) if !value.is_empty() => {
+            name.to_ascii_lowercase()
+                .contains(&value.to_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
+
+/// `WGPU_MC_NO_CULL=1` disables culling for every pipeline; any other non-empty
+/// value disables it only for pipelines whose name contains it.
+fn no_cull_for(name: &str) -> bool {
+    match std::env::var("WGPU_MC_NO_CULL") {
+        Ok(value) if value == "1" => true,
+        Ok(value) if !value.is_empty() => {
+            name.to_ascii_lowercase()
+                .contains(&value.to_ascii_lowercase())
+        }
+        _ => false,
+    }
 }
 
 fn map_compare(value: u32) -> wgpu::CompareFunction {
@@ -594,6 +632,8 @@ struct JsonPipelineSpec {
     depth: Option<JsonDepth>,
     polygon: u32,
     cull: bool,
+    #[serde(default)]
+    front_face: Option<String>,
     targets: Vec<Option<JsonTarget>>,
     topology: u32,
 }
@@ -874,10 +914,22 @@ fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
     for shader in shader_specs {
         let module = match shader.data {
             ShaderData::Glsl { source, directives } => {
-                let source =
+                let mut source =
                     crate::shader_shim::resolve_includes(&source, &*wm.mc.resource_provider);
+                // naga's GLSL frontend types `gl_VertexIndex`/`gl_InstanceIndex` as
+                // unsigned; mixing them with integer literals (`& 7`, `>> 3`) fails
+                // validation. `int(...)` is a no-op cast in GLSL.
+                source = source
+                    .replace("gl_VertexIndex", "int(gl_VertexIndex)")
+                    .replace("gl_InstanceIndex", "int(gl_InstanceIndex)");
                 let shimmed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::shader_shim::shim_stage(&source, &directives, shader.stage, &uniform_map)
+                    crate::shader_shim::shim_stage(
+                        &source,
+                        &directives,
+                        shader.stage,
+                        &uniform_map,
+                        &spec.name,
+                    )
                 })) {
                     Ok(Ok(shimmed)) => shimmed,
                     Ok(Err(error)) => {
@@ -1006,7 +1058,12 @@ fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
         return std::ptr::null_mut();
     };
 
-    let depth_state = spec.depth.as_ref().map(|depth| wgpu::DepthStencilState {
+    let topology = map_topology(spec.topology);
+
+    if let Some(depth) = spec.depth.as_ref() {
+        log_depth_state_once(&spec.name, depth.test, depth.write);
+    }
+    let mut depth_state = spec.depth.as_ref().map(|depth| wgpu::DepthStencilState {
         format: wgpu::TextureFormat::Depth32Float,
         depth_write_enabled: Some(depth.write),
         depth_compare: Some(map_compare(depth.test)),
@@ -1017,12 +1074,31 @@ fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
             clamp: 0.0,
         },
     });
+    if let Some(state) = depth_state.as_mut() {
+        // wgpu rejects depth bias on non-triangle primitives.
+        if !matches!(
+            topology,
+            wgpu::PrimitiveTopology::TriangleList | wgpu::PrimitiveTopology::TriangleStrip
+        ) {
+            state.bias = Default::default();
+        }
+        if no_depth_for(&spec.name) {
+            state.depth_compare = Some(wgpu::CompareFunction::Always);
+            state.depth_write_enabled = Some(false);
+        }
+    }
 
     let mut color_targets: Vec<Option<wgpu::ColorTargetState>> = Vec::new();
     for target in &spec.targets {
-        color_targets.push(target.as_ref().map(|target| wgpu::ColorTargetState {
-            format: RpFormat(target.format).texture(),
-            blend: if target.blend {
+        color_targets.push(target.as_ref().map(|target| {
+            let format = RpFormat(target.format).texture();
+            let blendable = wm
+                .gpu
+                .adapter
+                .get_texture_format_features(format)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE);
+            let blend = if target.blend && blendable {
                 Some(map_blend(
                     target.src_color,
                     target.dst_color,
@@ -1032,17 +1108,65 @@ fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
                     target.alpha_op,
                 ))
             } else {
+                if target.blend {
+                    log::warn!("{}: {format:?} is not blendable; dropping blend", spec.name);
+                }
                 None
-            },
-            write_mask: map_write_mask(target.write_mask),
+            };
+            wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: map_write_mask(target.write_mask),
+            }
         }));
     }
 
+    if std::env::var_os("WGPU_MC_PIPE_LOG").is_some() {
+        let targets: Vec<String> = color_targets
+            .iter()
+            .map(|target| match target {
+                Some(target) => format!(
+                    "{:?} write_mask={:?} blend={:?}",
+                    target.format, target.write_mask, target.blend
+                ),
+                None => "none".to_string(),
+            })
+            .collect();
+        let slots: Vec<_> = slots
+            .iter()
+            .map(|slot| {
+                slot.as_ref().map(|slot| {
+                    (
+                        slot.array_stride,
+                        slot.attributes
+                            .iter()
+                            .map(|a| (a.shader_location, a.offset, a.format))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            })
+            .collect();
+        log::info!(
+            "pipeline {}: topology={topology:?} cull={} polygon={} targets={targets:?} depth={:?} slots={slots:?} bindings={}",
+            spec.name,
+            spec.cull,
+            spec.polygon,
+            depth_state,
+            bindings.len(),
+        );
+    }
+
+    // Minecraft's GL/Vulkan-style geometry is wound the opposite way from
+    // Metal's default, so host pipelines opt into clockwise front faces.
+    let front_face = match spec.front_face.as_deref() {
+        Some("cw") => wgpu::FrontFace::Cw,
+        _ => wgpu::FrontFace::Ccw,
+    };
     let primitive = wgpu::PrimitiveState {
-        topology: map_topology(spec.topology),
+        topology,
         strip_index_format: None,
-        front_face: wgpu::FrontFace::Ccw,
-        cull_mode: if spec.cull {
+        front_face,
+        cull_mode: if spec.cull && !no_cull_for(&spec.name) {
             Some(wgpu::Face::Back)
         } else {
             None
@@ -1053,7 +1177,8 @@ fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
     };
 
     let make = |depth_stencil: Option<wgpu::DepthStencilState>| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let scope = wm.gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline =
             wm.gpu
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1076,9 +1201,14 @@ fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
                     }),
                     multiview_mask: None,
                     cache: None,
-                })
-        }))
-        .ok()
+                });
+        let error = futures::executor::block_on(scope.pop());
+        if let Some(error) = error {
+            log::warn!("pipeline {} failed validation: {error}", spec.name);
+            None
+        } else {
+            Some(pipeline)
+        }
     };
 
     let depth_compatible = depth_state.clone().unwrap_or(wgpu::DepthStencilState {
@@ -1393,7 +1523,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                         crate::shader_shim::resolve_includes(&source, &*wm.mc.resource_provider);
                     let shimmed =
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::shader_shim::shim_stage(&source, "", shader.stage, &uniform_map)
+                            crate::shader_shim::shim_stage(&source, "", shader.stage, &uniform_map, &name)
                         })) {
                             Ok(Ok(shimmed)) => shimmed,
                             Ok(Err(error)) => {
@@ -1432,7 +1562,13 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                 let source =
                     crate::shader_shim::resolve_includes(&source, &*wm.mc.resource_provider);
                 let shimmed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::shader_shim::shim_stage(&source, &directives, shader.stage, &uniform_map)
+                    crate::shader_shim::shim_stage(
+                        &source,
+                        &directives,
+                        shader.stage,
+                        &uniform_map,
+                        &name,
+                    )
                 })) {
                     Ok(Ok(shimmed)) => shimmed,
                     Ok(Err(error)) => {
@@ -1493,14 +1629,29 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         let format = RpFormat(c.read_u32::<LittleEndian>().unwrap()).texture();
         let write_mask = map_write_mask(c.read_u32::<LittleEndian>().unwrap());
         let blend = if read_bool(&mut c) {
-            Some(map_blend(
+            let blend = Some(map_blend(
                 c.read_u32::<LittleEndian>().unwrap(),
                 c.read_u32::<LittleEndian>().unwrap(),
                 c.read_u32::<LittleEndian>().unwrap(),
                 c.read_u32::<LittleEndian>().unwrap(),
                 c.read_u32::<LittleEndian>().unwrap(),
                 c.read_u32::<LittleEndian>().unwrap(),
-            ))
+            ));
+            // Metal (and some Vulkan drivers) cannot blend into float targets.
+            // The OIT accumulate pipelines still need to exist, so drop the
+            // blend state instead of failing the pipeline.
+            if wm
+                .gpu
+                .adapter
+                .get_texture_format_features(format)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+            {
+                blend
+            } else {
+                log::warn!("{name}: {format:?} is not blendable; dropping blend state");
+                None
+            }
         } else {
             None
         };
@@ -1511,6 +1662,23 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         }));
     }
     let topology = map_topology(c.read_u32::<LittleEndian>().unwrap());
+
+    let mut depth_state = depth_state;
+    if no_depth_for(&name) {
+        if let Some(state) = depth_state.as_mut() {
+            state.depth_compare = Some(wgpu::CompareFunction::Always);
+            state.depth_write_enabled = Some(false);
+        }
+    }
+    if let Some(state) = depth_state.as_mut() {
+        // wgpu rejects depth bias on non-triangle primitives.
+        if !matches!(
+            topology,
+            wgpu::PrimitiveTopology::TriangleList | wgpu::PrimitiveTopology::TriangleStrip
+        ) {
+            state.bias = Default::default();
+        }
+    }
 
     let bind_group_layouts: Vec<wgpu::BindGroupLayout> = bgl_entries
         .iter()
@@ -1548,22 +1716,46 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         return std::ptr::null_mut();
     };
 
+    if std::env::var_os("WGPU_MC_PIPE_LOG").is_some() {
+        let targets: Vec<String> = color_targets
+            .iter()
+            .map(|target| match target {
+                Some(target) => format!(
+                    "{:?} write_mask={:?} blend={:?}",
+                    target.format, target.write_mask, target.blend
+                ),
+                None => "none".to_string(),
+            })
+            .collect();
+        log::info!(
+            "pipeline {name}: topology={topology:?} cull={cull} polygon={polygon:?} targets={targets:?} depth={:?} slots={:?} bindings={}",
+            depth_state,
+            slots.iter().map(|slot| slot.as_ref().map(|slot| (slot.array_stride, slot.attributes.iter().map(|a| (a.shader_location, a.offset, a.format)).collect::<Vec<_>>()))).collect::<Vec<_>>(),
+            bindings.len(),
+        );
+    }
+
     let primitive = wgpu::PrimitiveState {
         topology,
         strip_index_format: None,
         front_face: wgpu::FrontFace::Ccw,
-        cull_mode: if cull { Some(wgpu::Face::Back) } else { None },
+        cull_mode: if cull && !no_cull_for(&name) {
+            Some(wgpu::Face::Back)
+        } else {
+            None
+        },
         unclipped_depth: false,
         polygon_mode: polygon,
         conservative: false,
     };
 
-    let make = |depth_stencil: Option<wgpu::DepthStencilState>| {
+    let make = |depth_stencil: Option<wgpu::DepthStencilState>, variant: &str| {
+        let label = format!("{name} ({variant})");
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             wm.gpu
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(&name),
+                    label: Some(&label),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: vertex_module,
@@ -1596,11 +1788,17 @@ pub unsafe extern "C" fn rp_compile_pipeline(
         stencil: Default::default(),
         bias: Default::default(),
     });
-    let with_depth = make(Some(depth_compatible));
-    let without_depth = make(None);
+    let with_depth = make(Some(depth_compatible), "depth");
+    let without_depth = make(None, "no-depth");
     if with_depth.is_none() && without_depth.is_none() {
         log::error!("failed to create any render pipeline for {name}");
         return std::ptr::null_mut();
+    }
+    if with_depth.is_none() || without_depth.is_none() {
+        log::warn!(
+            "{name}: only the {} variant compiled",
+            if with_depth.is_some() { "depth" } else { "no-depth" }
+        );
     }
 
     Box::into_raw(Box::new(RpPipeline {
@@ -1619,6 +1817,11 @@ pub unsafe extern "C" fn rp_drop_pipeline(pipeline: *mut c_void) {
         drop(unsafe { Box::from_raw(pipeline as *mut RpPipeline) });
     }
 }
+
+/// Debug counters for diagnosing "nothing renders" issues.
+pub static DRAW_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RENDER_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DRAWN_VERTICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_create_render_pass(
@@ -1712,6 +1915,8 @@ pub unsafe extern "C" fn rp_create_render_pass(
         multiview_mask: None,
     });
 
+    RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     Box::into_raw(Box::new(RpRenderPass {
         pass: pass.forget_lifetime(),
         has_depth: has_depth_attachment,
@@ -1720,6 +1925,8 @@ pub unsafe extern "C" fn rp_create_render_pass(
         bind_groups: Vec::new(),
         dirty: true,
         index_format: wgpu::IndexFormat::Uint32,
+        viewport: None,
+        scissor: None,
     })) as *mut c_void
 }
 
@@ -1733,6 +1940,14 @@ pub unsafe extern "C" fn rp_drop_render_pass(pass: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_bind_pipeline(pass: *mut c_void, pipeline: *mut c_void) {
     let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    if pipeline.is_null() {
+        // The host could not compile this pipeline; draws against it become no-ops.
+        pass.pipeline = None;
+        pass.uniforms.clear();
+        pass.bind_groups.clear();
+        pass.dirty = false;
+        return;
+    }
     let pipeline = unsafe { &*(pipeline as *const RpPipeline) };
     // The host owns the pipeline pointer and guarantees it outlives the pass.
     pass.pipeline = Some(pipeline as *const RpPipeline);
@@ -1801,6 +2016,7 @@ pub unsafe extern "C" fn rp_push_constants(pass: *mut c_void, data: *const u8, l
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp_set_viewport(pass: *mut c_void, x: f32, y: f32, w: f32, h: f32) {
     let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    pass.viewport = Some([x, y, w, h]);
     pass.pass.set_viewport(x, y, w, h, 0.0, 1.0);
 }
 
@@ -1813,6 +2029,7 @@ pub unsafe extern "C" fn rp_set_scissor(
     height: u32,
 ) {
     let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    pass.scissor = Some([x, y, width, height]);
     pass.pass.set_scissor_rect(x, y, width, height);
 }
 
@@ -1881,6 +2098,65 @@ fn default_uniform(wm: &WmRenderer, binding: &BindingKind) -> UniformValue {
     }
 }
 
+
+static DRAW_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reset the draw-log budget, e.g. when a GUI screen opens.
+pub fn reset_draw_log_budget() {
+    DRAW_LOG_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn maybe_log_draw(pass: &RpRenderPass, name: &str, vertices: u64) {
+    use std::sync::atomic::Ordering;
+    // `WGPU_MC_DRAW_LOG=1` logs the first draws; any other value is treated as
+    // a case-insensitive pipeline-name filter (e.g. `WGPU_MC_DRAW_LOG=item`).
+    let Ok(filter) = std::env::var("WGPU_MC_DRAW_LOG") else {
+        return;
+    };
+    // `item_gui` logs only GUI item draws (item pipelines with a scissor set);
+    // world item entities are drawn without a scissor.
+    if filter == "item_gui" {
+        if !name.to_ascii_lowercase().contains("item") || pass.scissor.is_none() {
+            return;
+        }
+    } else if !filter.is_empty()
+        && filter != "1"
+        && !name.to_ascii_lowercase().contains(&filter.to_ascii_lowercase())
+    {
+        return;
+    }
+    let index = DRAW_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
+    // `=1` logs the first draws in order (to inspect draw ordering); a name
+    // filter samples every 20th matching draw (to inspect steady state).
+    let sampled = filter != "1" && filter != "item_gui";
+    if sampled {
+        if index % 20 != 0 {
+            return;
+        }
+    } else if index >= 400 {
+        return;
+    }
+    {
+        // Unset uniform slots fall back to a transparent 1x1 texture / zeroed
+        // buffer at bind time, which renders nothing; surface them here.
+        let unset: Vec<u32> = pass
+            .uniforms
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value.is_none())
+            .map(|(slot, _)| slot as u32)
+            .collect();
+        log::info!(
+            "draw #{index} gui={} pipeline={name} verts={vertices} depth={} viewport={:?} scissor={:?} uniforms={} unset={unset:?}",
+            crate::IN_SCREEN.load(Ordering::Relaxed),
+            pass.has_depth,
+            pass.viewport,
+            pass.scissor,
+            pass.uniforms.len(),
+        );
+    }
+}
+
 fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
     if !pass.dirty {
         return;
@@ -1931,14 +2207,27 @@ fn ensure_bind_group(wm: &WmRenderer, pass: &mut RpRenderPass) {
                     offset,
                     size,
                 },
-            ) => entries[*set as usize].push(wgpu::BindGroupEntry {
-                binding: *binding,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer,
-                    offset: *offset,
-                    size: wgpu::BufferSize::new(*size),
-                }),
-            }),
+            ) => {
+                // Renderpearl hands us the *data* length (e.g. 28 bytes for a
+                // vec3) while the shader's uniform struct is padded (32). Bind
+                // a 16-byte-rounded size, or the rest of the buffer if that
+                // would overrun; a truncated binding is a fatal wgpu error.
+                let available = buffer.size().saturating_sub(*offset);
+                let padded = size.next_multiple_of(16);
+                let binding_size = if *size != 0 && padded <= available {
+                    wgpu::BufferSize::new(padded)
+                } else {
+                    None
+                };
+                entries[*set as usize].push(wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer,
+                        offset: *offset,
+                        size: binding_size,
+                    }),
+                })
+            }
             (
                 BindingKind::Texture { texture, sampler },
                 UniformValue::Texture { view, sampler: s },
@@ -1982,7 +2271,14 @@ pub unsafe extern "C" fn rp_draw(
     first_instance: u32,
 ) {
     let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    if pass.pipeline.is_none() {
+        return;
+    }
+    let name = unsafe { &*(*pass.pipeline.as_ref().unwrap()) }.name.clone();
+    maybe_log_draw(pass, &name, (vertex_count as u64) * (instance_count as u64));
     ensure_bind_group(wm, pass);
+    DRAW_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DRAWN_VERTICES.fetch_add((vertex_count as u64) * (instance_count as u64), std::sync::atomic::Ordering::Relaxed);
     pass.pass.draw(
         first_vertex..first_vertex + vertex_count,
         first_instance..first_instance + instance_count,
@@ -2000,7 +2296,14 @@ pub unsafe extern "C" fn rp_draw_indexed(
     first_instance: u32,
 ) {
     let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    if pass.pipeline.is_none() {
+        return;
+    }
+    let name = unsafe { &*(*pass.pipeline.as_ref().unwrap()) }.name.clone();
+    maybe_log_draw(pass, &name, (index_count as u64) * (instance_count as u64));
     ensure_bind_group(wm, pass);
+    DRAW_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DRAWN_VERTICES.fetch_add((index_count as u64) * (instance_count as u64), std::sync::atomic::Ordering::Relaxed);
     pass.pass.draw_indexed(
         first_index..first_index + index_count,
         vertex_offset,
@@ -2017,7 +2320,24 @@ pub unsafe extern "C" fn rp_draw_indexed_indirect(
     draw_count: u32,
 ) {
     let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    if pass.pipeline.is_none() {
+        return;
+    }
     ensure_bind_group(wm, pass);
+    if std::env::var_os("WGPU_MC_INDIRECT_LOG").is_some() && draw_count > 0 {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n % 20 == 0 {
+            let name = unsafe { &*(pass.pipeline.unwrap()) }.name.clone();
+            if name.to_ascii_lowercase().contains("item") {
+                let unset = pass.uniforms.iter().filter(|u| u.is_none()).count();
+                log::info!(
+                    "indirect draw #{n} pipeline={name} count={draw_count} uniforms={} unset={unset}",
+                    pass.uniforms.len()
+                );
+            }
+        }
+    }
     if draw_count == 1 {
         pass.pass.draw_indexed_indirect(buffer, offset);
     } else {
@@ -2037,6 +2357,9 @@ pub unsafe extern "C" fn rp_draw_indirect(
     draw_count: u32,
 ) {
     let pass = unsafe { &mut *(pass as *mut RpRenderPass) };
+    if pass.pipeline.is_none() {
+        return;
+    }
     ensure_bind_group(wm, pass);
     if draw_count == 1 {
         pass.pass.draw_indirect(buffer, offset);

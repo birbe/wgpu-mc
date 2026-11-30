@@ -80,16 +80,18 @@ fn recurse_model_parents(
         let parent_path: ResourcePath = ResourcePath::from(parent_path_string)
             .prepend("models/")
             .append(".json");
-        recurse_model_parents(
-            &serde_json::from_str(
-                &resource_provider
-                    .get_string(&parent_path)
-                    .expect(&parent_path.0),
-            )
-            .unwrap(),
-            resource_provider,
-            models,
-        );
+        let Some(source) = resource_provider.get_string(&parent_path) else {
+            log::warn!("missing parent model {}", parent_path.0);
+            return;
+        };
+        let parent: schemas::Model = match serde_json::from_str(&source) {
+            Ok(parent) => parent,
+            Err(error) => {
+                log::warn!("invalid parent model {}: {error}", parent_path.0);
+                return;
+            }
+        };
+        recurse_model_parents(&parent, resource_provider, models);
         models.push(parent_path);
     }
 }
@@ -107,8 +109,15 @@ fn resolve_model(
 
     let parents: Vec<schemas::Model> = parent_paths
         .iter()
-        .map(|parent_path| {
-            serde_json::from_str(&resource_provider.get_string(parent_path).unwrap()).unwrap()
+        .filter_map(|parent_path| {
+            let source = resource_provider.get_string(parent_path)?;
+            match serde_json::from_str(&source) {
+                Ok(parent) => Some(parent),
+                Err(error) => {
+                    log::warn!("invalid parent model {}: {error}", parent_path.0);
+                    None
+                }
+            }
         })
         .collect();
 
@@ -119,7 +128,10 @@ fn resolve_model(
 
         textures.iter_mut().for_each(|(_key, texture)| {
             if texture.reference().is_some() {
-                texture.0 = texture.resolve(&copy).unwrap().to_string();
+                match texture.resolve(&copy) {
+                    Some(resolved) => texture.0 = resolved.to_string(),
+                    None => log::warn!("unresolved texture reference {}", texture.0),
+                }
             }
         })
     }

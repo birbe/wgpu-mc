@@ -33,8 +33,14 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
 
     private final MemorySegment nativePipeline;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final String name;
+
+    public String getName() {
+        return name;
+    }
 
     WgpuBackendRenderPipeline(WgpuDevice device, BackendRenderPipeline.CreateInfo info) {
+        this.name = info.name();
         RenderPipelineCapture.Captured captured = RenderPipelineCapture.get(info.name());
         JsonObject root = new JsonObject();
         root.addProperty("name", info.name());
@@ -51,15 +57,27 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
             entry.addProperty("directives", directives);
 
             String source = null;
+            Object shaderId = null;
+            Throwable failure = null;
             if (captured != null) {
                 try {
-                    var shaderId = captured.pipeline().getShaders().get(shader.module().type());
+                    shaderId = captured.pipeline().getShaders().get(shader.module().type());
                     if (shaderId != null) {
-                        source = captured.source().getShader(shaderId, shader.module().type());
+                        source = captured.source().getShader(
+                                (net.minecraft.resources.Identifier) shaderId,
+                                shader.module().type());
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable throwable) {
+                    failure = throwable;
                     source = null;
                 }
+            }
+            if (source == null && System.getenv("WGPU_MC_SHADER_LOG") != null) {
+                System.out.println("no GLSL source for " + info.name()
+                        + " stage=" + shader.module().type()
+                        + " shaderId=" + shaderId
+                        + " captured=" + (captured != null)
+                        + (failure != null ? " error=" + failure : ""));
             }
             if (source != null) {
                 entry.addProperty("source", source);
@@ -143,6 +161,9 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
 
         root.addProperty("polygon", info.polygonMode().ordinal());
         root.addProperty("cull", info.cull());
+        // Host (Minecraft) geometry follows the GL/Vulkan winding, which is
+        // reversed relative to Metal's front-face default.
+        root.addProperty("front_face", "cw");
 
         JsonArray targets = new JsonArray();
         for (@Nullable ColorTargetState target : info.colorTargetStates()) {
@@ -191,9 +212,10 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
 
     @Nullable
     BackendRenderPipeline finishCompile() {
-        if (this.nativePipeline == null || this.nativePipeline.address() == 0L) {
-            return null;
-        }
+        // Keep going even when the native pipeline failed: the frontend treats a
+        // null pipeline as a fatal "required shader program missing" error and
+        // aborts the whole resource reload. A failed pipeline instead binds as a
+        // null native handle, which makes its draws no-ops.
         return this;
     }
 
@@ -211,9 +233,6 @@ public class WgpuBackendRenderPipeline implements BackendRenderPipeline {
 
     @NonNull
     MemorySegment getNativePipeline() {
-        if (isClosed()) {
-            throw new IllegalStateException("Pipeline is closed");
-        }
-        return nativePipeline;
+        return nativePipeline == null ? MemorySegment.NULL : nativePipeline;
     }
 }

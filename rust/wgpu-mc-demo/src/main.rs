@@ -222,7 +222,17 @@ fn main() {
         );
     }
 
-    let graph = RenderGraph::new(&wm, config, resources, None, None);
+    let graph = RenderGraph::new(
+        &wm,
+        config,
+        resources,
+        None,
+        None,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::CompareFunction::LessEqual,
+        wgpu::FrontFace::Ccw,
+    );
 
     let view = Mat4::look_at_rh(
         Vec3::new(28.0, 32.0, 34.0),

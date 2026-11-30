@@ -6,10 +6,12 @@
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
+use jni::sys::jboolean;
 use jni_fn::jni_fn;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use wgpu_mc::WmRenderer;
+use wgpu_mc::wgpu;
 use wgpu_mc::mc::block::BlockstateKey;
 use wgpu_mc::mc::resource::ResourcePath;
 use wgpu_mc::minecraft_assets::schemas::blockstates::multipart::StateValue;
@@ -29,6 +31,49 @@ static STATE_KEYS: Lazy<RwLock<Vec<Option<BlockstateKey>>>> = Lazy::new(|| RwLoc
 /// model generation cannot be interleaved with a resource reload.
 pub fn state_keys() -> parking_lot::RwLockReadGuard<'static, Vec<Option<BlockstateKey>>> {
     STATE_KEYS.read()
+}
+
+/// The engine's key for `minecraft:air`, resolved from the baked state table.
+///
+/// Air has no model, so it never appears in the block manager's name table;
+/// deriving it from the state map avoids a startup panic.
+pub fn air_state_key() -> Option<BlockstateKey> {
+    let global_id = AIR_GLOBAL_ID.get().copied()?;
+    state_key(global_id)
+}
+
+/// Re-bake the block registry and reload the engine shader graph after
+/// Minecraft's resources are available.
+///
+/// The initial bake runs during `create_device`, before the resource manager can
+/// resolve blockstates/models, so it is repeated here once resources are loaded
+/// (and again on every resource reload).
+#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
+pub fn reloadEngine(_env: JNIEnv, _class: JClass) -> jboolean {
+    let Some(wm) = crate::RENDERER.get() else {
+        log::warn!("reloadEngine called before the renderer was created");
+        return 0;
+    };
+
+    log::info!("re-baking block registry after resource load");
+    bake_registry(wm);
+
+    // Minecraft's main render target is RGBA8; the engine pipelines must be
+    // built against the format of the pass they record into.
+    crate::application::load_shaders(
+        wm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::CompareFunction::GreaterEqual,
+        wgpu::FrontFace::Cw,
+    );
+
+    let available = crate::RENDER_GRAPH
+        .get()
+        .map(|graph| graph.lock().has_pipeline("terrain"))
+        .unwrap_or(false);
+    log::info!("engine terrain pipeline available after reload: {available}");
+    available as jboolean
 }
 
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]

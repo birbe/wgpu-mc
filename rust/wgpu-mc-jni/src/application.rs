@@ -16,7 +16,13 @@ use wgpu_mc::render::{
     shaderpack::ShaderPackConfig,
 };
 
-pub fn load_shaders(wm: &WmRenderer) {
+pub fn load_shaders(
+    wm: &WmRenderer,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    depth_compare: wgpu::CompareFunction,
+    front_face: wgpu::FrontFace,
+) {
     let shader_pack: ShaderPackConfig =
         serde_yaml::from_str(include_str!("../graph.yaml")).unwrap();
 
@@ -41,7 +47,17 @@ pub fn load_shaders(wm: &WmRenderer) {
         ResourceBacking::Buffer(mat4_model.clone(), BufferBindingType::Uniform),
     );
 
-    let render_graph = RenderGraph::new(wm, shader_pack, render_resources, None, None);
+    let render_graph = RenderGraph::new(
+        wm,
+        shader_pack,
+        render_resources,
+        None,
+        None,
+        color_format,
+        depth_format,
+        depth_compare,
+        front_face,
+    );
 
     match RENDER_GRAPH.get() {
         None => {

@@ -131,6 +131,16 @@ pub struct RenderGraph {
     pub config: ShaderPackConfig,
     pub pipelines: LinkedHashMap<String, BoundPipeline>,
     pub resources: HashMap<String, ResourceBacking>,
+    /// Colour format of the pass the graph renders into.
+    pub color_format: wgpu::TextureFormat,
+    /// Depth format of the pass the graph renders into.
+    pub depth_format: wgpu::TextureFormat,
+    /// Front face winding of the geometry the graph renders.
+    pub front_face: wgpu::FrontFace,
+    /// Depth comparison for the pass the graph renders into. Minecraft's main
+    /// pass is reversed-Z (clear 0.0, compare GREATER_EQUAL); a conventional
+    /// pass is LESS_EQUAL against a 1.0 clear.
+    pub depth_compare: wgpu::CompareFunction,
 }
 
 impl RenderGraph {
@@ -286,7 +296,7 @@ impl RenderGraph {
                         primitive: wgpu::PrimitiveState {
                             topology: wgpu::PrimitiveTopology::TriangleList,
                             strip_index_format: None,
-                            front_face: wgpu::FrontFace::Ccw,
+                            front_face: self.front_face,
                             cull_mode: Some(wgpu::Face::Back),
                             unclipped_depth: false,
                             polygon_mode: Default::default(),
@@ -294,12 +304,14 @@ impl RenderGraph {
                         },
                         depth_stencil: pipeline_config.depth.as_ref().map(|_| {
                             wgpu::DepthStencilState {
-                                format: wgpu::TextureFormat::Depth32Float,
+                                format: self.depth_format,
                                 depth_write_enabled: Some(true),
                                 // Terrain models contain coplanar overlay faces
                                 // (e.g. grass_block_side_overlay). They must pass
-                                // the depth test after the base face writes.
-                                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                                // the depth test after the base face writes, so
+                                // compare with or-equal. The direction comes from
+                                // the target pass (reversed-Z in Minecraft).
+                                depth_compare: Some(self.depth_compare),
                                 stencil: wgpu::StencilState::default(),
                                 bias: Default::default(),
                             }
@@ -314,7 +326,7 @@ impl RenderGraph {
                                 .iter()
                                 .map(|_| {
                                     Some(wgpu::ColorTargetState {
-                                        format: wgpu::TextureFormat::Bgra8Unorm,
+                                        format: self.color_format,
                                         blend: Some(match &pipeline_config.blending[..] {
                                             "alpha_blending" => wgpu::BlendState::ALPHA_BLENDING,
                                             "premultiplied_alpha_blending" => {
@@ -362,6 +374,10 @@ impl RenderGraph {
         mut resources: HashMap<String, ResourceBacking>,
         custom_bind_groups: Option<HashMap<String, &wgpu::BindGroupLayout>>,
         custom_geometry: Option<HashMap<String, Vec<wgpu::VertexBufferLayout>>>,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        depth_compare: wgpu::CompareFunction,
+        front_face: wgpu::FrontFace,
     ) -> Self {
         for (resource_id, shorthand) in &config.resources.resources {
             match shorthand {
@@ -411,6 +427,10 @@ impl RenderGraph {
             config,
             pipelines: LinkedHashMap::new(),
             resources,
+            color_format,
+            depth_format,
+            depth_compare,
+            front_face,
         };
 
         let textures = wm
@@ -436,6 +456,11 @@ impl RenderGraph {
         graph.create_pipelines(wm, custom_bind_groups, custom_geometry);
 
         graph
+    }
+
+    /// Whether a compiled pipeline with this name is available.
+    pub fn has_pipeline(&self, name: &str) -> bool {
+        self.pipelines.contains_key(name)
     }
 
     /// Record the engine's terrain geometry into an existing host render pass.
@@ -481,6 +506,9 @@ impl RenderGraph {
         let sections = &scene.section_storage;
         let radius = sections.width() + 2;
 
+        let mut drawn_sections = 0usize;
+        let mut drawn_indices = 0u64;
+
         for (pos, section) in sections.iter() {
             let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
             if rel_pos.x.abs() > radius || rel_pos.z.abs() > radius {
@@ -497,12 +525,25 @@ impl RenderGraph {
                     ),
                 );
                 set_push_constants(pipeline_config, pass, Some(pc));
+                drawn_sections += 1;
+                drawn_indices +=
+                    (layer.index_range.end - layer.index_range.start) as u64;
                 pass.draw_indexed(
                     layer.index_range.clone(),
                     0,
                     layer.vertex_range.start..layer.vertex_range.start + 1,
                 );
             }
+        }
+
+        static TERRAIN_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let frame = TERRAIN_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if frame % 60 == 0 {
+            log::info!(
+                "engine terrain frame {frame}: sections={} width={} drawn={drawn_sections} indices={drawn_indices} cam={camera_pos:?}",
+                sections.iter().count(),
+                sections.width(),
+            );
         }
     }
 
@@ -528,7 +569,7 @@ impl RenderGraph {
                             .depth_texture
                             .create_view(&wgpu::TextureViewDescriptor {
                                 label: None,
-                                format: Some(wgpu::TextureFormat::Depth32Float),
+                                format: Some(self.depth_format),
                                 dimension: Some(wgpu::TextureViewDimension::D2),
                                 usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
                                 aspect: Default::default(),
