@@ -103,7 +103,7 @@ pub fn main_batch_grid_count(
     let mesh_count = params[0] as usize;
     let dims = [params[5] as i32, params[6] as i32, params[7] as i32];
     let origin = [params[8] as i32, params[9] as i32, params[10] as i32];
-    let gid = global_id.x as usize;
+    let gid = global_id.x as usize + params[11] as usize * BLOCK_COUNT;
     if gid >= mesh_count * BLOCK_COUNT {
         return;
     }
@@ -149,7 +149,7 @@ pub fn main_batch_grid_compact(
     let index_capacity = params[2];
     let dims = [params[5] as i32, params[6] as i32, params[7] as i32];
     let origin = [params[8] as i32, params[9] as i32, params[10] as i32];
-    let gid = global_id.x as usize;
+    let gid = global_id.x as usize + params[11] as usize * BLOCK_COUNT;
     if gid >= mesh_count * BLOCK_COUNT {
         return;
     }
@@ -232,7 +232,7 @@ pub fn main_batch(
     let index_capacity = params[2];
     let vertex_slot_words = params[3] as usize;
     let index_slot_words = params[4] as usize;
-    let gid = global_id.x as usize;
+    let gid = global_id.x as usize + params[11] as usize * BLOCK_COUNT;
     if gid >= section_count * BLOCK_COUNT {
         return;
     }

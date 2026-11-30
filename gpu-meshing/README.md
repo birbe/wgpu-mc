@@ -432,14 +432,12 @@ Compaction is now implemented for the GPU-driven grid:
 Full-height 40×40 compact result:
 
 ```
-17,131 meshed / 973 non-empty sections
-12,167,762 faces
-48,671,048 vertices
-73,006,572 indices
-output buffers ~1.07 GiB (778 MiB vertices + 292 MiB indices)
-total mesh memory 2,261.9 MiB (includes 1.3 GiB section grid)
-0 overflow, mesh 2.60 s, drawn 973/973 non-empty at max-distance 50
-frame cull+draw image pass ~24 ms at 1280x720
+17,131 meshed / 711 non-empty / 368 enclosed skipped
+9,791,354 faces (min 51, median 10,115, p95 34,714, max 91,001)
+39,165,416 vertices, 58,748,124 indices
+total mesh memory 2,062.4 MiB (includes 1.3 GiB section grid)
+0 overflow, 0 range overlaps, mesh 2.22 s, drawn 711/711 non-empty
+frame cull+draw image pass ~19 ms at 1280x720
 ```
 
 Raw NBT validation for the player-area chunk (6259,6269), section Y=0:
@@ -447,8 +445,12 @@ air at local (8,8,0) and (8,8,7), stone at (8,8,15), deepslate at
 (0,0,0), stone at (15,15,15); the decoded fastanvil/palette path matches
 the raw `data` LongArray exactly.
 
-8×8 full-height compact result: 450,700 faces, 89.0 MiB total vs 451.3 MiB
-with fixed slots, 0 overflow, 555/582 drawn.
+16×16 full-height: 2,580 processed, 509 non-empty, 57 enclosed skipped,
+1,403,400 faces (max 14,727), 317.6 MiB compact, 0 overflow; orbit draws
+509, player camera 28.
+
+The earlier 973/12.17M figure was a split-dispatch offset bug: each chunk
+restarted at section 0. Fixed by adding `params[11]` section offsets.
 
 Real textures are now wired; compaction is still pending.
 

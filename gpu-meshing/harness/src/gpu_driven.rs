@@ -15,7 +15,7 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use egui::{Color32, RichText};
 use glam::{Mat4, Vec3};
-use shared_mesh::{ModelTable, SectionInput};
+use shared_mesh::{MAX_INDICES, MAX_VERTICES, ModelTable, SectionInput};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
@@ -1040,6 +1040,14 @@ impl GpuDrivenTerrain {
     fn mesh_all_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
         let total_start = Instant::now();
         let mesh_count = self.section_count;
+        let mut params = [0u32; 16];
+        params[0] = mesh_count as u32;
+        params[5] = self.scene.grid_dims[0];
+        params[6] = self.scene.grid_dims[1];
+        params[7] = self.scene.grid_dims[2];
+        params[8] = self.scene.grid_origin[0] as u32;
+        params[9] = self.scene.grid_origin[1] as u32;
+        params[10] = self.scene.grid_origin[2] as u32;
         // Pass 1: count faces per meshed section.
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("compact count"),
@@ -1049,6 +1057,9 @@ impl GpuDrivenTerrain {
         let mut start = 0usize;
         while start < mesh_count {
             let count = (mesh_count - start).min(per_dispatch);
+            let mut cparams = params;
+            cparams[11] = start as u32;
+            queue.write_buffer(&self.params_buf, 0, bytemuck::cast_slice(&cparams));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("compact count pass"),
                 timestamp_writes: None,
@@ -1090,8 +1101,25 @@ impl GpuDrivenTerrain {
             faces[i] = u32::from_le_bytes(counts[i * 16 + 8..i * 16 + 12].try_into().unwrap());
             total_faces += faces[i] as u64;
         }
+        let mut nz: Vec<u32> = faces.iter().copied().filter(|&f| f > 0).collect();
+        nz.sort_unstable();
+        let min_f = nz.first().copied().unwrap_or(0);
+        let med_f = nz.get(nz.len() / 2).copied().unwrap_or(0);
+        let p95_f = nz
+            .get((nz.len() * 95 / 100).min(nz.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0);
+        let max_f = nz.last().copied().unwrap_or(0);
+        println!(
+            "count breakdown: processed={mesh_count}, nonempty={}, skipped_enclosed={}, min={min_f}, median={med_f}, p95={p95_f}, max={max_f}, total_faces={total_faces}",
+            nz.len(),
+            self.scene.skipped_enclosed
+        );
         let total_vertices = total_faces * 4;
         let total_indices = total_faces * 6;
+        if total_indices != total_faces * 6 {
+            return Err("index total mismatch".into());
+        }
 
         let mut offsets = vec![0u8; mesh_count * 8];
         let mut counters = vec![0u8; mesh_count * 16];
@@ -1110,16 +1138,8 @@ impl GpuDrivenTerrain {
         queue.write_buffer(&self.offsets_buf, 0, &offsets);
         queue.write_buffer(&self.counter_buf, 0, &counters);
 
-        let mut params = [0u32; 16];
-        params[0] = mesh_count as u32;
         params[1] = total_vertices as u32;
         params[2] = total_indices as u32;
-        params[5] = self.scene.grid_dims[0];
-        params[6] = self.scene.grid_dims[1];
-        params[7] = self.scene.grid_dims[2];
-        params[8] = self.scene.grid_origin[0] as u32;
-        params[9] = self.scene.grid_origin[1] as u32;
-        params[10] = self.scene.grid_origin[2] as u32;
         queue.write_buffer(&self.params_buf, 0, bytemuck::cast_slice(&params));
 
         let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1187,6 +1207,9 @@ impl GpuDrivenTerrain {
         let mut start = 0usize;
         while start < mesh_count {
             let count = (mesh_count - start).min(per_dispatch);
+            let mut cparams = params;
+            cparams[11] = start as u32;
+            queue.write_buffer(&self.params_buf, 0, bytemuck::cast_slice(&cparams));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("compact emit pass"),
                 timestamp_writes: None,
@@ -1253,6 +1276,25 @@ impl GpuDrivenTerrain {
         let mut sect_start = 0usize;
         while sect_start < self.section_count {
             let count = (self.section_count - sect_start).min(sections_per_dispatch);
+            let cparams = [
+                self.section_count as u32,
+                MAX_VERTICES as u32,
+                MAX_INDICES as u32,
+                self.vertex_slot_words,
+                self.index_slot_words,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                sect_start as u32,
+                0,
+                0,
+                0,
+                0,
+            ];
+            queue.write_buffer(&self.params_buf, 0, bytemuck::cast_slice(&cparams));
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("persistent mesh pass"),
