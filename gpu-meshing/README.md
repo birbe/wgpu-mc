@@ -27,6 +27,8 @@ world sections (0 mismatches).
 | wgpu | `30.0.2` (`spirv`, `wgsl` features) |
 | naga | `30.0.2` (`spv-in`, `wgsl-out`) |
 | fastanvil / fastnbt | `0.32.0` / `2.6.3` |
+| egui / egui-wgpu / egui-winit | `0.36.2` (default fonts) |
+| winit | `0.30.13` |
 | Edition | 2024 |
 | GPU used by the harness | Apple M5 Max, Metal, IntegratedGpu |
 | rustup | 1.29.2 |
@@ -82,6 +84,14 @@ cd /Users/river/wgpu-mc-gpumeshing/gpu-meshing
 
 # Small hand-built sample: 46 faces after interior culling.
 cargo run -p gpu-meshing-harness
+
+# Interactive demo: real window, 128 sections, 5s CPU + 5s GPU display.
+cargo run --release -p gpu-meshing-harness --bin demo -- \
+  --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld \
+  --sections 128 --cpu-seconds 5 --gpu-seconds 5
+
+# Headless smoke: render N frames offscreen to target/demo_smoke.ppm and exit.
+cargo run --release -p gpu-meshing-harness --bin demo -- --smoke 5
 
 # Real-world stress run (defaults: 20k throughput, 5k correctness, batch 32).
 cargo run --release -p gpu-meshing-harness --bin stress -- \
@@ -241,6 +251,109 @@ Methodology:
 * Peak RSS comes from `getrusage(RUSAGE_SELF)` on macOS. The reservation
   happens while parsing 442k section entries; the retained cache is only
   157 MiB.
+
+## Interactive CPU-vs-GPU demo
+
+`bin/demo` opens a real winit/macOS window (wgpu/Metal) and loops forever:
+
+1. shows **CPU Meshing** for 2 s (previous terrain stays visible),
+2. meshes 128 real terrain sections on the CPU, shows the result spinning for
+   `--cpu-seconds` (default 5 s) and displays CPU stats,
+3. shows **GPU Meshing** for 2 s,
+4. meshes the same inputs through the rust-gpu SPIR-V `main_batch` kernel
+   (SPIR-V → naga → WGSL → Metal), reads back the vertices, shows the result
+   spinning for `--gpu-seconds` (default 5 s) and displays GPU stats,
+5. loops back while keeping the previous CPU and GPU numbers side by side.
+
+The HUD is drawn with egui-wgpu/egui-winit and shows, in large text: phase
+label, phase timer, last mesh time, and CPU/GPU columns with section count,
+face count, total milliseconds, sections/s, and Mfaces/s. Terrain is a simple
+position+colour wgpu pipeline with depth testing and an orbiting camera; no
+textures are used. `Esc` or closing the window exits.
+
+Terrain selection: the loader scans the overworld region files near chunk
+`(0,0)`, picks each nearby chunk's highest solid section plus the section below
+for depth, and takes the closest `--sections` (default 128) sections. Geometry
+is normalized to fit a ~4-unit box. Block colours are derived from sprite
+layer + tint + light/AO/normal shading; the mapping is synthetic as in the
+stress harness.
+
+### Demo commands
+
+```sh
+cd /Users/river/wgpu-mc-gpumeshing/gpu-meshing
+
+# Windowed, interactive.
+cargo run --release -p gpu-meshing-harness --bin demo -- \
+  --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld \
+  --sections 128 --cpu-seconds 5 --gpu-seconds 5
+
+# Headless-ish verification: no window, N offscreen frames, then exit.
+cargo run --release -p gpu-meshing-harness --bin demo -- --smoke 5
+```
+
+`--smoke N` renders N frames into an offscreen 1280x720 texture, runs the same
+terrain pipeline and egui HUD, reads the pixels back, writes
+`target/demo_smoke.ppm`, requires non-background terrain pixels and bright text
+pixels, then exits. It does not create a window, so it is safe for CI/agents.
+The smoke path warms up both meshers before timing.
+
+### Demo results (this machine, one run)
+
+Headless smoke, default 128 sections / 152,172 faces:
+
+```
+CPU: 128 sections, 152172 faces, 608688 vertices, 31.56 ms
+     -> 4055 sections/s, 4.8 Mfaces/s
+GPU: 128 sections, 152172 faces, 608688 vertices, 21.40 ms
+     -> 5980 sections/s, 7.1 Mfaces/s
+smoke render: 5 frames, 414282 non-background px, 5045 bright/text px
+SMOKE PASS
+```
+
+Windowed run (`--cpu-seconds 2 --gpu-seconds 2`, killed after ~9 s):
+
+```
+CPU: 128 sections, 153230 faces, 612920 vertices, 23.94 ms -> 5347 sections/s
+GPU: 128 sections, 153230 faces, 612920 vertices, 34.44 ms -> 3716 sections/s
+```
+
+### Windowed burst verification
+
+The real window was launched three times for 20 s each, killed, then left idle
+for 3 s between bursts:
+
+```sh
+./target/release/demo --cpu-seconds 5 --gpu-seconds 5
+```
+
+Twenty seconds covers one complete cycle: 2 s CPU label + 5 s CPU result +
+2 s GPU label + 5 s GPU result, plus load/startup and the start of the next
+cycle. All three bursts logged `demo window ready: 2560x1440` on
+`Apple M5 Max (Metal)` and stayed alive until killed; no panics or errors, and
+no processes/windows were left behind. Measured logs (128 sections each):
+
+| Burst | CPU mesh | GPU mesh | Faces |
+| --- | --- | --- | --- |
+| 1 | 27.24 ms (4,699 sections/s) | 33.25 ms (3,850 sections/s) | 154,244 |
+| 2 | 40.98 ms (3,124 sections/s) | 43.80 ms (2,922 sections/s) | 152,448 |
+| 3 | 46.05 ms (2,779 sections/s) | 38.67 ms (3,310 sections/s) | 153,048 |
+
+The HUD text rendering was verified in the pixel-checked smoke image
+(`target/demo_smoke.ppm`, 5,045 bright text pixels); the windowed logs confirm
+the same CPU/GPU stats values were produced while the window was live. In the
+windowed runs the GPU is not faster than the CPU because each GPU phase
+synchronously reads back all vertices (about 45 MiB) and competes with the
+display; the warm headless smoke run measured 31.56 ms CPU vs 21.40 ms GPU for
+128 sections.
+
+The windowed GPU number includes the synchronous readback of all per-section
+vertices and the display frame competing for the GPU; it is slower than the
+headless smoke run and the stress kernel timestamps. CPU/GPU demo timings vary
+noticeably run-to-run. The window was created on the built-in display and the
+state machine reached the GPU phase; the process was then killed, leaving no
+window running. The offscreen smoke image is the visual evidence used for
+verification (`target/demo_smoke.ppm`).
 
 ## Small hand-built harness
 

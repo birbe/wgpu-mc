@@ -262,6 +262,9 @@ pub struct LoadOptions {
     pub region_filter: Option<Vec<String>>,
     pub max_regions: Option<usize>,
     pub target_sections: usize,
+    /// Keep only sections whose chunk is within `chunk_radius` of this center.
+    pub center_chunk: Option<(i32, i32)>,
+    pub chunk_radius: i32,
 }
 
 pub struct LoadedWorld {
@@ -477,6 +480,13 @@ pub fn load_world(opts: &LoadOptions) -> Result<LoadedWorld, String> {
                     }
                     if solid_blocks == 0 {
                         continue;
+                    }
+                    if let Some((cx, cz)) = opts.center_chunk {
+                        if (chunk.x_pos - cx).abs() > opts.chunk_radius
+                            || (chunk.z_pos - cz).abs() > opts.chunk_radius
+                        {
+                            continue;
+                        }
                     }
                     solid_candidates += 1;
                     let source = SectionSource {

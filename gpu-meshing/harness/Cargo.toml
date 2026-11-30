@@ -15,6 +15,12 @@ fastanvil = { version = "0.32", default-features = false }
 fastnbt = "2"
 serde = { version = "1", features = ["derive"] }
 libc = "0.2"
+egui = { version = "0.36.2", features = ["default_fonts"] }
+egui-wgpu = "0.36.2"
+egui-winit = "0.36.2"
+winit = "0.30.13"
+glam = "0.29"
+bytemuck = { version = "1", features = ["derive"] }
 
 [build-dependencies]
 spirv-builder = { version = "0.11.0" }
@@ -22,3 +28,7 @@ spirv-builder = { version = "0.11.0" }
 [[bin]]
 name = "stress"
 path = "src/stress_bin.rs"
+
+[[bin]]
+name = "demo"
+path = "src/demo_bin.rs"

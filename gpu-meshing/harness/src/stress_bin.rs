@@ -188,6 +188,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         region_filter: opts.regions.clone(),
         max_regions: opts.max_regions,
         target_sections,
+        center_chunk: None,
+        chunk_radius: 0,
     })?;
     let load_elapsed = load_start.elapsed();
     println!(
