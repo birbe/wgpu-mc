@@ -735,7 +735,9 @@ pub fn pack_vertex_words(
         | ((flags | (normal_code << 3)) << 24);
     let w1 = (uv[0] & 0xffff) | ((uv[1] & 0xffff) << 16);
     let w2 = (sprite_layer & 0xffff) | ((light & 0xff) << 16) | ((ao & 0xff) << 24);
-    let w3 = color & 0x00ff_ffff;
+    // The tint is 0x00RRGGBB; the shader reads the four bytes as RGBA, so
+    // store it byte-swapped (little-endian byte 0 must be red).
+    let w3 = ((color & 0xff) << 16) | (color & 0x00ff_00) | ((color >> 16) & 0xff);
 
     [w0, w1, w2, w3]
 }
