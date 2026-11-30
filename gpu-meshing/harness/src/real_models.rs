@@ -212,6 +212,16 @@ pub struct Sprite {
     pub layer: u16,
     pub width: u16,
     pub height: u16,
+    pub animated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpriteInfo {
+    pub path: String,
+    pub layer: u16,
+    pub width: u16,
+    pub height: u16,
+    pub animated: bool,
 }
 
 #[derive(Default)]
@@ -235,10 +245,13 @@ impl SpriteMap {
             self.missing += 1;
             return None;
         }
+        // Vertical strips are animated texture atlases; use frame 0 for UVs.
+        let animated = h > w && h % w == 0;
         let sprite = Sprite {
             layer: self.next,
             width: w,
-            height: h,
+            height: if animated { w } else { h },
+            animated,
         };
         self.next += 1;
         self.map.insert(path.0.clone(), sprite);
@@ -630,6 +643,7 @@ pub struct RealModelStats {
     pub models: usize,
     pub faces: usize,
     pub sprites: usize,
+    pub sprite_info: Vec<SpriteInfo>,
     pub missing_textures: usize,
     pub clamped_vertices: usize,
     pub table_bytes: usize,
@@ -730,6 +744,22 @@ pub fn build_real_model_table(
             models: model_count_out,
             faces: face_count,
             sprites: manager.sprites.map.len(),
+            sprite_info: {
+                let mut info: Vec<SpriteInfo> = manager
+                    .sprites
+                    .map
+                    .iter()
+                    .map(|(path, s)| SpriteInfo {
+                        path: path.clone(),
+                        layer: s.layer,
+                        width: s.width,
+                        height: s.height,
+                        animated: s.animated,
+                    })
+                    .collect();
+                info.sort_by_key(|s| s.layer);
+                info
+            },
             missing_textures: manager.sprites.missing,
             clamped_vertices,
             table_bytes,

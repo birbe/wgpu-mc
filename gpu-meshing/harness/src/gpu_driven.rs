@@ -197,6 +197,8 @@ struct Meta {
 
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var<storage, read> section_data: array<Meta>;
+@group(0) @binding(2) var terrain_texture: texture_2d_array<f32>;
+@group(0) @binding(3) var terrain_sampler: sampler;
 
 struct VsIn {
     @location(0) pos_flags: vec4<u32>,
@@ -206,7 +208,10 @@ struct VsIn {
 };
 struct VsOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) color: vec3<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) layer: u32,
+    @location(2) tint: vec3<f32>,
+    @location(3) shade: f32,
 };
 
 fn layer_color(layer: u32) -> vec3<f32> {
@@ -252,23 +257,33 @@ fn vs_main(in: VsIn, @builtin(instance_index) section_id: u32) -> VsOut {
     let pos = (world - scene.center.xyz) * scene.params.x;
 
     let tint = vec3<f32>(f32(in.color.x), f32(in.color.y), f32(in.color.z)) / 255.0;
-    var color = layer_color(layer) * tint;
     let sky = f32(light >> 4u) / 15.0;
     let block = f32(light & 15u) / 15.0;
     let light_factor = 0.35 + 0.65 * max(sky, block);
     let ao_factor = 0.45 + 0.55 * (min(f32(ao), 3.0) / 3.0);
     let brightness = clamp(light_factor * ao_factor * normal_shade(normal_code), 0.02, 1.0);
-    color = color * brightness;
 
     var out: VsOut;
     out.position = scene.view_proj * vec4<f32>(pos, 1.0);
-    out.color = color;
+    let layer_size = max(scene.params.w, 1.0);
+    out.uv = vec2<f32>(f32(in.uv.x), f32(in.uv.y)) / layer_size;
+    out.layer = layer;
+    out.tint = tint;
+    out.shade = brightness;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
+    let tex = textureSampleLevel(
+        terrain_texture,
+        terrain_sampler,
+        in.uv,
+        i32(in.layer),
+        0.0,
+    );
+    if (tex.a < 0.5) { discard; }
+    return vec4<f32>(tex.rgb * in.tint * in.shade, 1.0);
 }
 "#;
 
@@ -279,6 +294,8 @@ pub struct GpuDrivenTerrain {
     pub mesh_ms: f64,
     pub stats: GpuStats,
     pub mesh_memory_bytes: u64,
+    pub texture_memory_bytes: u64,
+    pub texture_size: u32,
     pub mesh_faces: u64,
     pub mesh_vertices: u64,
     pub mesh_nonempty: usize,
@@ -305,6 +322,8 @@ pub struct GpuDrivenTerrain {
     render_pipeline: wgpu::RenderPipeline,
     render_bind: wgpu::BindGroup,
 
+    texture: wgpu::Texture,
+    texture_sampler: wgpu::Sampler,
     query_set: Option<wgpu::QuerySet>,
     timestamp_resolve: Option<wgpu::Buffer>,
     timestamp_staging: Option<wgpu::Buffer>,
@@ -415,6 +434,9 @@ impl GpuDrivenTerrain {
         if grid_mode {
             mesh_entries.push(storage_entry(6, true));
         }
+        let (texture, texture_view, texture_sampler, texture_memory_bytes) =
+            create_texture_array(device, queue, &scene.sprite_textures, scene.texture_size)?;
+        let texture_size = scene.texture_size;
         let mesh_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh layout"),
             entries: &mesh_entries,
@@ -453,6 +475,22 @@ impl GpuDrivenTerrain {
                     count: None,
                 },
                 storage_entry_vertex(1, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -785,6 +823,14 @@ impl GpuDrivenTerrain {
                     binding: 1,
                     resource: meta_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&texture_sampler),
+                },
             ],
         });
 
@@ -815,11 +861,16 @@ impl GpuDrivenTerrain {
         let table_bytes = scene.table.gpu_bytes();
         queue.write_buffer(&table_buf, 0, &table_bytes);
         scene.grid_sections = Vec::new();
+        scene.sprite_textures = Vec::new();
         let terrain = Self {
             scene,
             slot_faces,
             mesh_ms: 0.0,
             stats: GpuStats::default(),
+            texture_memory_bytes,
+            texture_size,
+            texture,
+            texture_sampler,
             mesh_faces: 0,
             mesh_vertices: 0,
             mesh_nonempty: 0,
@@ -1001,7 +1052,7 @@ impl GpuDrivenTerrain {
                 self.scene.scale,
                 max_distance,
                 self.section_count as f32,
-                0.0,
+                self.texture_size as f32,
             ],
             slots: [
                 self.slot_faces as u32 * 6,
@@ -1181,6 +1232,14 @@ impl GpuDrivenTerrain {
 // Scene loading
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+pub struct SpriteTexture {
+    pub layer: u16,
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+}
+
 pub struct SceneData {
     pub world_name: String,
     pub data_versions: Vec<i32>,
@@ -1196,6 +1255,11 @@ pub struct SceneData {
     pub grid_dims: [u32; 3],
     pub grid_origin: [i32; 3],
     pub mesh_indices: Vec<u32>,
+    pub sprite_textures: Vec<SpriteTexture>,
+    pub texture_size: u32,
+    pub texture_animated: usize,
+    pub texture_oversized: usize,
+    pub texture_missing: usize,
     pub grid_missing_columns: usize,
     pub total_columns: usize,
     pub loaded_sections: usize,
@@ -1219,7 +1283,6 @@ pub fn load_scene(
         .ok_or_else(|| format!("no region directories under {}", world.display()))?;
     println!("region dir {} ({} files)", region_dir.display(), files);
     let center = center_chunk.unwrap_or((0, 0));
-    let center_chunk_pos = center;
     let radius: i32 = if grid > 0 { (grid as i32 / 2) + 2 } else { 12 };
     let mut stems = Vec::new();
     let region_min_x = (center.0 - radius).div_euclid(32);
@@ -1305,6 +1368,66 @@ pub fn load_scene(
     println!(
         "model table GPU mirror: {:.1} KiB (fixed stride)",
         real_stats.gpu_table_bytes as f64 / 1024.0
+    );
+
+    const MAX_TEXTURE_LAYER: u32 = 256;
+    let mut sprite_textures = Vec::new();
+    let mut texture_animated = 0usize;
+    let mut texture_oversized = 0usize;
+    let mut texture_missing = 0usize;
+    for info in &real_stats.sprite_info {
+        let Some((ns, path)) = info.path.split_once(':') else {
+            texture_missing += 1;
+            continue;
+        };
+        let png_key = format!("{ns}:textures/{path}.png");
+        let Some(bytes) = assets.get(&png_key) else {
+            texture_missing += 1;
+            continue;
+        };
+        let Ok(image) = image::load_from_memory(bytes) else {
+            texture_missing += 1;
+            continue;
+        };
+        let mut rgba = image.to_rgba8();
+        if info.animated {
+            texture_animated += 1;
+            let w = info.width as u32;
+            rgba = image::imageops::crop_imm(&rgba, 0, 0, w, w).to_image();
+        }
+        let (mut w, mut h) = rgba.dimensions();
+        if w > MAX_TEXTURE_LAYER || h > MAX_TEXTURE_LAYER {
+            texture_oversized += 1;
+            let scale = (MAX_TEXTURE_LAYER as f32 / w.max(h) as f32).min(1.0);
+            let nw = ((w as f32 * scale) as u32).max(1);
+            let nh = ((h as f32 * scale) as u32).max(1);
+            rgba = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Nearest);
+            w = nw;
+            h = nh;
+        }
+        sprite_textures.push(SpriteTexture {
+            layer: info.layer,
+            width: w as u16,
+            height: h as u16,
+            rgba: rgba.into_raw(),
+        });
+    }
+    let texture_size = sprite_textures
+        .iter()
+        .map(|s| s.width.max(s.height) as u32)
+        .max()
+        .unwrap_or(1)
+        .max(1)
+        .next_power_of_two();
+    println!(
+        "textures: {} sprites, {texture_size}x{texture_size} x {} layers = {:.1} MiB, animated={}, oversized(downscaled)={}, missing={}",
+        sprite_textures.len(),
+        sprite_textures.len(),
+        (texture_size as f64 * texture_size as f64 * 4.0 * sprite_textures.len() as f64)
+            / (1024.0 * 1024.0),
+        texture_animated,
+        texture_oversized,
+        texture_missing
     );
 
     let sy_min = y_min.div_euclid(16);
@@ -1393,6 +1516,11 @@ pub fn load_scene(
         grid_dims,
         grid_origin,
         mesh_indices,
+        sprite_textures,
+        texture_size,
+        texture_animated,
+        texture_oversized,
+        texture_missing,
         grid_missing_columns: missing_columns,
         total_columns: if grid > 0 {
             grid * grid
@@ -2239,7 +2367,6 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
         mapped_at_creation: false,
     });
 
-    let mut angle = 0.0f32;
     let (eye, target, near, far, cull_distance) = if opts.player_camera {
         let p = terrain.scene.player_eye;
         let t = terrain.scene.player_target;
@@ -2401,7 +2528,6 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
         for id in &textures_delta.free {
             egui_renderer.free_texture(id);
         }
-        angle += 0.09;
     }
 
     let slice = readback.slice(..);
@@ -2611,6 +2737,89 @@ fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer, len: usize) -> Vec<
     drop(data);
     buffer.unmap();
     out
+}
+
+fn create_texture_array(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sprites: &[SpriteTexture],
+    size: u32,
+) -> Result<(wgpu::Texture, wgpu::TextureView, wgpu::Sampler, u64), String> {
+    let size = size.max(1);
+    let layers = sprites.len().max(1) as u32;
+    let mut data = vec![0u8; size as usize * size as usize * 4 * layers as usize];
+    if sprites.is_empty() {
+        for px in data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    for sprite in sprites {
+        let layer = sprite.layer as usize;
+        if layer >= layers as usize {
+            continue;
+        }
+        let w = sprite.width as usize;
+        let h = sprite.height as usize;
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let base = layer * (size as usize * size as usize * 4);
+        for y in 0..h.min(size as usize) {
+            let src = y * w * 4;
+            let dst = base + y * size as usize * 4;
+            let row = w.min(size as usize) * 4;
+            data[dst..dst + row].copy_from_slice(&sprite.rgba[src..src + row]);
+        }
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("terrain sprite array"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size * 4),
+            rows_per_image: Some(size),
+        },
+        wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: layers,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("terrain sprite array view"),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("terrain sprite sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+    Ok((texture, view, sampler, data.len() as u64))
 }
 
 fn create_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
