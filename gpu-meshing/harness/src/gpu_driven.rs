@@ -6,7 +6,7 @@
 //! second only for the HUD; it is never used to decide draws.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +18,10 @@ use glam::{Mat4, Vec3};
 use shared_mesh::{MAX_INDICES, MAX_VERTICES, ModelTable, SectionInput};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::dpi::PhysicalPosition;
+use winit::event::{
+    ElementState, KeyEvent, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -48,6 +51,92 @@ pub struct Options {
     pub orbit_zoom: f32,
     pub player_camera: bool,
     pub smoke: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlyInput {
+    pub forward: f32,
+    pub strafe: f32,
+    pub up: f32,
+}
+
+/// Free-fly camera in the same scene-normalised space as the orbit camera.
+#[derive(Clone, Copy, Debug)]
+pub struct FlyCamera {
+    pub position: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub speed: f32,
+    pub velocity: Vec3,
+}
+
+impl FlyCamera {
+    pub const MIN_SPEED: f32 = 0.1;
+    pub const MAX_SPEED: f32 = 200.0;
+    pub const DEFAULT_SPEED: f32 = 12.0;
+    pub const LOOK_SENSITIVITY: f32 = 0.0025;
+
+    pub fn from_view(eye: Vec3, target: Vec3, speed: f32) -> Self {
+        let forward = (target - eye).normalize_or_zero();
+        let forward = if forward.length_squared() > 0.0 {
+            forward
+        } else {
+            Vec3::NEG_Z
+        };
+        let yaw = forward.x.atan2(forward.z);
+        let pitch = forward.y.clamp(-1.0, 1.0).asin();
+        Self {
+            position: eye,
+            yaw,
+            pitch,
+            speed: speed.clamp(Self::MIN_SPEED, Self::MAX_SPEED),
+            velocity: Vec3::ZERO,
+        }
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        Vec3::new(
+            self.yaw.sin() * cp,
+            self.pitch.sin(),
+            self.yaw.cos() * cp,
+        )
+    }
+
+    pub fn right(&self) -> Vec3 {
+        let right = Vec3::Y.cross(self.forward());
+        right.normalize_or_zero()
+    }
+
+    pub fn look(&mut self, dx: f32, dy: f32) {
+        self.yaw += dx * Self::LOOK_SENSITIVITY;
+        self.pitch = (self.pitch - dy * Self::LOOK_SENSITIVITY)
+            .clamp(-89f32.to_radians(), 89f32.to_radians());
+    }
+
+    /// Multiplicative wheel step: one notch up/down is 20% faster/slower.
+    pub fn scroll_speed(&mut self, notches: f32) {
+        self.speed = (self.speed * 1.2f32.powf(notches))
+            .clamp(Self::MIN_SPEED, Self::MAX_SPEED);
+    }
+
+    /// Frame-rate-independent movement with exponential acceleration/damping.
+    pub fn step(&mut self, dt: f32, input: FlyInput) {
+        let dt = dt.clamp(0.0, 0.1);
+        if dt <= 0.0 {
+            return;
+        }
+        let mut wish = self.forward() * input.forward.clamp(-1.0, 1.0)
+            + self.right() * input.strafe.clamp(-1.0, 1.0)
+            + Vec3::Y * input.up.clamp(-1.0, 1.0);
+        if wish.length_squared() > 0.0 {
+            wish = wish.normalize();
+        }
+        let target = wish * self.speed;
+        let accel = if wish.length_squared() > 0.0 { 10.0 } else { 8.0 };
+        self.velocity += (target - self.velocity) * (1.0 - (-accel * dt).exp());
+        self.position += self.velocity * dt;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2395,6 +2484,7 @@ struct Hud {
     have_stats: bool,
     camera: &'static str,
     zoom: f32,
+    fly_speed: f32,
     fps: Option<f32>,
 }
 
@@ -2506,11 +2596,15 @@ fn draw_hud(ui: &mut egui::Ui, hud: &Hud) {
                         .size(23.0)
                         .color(Color32::from_gray(215)),
                     );
+                    let camera_line = if hud.camera == "fly" {
+                        format!("camera: fly | fly speed {:.1} u/s", hud.fly_speed)
+                    } else {
+                        format!("camera: orbit | zoom {:.1}", hud.zoom)
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "camera: {} | zoom {:.1} | {}",
-                            hud.camera,
-                            hud.zoom,
+                            "{} | {}",
+                            camera_line,
                             hud.fps.map(|f| format!("{f:.0} fps")).unwrap_or_default()
                         ))
                         .size(20.0)
@@ -2554,11 +2648,32 @@ struct WindowState {
     occluded_printed: bool,
     orbit_zoom: f32,
     zoom_target: f32,
-    player_camera: bool,
+    fly_enabled: bool,
+    fly: FlyCamera,
+    keys: HashSet<KeyCode>,
+    mouse_look: bool,
+    last_cursor: Option<PhysicalPosition<f64>>,
     fps: f32,
 }
 
 impl WindowState {
+    /// Current orbit eye/target, matching the orbit branch in `render`.
+    fn current_orbit_view(&self) -> (Vec3, Vec3) {
+        let yaw = (self.opts.orbit_yaw + self.angle).to_radians();
+        let pitch = self.opts.orbit_pitch.to_radians();
+        let target = if self.orbit_zoom <= 0.01 {
+            Vec3::ZERO
+        } else {
+            Vec3::new(0.0, self.terrain.scene.surface_y * 0.8, 0.0)
+        };
+        let dir = Vec3::new(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        );
+        (target + dir * self.orbit_zoom, target)
+    }
+
     fn resize(&mut self, w: u32, h: u32) {
         if w == 0 || h == 0 {
             return;
@@ -2582,15 +2697,25 @@ impl WindowState {
             self.fps = self.fps * 0.9 + (1.0 / dt) * 0.1;
         }
         self.orbit_zoom += (self.zoom_target - self.orbit_zoom) * (dt * 12.0).min(1.0);
-        let (eye, target, near, far, cull_distance) = if self.player_camera {
-            let p = self.terrain.scene.player_eye;
-            let t = self.terrain.scene.player_target;
+        if self.fly_enabled {
+            let key = |c| self.keys.contains(&c);
+            let input = FlyInput {
+                forward: (key(KeyCode::KeyW) as i32 - key(KeyCode::KeyS) as i32) as f32,
+                strafe: (key(KeyCode::KeyD) as i32 - key(KeyCode::KeyA) as i32) as f32,
+                up: (key(KeyCode::Space) as i32
+                    - (key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight)) as i32)
+                    as f32,
+            };
+            self.fly.step(dt, input);
+        }
+        let (eye, target, near, far, cull_distance) = if self.fly_enabled {
+            let forward = self.fly.forward();
             (
-                Vec3::from_array(p),
-                Vec3::from_array(t),
-                0.002,
-                4.0 * core::f32::consts::SQRT_2 * 1.5,
-                12.0,
+                self.fly.position,
+                self.fly.position + forward,
+                0.001,
+                100.0,
+                self.opts.max_distance,
             )
         } else {
             let yaw = (self.opts.orbit_yaw + self.angle).to_radians();
@@ -2632,12 +2757,9 @@ impl WindowState {
             memory_mib: self.terrain.mesh_memory_mib(),
             draw_mode: self.terrain.draw_mode,
             have_stats: self.terrain.stats.valid,
-            camera: if self.player_camera {
-                "player"
-            } else {
-                "orbit"
-            },
+            camera: if self.fly_enabled { "fly" } else { "orbit" },
             zoom: self.orbit_zoom,
+            fly_speed: self.fly.speed,
             fps: Some(self.fps),
         };
         let full = self.egui_ctx.run_ui(raw, |ui| draw_hud(ui, &hud));
@@ -2800,20 +2922,58 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
-                w.player_camera = !w.player_camera;
-                println!(
-                    "camera mode: {} (player pos y={:.3}, grid scale={:.5})",
-                    if w.player_camera { "player" } else { "orbit" },
-                    w.terrain.scene.player_eye[1],
-                    w.terrain.scene.scale
-                );
+                w.fly_enabled = !w.fly_enabled;
+                if w.fly_enabled {
+                    let (eye, target) = w.current_orbit_view();
+                    let speed = if w.fly.speed <= 0.0 {
+                        FlyCamera::DEFAULT_SPEED
+                    } else {
+                        w.fly.speed
+                    };
+                    w.fly = FlyCamera::from_view(eye, target, speed);
+                    w.last_cursor = None;
+                    println!("camera mode: fly (speed {:.1} u/s)", w.fly.speed);
+                } else {
+                    println!("camera mode: orbit");
+                }
             }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state,
+                        ..
+                    },
+                ..
+            } => match state {
+                ElementState::Pressed => {
+                    w.keys.insert(code);
+                }
+                ElementState::Released => {
+                    w.keys.remove(&code);
+                }
+            },
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                w.zoom_target = (w.zoom_target - dy * 0.8).clamp(0.0001, 30.0);
+                if w.fly_enabled {
+                    w.fly.scroll_speed(dy);
+                } else {
+                    w.zoom_target = (w.zoom_target - dy * 0.8).clamp(0.0001, 30.0);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(last) = w.last_cursor {
+                    if w.fly_enabled {
+                        w.fly.look(
+                            (position.x - last.x) as f32,
+                            (position.y - last.y) as f32,
+                        );
+                    }
+                }
+                w.last_cursor = Some(position);
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = w.render() {
@@ -2918,6 +3078,12 @@ fn init_window(
     );
     let initial_player_camera = opts.player_camera;
     let initial_zoom = opts.orbit_zoom;
+    let orbit_target = Vec3::new(0.0, terrain.scene.surface_y * 0.8, 0.0);
+    let oy = opts.orbit_yaw.to_radians();
+    let op = opts.orbit_pitch.to_radians();
+    let odir = Vec3::new(oy.sin() * op.cos(), op.sin(), oy.cos() * op.cos());
+    let orbit_eye = orbit_target + odir * initial_zoom;
+    let initial_fly = FlyCamera::from_view(orbit_eye, orbit_target, FlyCamera::DEFAULT_SPEED);
     Ok(WindowState {
         window,
         surface,
@@ -2936,7 +3102,11 @@ fn init_window(
         occluded_printed: false,
         orbit_zoom: initial_zoom,
         zoom_target: initial_zoom,
-        player_camera: initial_player_camera,
+        fly_enabled: initial_player_camera,
+        fly: initial_fly,
+        keys: HashSet::new(),
+        mouse_look: false,
+        last_cursor: None,
         fps: 0.0,
     })
 }
@@ -3308,6 +3478,7 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
             memory_mib: terrain.mesh_memory_mib(),
             draw_mode: terrain.draw_mode,
             have_stats: terrain.stats.valid,
+            fly_speed: FlyCamera::DEFAULT_SPEED,
             camera: if opts.player_camera {
                 "player"
             } else {
