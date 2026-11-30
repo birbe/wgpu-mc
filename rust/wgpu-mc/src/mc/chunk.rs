@@ -110,7 +110,7 @@ impl SectionStorage {
             self.storage.remove(pos);
         });
     }
-    pub fn replace(&mut self, pos: IVec3, baked_layers: &[BakedLayer]) -> Section {
+    pub fn replace(&mut self, pos: IVec3, baked_layers: &[BakedLayer]) -> Option<Section> {
         let sizes = baked_layers
             .iter()
             .map(|layer| LayerSizes {
@@ -121,7 +121,10 @@ impl SectionStorage {
         self.replace_sizes(pos, &sizes)
     }
 
-    pub fn replace_sizes(&mut self, pos: IVec3, sizes: &[LayerSizes]) -> Section {
+    /// Install a section. Returns `None` when the shared buffer cannot satisfy
+    /// the allocation; the section is then dropped (its ranges were freed) and
+    /// the caller must not draw it.
+    pub fn replace_sizes(&mut self, pos: IVec3, sizes: &[LayerSizes]) -> Option<Section> {
         if let Some(previous_section) = self.storage.get(&pos) {
             for layer in &previous_section.layers {
                 if let Some(l) = layer.as_ref() {
@@ -130,32 +133,54 @@ impl SectionStorage {
                 }
             }
         }
-        let section = Section {
-            layers: sizes
-                .iter()
-                .map(|layer| {
-                    if layer.index_bytes != 0 {
-                        Some(SectionRanges {
-                            vertex_range: self
-                                .allocator
-                                .allocate_range(layer.vertex_bytes / 4)
-                                .unwrap(),
-                            index_range: self
-                                .allocator
-                                .allocate_range(layer.index_bytes / 4)
-                                .unwrap(),
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-        };
+
+        let mut layers: Vec<Option<SectionRanges>> = Vec::with_capacity(sizes.len());
+        for layer in sizes {
+            if layer.index_bytes == 0 {
+                layers.push(None);
+                continue;
+            }
+            let Ok(vertex_range) = self.allocator.allocate_range(layer.vertex_bytes / 4) else {
+                self.rollback_layers(&layers);
+                self.storage.remove(&pos);
+                log_section_buffer_full(pos);
+                return None;
+            };
+            let Ok(index_range) = self.allocator.allocate_range(layer.index_bytes / 4) else {
+                self.allocator.free_range(vertex_range);
+                self.rollback_layers(&layers);
+                self.storage.remove(&pos);
+                log_section_buffer_full(pos);
+                return None;
+            };
+            layers.push(Some(SectionRanges {
+                vertex_range,
+                index_range,
+            }));
+        }
+
+        let section = Section { layers };
         self.storage.insert(pos, section.clone());
-        section
+        Some(section)
+    }
+
+    fn rollback_layers(&mut self, layers: &[Option<SectionRanges>]) {
+        for layer in layers.iter().flatten() {
+            self.allocator.free_range(layer.vertex_range.clone());
+            self.allocator.free_range(layer.index_range.clone());
+        }
     }
     pub fn iter(&self) -> std::collections::hash_map::Iter<'_, IVec3, Section> {
         self.storage.iter()
+    }
+}
+
+fn log_section_buffer_full(pos: IVec3) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DROPS: AtomicU64 = AtomicU64::new(0);
+    let count = DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count == 1 || count % 500 == 0 {
+        log::warn!("section buffer full; {count} sections dropped so far (latest {pos:?})");
     }
 }
 

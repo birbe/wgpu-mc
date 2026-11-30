@@ -26,6 +26,9 @@ static RENDERER: OnceCell<wgpu_mc::WmRenderer> = OnceCell::new();
 static BLITTER: OnceCell<(wgpu::RenderPipeline, wgpu::Sampler)> = OnceCell::new();
 static CLEAR_COLOR_PIPELINE: OnceCell<wgpu::RenderPipeline> = OnceCell::new();
 
+/// Whether a GUI screen is open (scopes native draw logging only).
+pub static IN_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub static RENDER_GRAPH: OnceCell<Mutex<RenderGraph>> = OnceCell::new();
 
 pub static CLASSLOADER: OnceCell<WeakRef> = OnceCell::new();

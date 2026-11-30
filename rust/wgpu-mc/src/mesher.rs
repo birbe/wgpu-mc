@@ -141,7 +141,9 @@ impl Mesher {
                 continue;
             }
             state.latest.remove(&mesh.pos);
-            let section = scene.section_storage.replace_sizes(mesh.pos, &mesh.layers);
+            let Some(section) = scene.section_storage.replace_sizes(mesh.pos, &mesh.layers) else {
+                continue;
+            };
             match mesh.geometry {
                 MeshGeometry::Cpu(layers) => {
                     for (layer, ranges) in layers.iter().zip(&section.layers) {

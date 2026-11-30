@@ -4,6 +4,8 @@
 //! key). Rust bakes the block models once and keeps the global-id -> engine-key table
 //! so section meshing never has to call back into Java per state.
 
+use std::sync::OnceLock;
+
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jboolean;
@@ -26,6 +28,7 @@ struct BulkState {
 
 static BULK_STATES: Lazy<RwLock<Vec<BulkState>>> = Lazy::new(|| RwLock::new(Vec::new()));
 static STATE_KEYS: Lazy<RwLock<Vec<Option<BlockstateKey>>>> = Lazy::new(|| RwLock::new(Vec::new()));
+static AIR_GLOBAL_ID: OnceLock<u32> = OnceLock::new();
 
 /// Keep this guard while capturing a section so its state IDs and the renderer
 /// model generation cannot be interleaved with a resource reload.
@@ -37,6 +40,15 @@ pub fn state_keys() -> parking_lot::RwLockReadGuard<'static, Vec<Option<Blocksta
 ///
 /// Air has no model, so it never appears in the block manager's name table;
 /// deriving it from the state map avoids a startup panic.
+/// Engine key for a global block-state id.
+pub fn state_key(global_id: u32) -> Option<BlockstateKey> {
+    STATE_KEYS
+        .read()
+        .get(global_id as usize)
+        .copied()
+        .flatten()
+}
+
 pub fn air_state_key() -> Option<BlockstateKey> {
     let global_id = AIR_GLOBAL_ID.get().copied()?;
     state_key(global_id)
@@ -92,6 +104,9 @@ pub fn registerBlockStates(mut env: JNIEnv, _class: JClass, payload: JString) {
         let Ok(global_id) = id.parse::<u32>() else {
             continue;
         };
+        if block_name == "minecraft:air" {
+            let _ = AIR_GLOBAL_ID.set(global_id);
+        }
         states.push(BulkState {
             global_id,
             block_name: block_name.to_string(),

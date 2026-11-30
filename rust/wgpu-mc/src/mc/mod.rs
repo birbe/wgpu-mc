@@ -180,12 +180,29 @@ impl Multipart {
             }
         });
 
-        let mesh = ModelMesh::bake(
+        let mesh = match ModelMesh::bake(
             apply_variants.into_iter().flatten(),
             resource_provider,
             block_textures,
-        )
-        .unwrap();
+        ) {
+            Ok(mesh) => mesh,
+            Err(error) => {
+                // A malformed multipart model must not abort section meshing
+                // (and panicking across the JNI boundary aborts the JVM).
+                log::warn!("failed to bake multipart block model: {error:?}");
+                ModelMesh {
+                    north: Vec::new(),
+                    south: Vec::new(),
+                    west: Vec::new(),
+                    east: Vec::new(),
+                    up: Vec::new(),
+                    down: Vec::new(),
+                    any: Vec::new(),
+                    cull: 0,
+                    layer: crate::mc::chunk::RenderLayer::Solid,
+                }
+            }
+        };
 
         Arc::new(mesh)
     }
@@ -244,7 +261,10 @@ impl Scene {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
-        let buffer_size = 100000000u64;
+        // Sections within a 16-chunk view distance can exceed 100 MB once
+        // meshes are dense; `SectionStorage::trim` frees far sections and this
+        // headroom covers the transient overlap while moving.
+        let buffer_size = 512_000_000u64;
         Self {
             section_storage: SectionStorage::new((buffer_size / 4) as u32),
             camera_section_pos: ivec2(0, 0),
