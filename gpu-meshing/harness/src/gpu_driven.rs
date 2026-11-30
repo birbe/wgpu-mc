@@ -1048,11 +1048,13 @@ impl GpuDrivenTerrain {
         params[8] = self.scene.grid_origin[0] as u32;
         params[9] = self.scene.grid_origin[1] as u32;
         params[10] = self.scene.grid_origin[2] as u32;
-        // Pass 1: count faces per meshed section.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("compact count"),
+        // Pass 1: count faces per meshed section. Each chunk is submitted
+        // separately because params[11] must be captured with that dispatch.
+        let mut clear_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("compact count clear"),
         });
-        encoder.clear_buffer(&self.counter_buf, 0, Some((mesh_count * 16) as u64));
+        clear_enc.clear_buffer(&self.counter_buf, 0, Some((mesh_count * 16) as u64));
+        queue.submit(Some(clear_enc.finish()));
         let per_dispatch = ((65535u64 * 64) / shared_mesh::BLOCK_COUNT as u64).max(1) as usize;
         let mut start = 0usize;
         while start < mesh_count {
@@ -1060,7 +1062,10 @@ impl GpuDrivenTerrain {
             let mut cparams = params;
             cparams[11] = start as u32;
             queue.write_buffer(&self.params_buf, 0, bytemuck::cast_slice(&cparams));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("compact count chunk"),
+            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("compact count pass"),
                 timestamp_writes: None,
             });
@@ -1071,9 +1076,10 @@ impl GpuDrivenTerrain {
                 1,
                 1,
             );
+            drop(pass);
+            queue.submit(Some(enc.finish()));
             start += count;
         }
-        queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
         let count_staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1110,6 +1116,23 @@ impl GpuDrivenTerrain {
             .copied()
             .unwrap_or(0);
         let max_f = nz.last().copied().unwrap_or(0);
+        let max_i = faces
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, f)| *f)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        if let Some(src) = self.scene.sections.get(max_i) {
+            println!(
+                "count max section: mesh_i={max_i} origin=({}, {}, {}) solid_blocks={} palette_len={} faces={}",
+                src.chunk_x,
+                src.chunk_z,
+                src.section_y,
+                src.solid_blocks,
+                src.palette.len(),
+                max_f
+            );
+        }
         println!(
             "count breakdown: processed={mesh_count}, nonempty={}, skipped_enclosed={}, min={min_f}, median={med_f}, p95={p95_f}, max={max_f}, total_faces={total_faces}",
             nz.len(),
@@ -1200,17 +1223,17 @@ impl GpuDrivenTerrain {
         self.index_buf = index_buf;
         self.mesh_bind = mesh_bind;
 
-        // Pass 2: emit into the compact ranges.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("compact emit"),
-        });
+        // Pass 2: emit into the compact ranges, one submission per chunk.
         let mut start = 0usize;
         while start < mesh_count {
             let count = (mesh_count - start).min(per_dispatch);
             let mut cparams = params;
             cparams[11] = start as u32;
             queue.write_buffer(&self.params_buf, 0, bytemuck::cast_slice(&cparams));
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("compact emit chunk"),
+            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("compact emit pass"),
                 timestamp_writes: None,
             });
@@ -1221,9 +1244,10 @@ impl GpuDrivenTerrain {
                 1,
                 1,
             );
+            drop(pass);
+            queue.submit(Some(enc.finish()));
             start += count;
         }
-        queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         self.mesh_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         self.total_vertices = total_vertices as u32;
@@ -1847,8 +1871,8 @@ pub fn load_scene(
     // Player framing: the highest terrain near the centre, with a modest
     // eye height, looking down into the scene. The exact centre is often
     // ocean/air in this world, so this is the robust fallback.
-    let player_eye = [0.0, (max[1] + 1.6 - center[1]) * scale, 0.0];
-    let player_target = [0.0, player_eye[1] - 1.8, -3.0];
+    let player_eye = [0.0, (max[1] + 1.6 - center[1]) * scale, 2.0];
+    let player_target = [0.0, player_eye[1] - 1.35, 0.0];
     let player_surface_y = (max[1] - center[1]) * scale;
     let selected_count = sections.len();
     Ok(SceneData {
