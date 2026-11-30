@@ -1722,6 +1722,25 @@ pub fn load_scene(
         .iter()
         .map(|&i| loaded.sections[i].clone())
         .collect();
+    let mut hist = vec![0u64; loaded.registry.states.len() + 1];
+    for src in &sections {
+        for &local in &src.indices {
+            if let Some(&state) = src.palette.get(local as usize) {
+                hist[state as usize] += 1;
+            }
+        }
+    }
+    let mut hs: Vec<(u64, &str)> = hist
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, &c)| (c, loaded.registry.states[i - 1].name.as_str()))
+        .collect();
+    hs.sort_unstable_by_key(|&(c, _)| std::cmp::Reverse(c));
+    println!("block histogram (top 20):");
+    for (c, name) in hs.iter().take(20) {
+        println!("  {name}: {c}");
+    }
     let (table, real_stats) = build_real_model_table(assets, &loaded.registry)?;
     println!(
         "real models: assets={} blockstates={} variants={} multipart_cases={}",
