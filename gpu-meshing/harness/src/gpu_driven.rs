@@ -2147,6 +2147,12 @@ pub fn load_scene(
         real_stats.clamped_vertices,
         real_stats.table_bytes as f64 / 1024.0
     );
+    if real_stats.skipped_rotated > 0 {
+        println!(
+            "real models: {} non-axis-aligned (rotated) faces skipped",
+            real_stats.skipped_rotated
+        );
+    }
     println!(
         "model table GPU mirror: {:.1} KiB (fixed stride)",
         real_stats.gpu_table_bytes as f64 / 1024.0
@@ -3214,7 +3220,7 @@ fn print_grass_tint(terrain: &GpuDrivenTerrain) {
     for face in &terrain.scene.table.faces
         [model.face_start as usize..(model.face_start + model.face_count) as usize]
     {
-        let color = if face.tint_index >= 0 {
+        let color = if face.tint_index() >= 0 {
             terrain
                 .scene
                 .sections
@@ -3226,9 +3232,9 @@ fn print_grass_tint(terrain: &GpuDrivenTerrain) {
         let rgb = [color & 0xff, (color >> 8) & 0xff, (color >> 16) & 0xff];
         println!(
             "  face dir={} layer={} tint_index={} packed_color=#{:06x} rgb_srgb=({},{},{})",
-            face.normal_code,
-            face.sprite_layer,
-            face.tint_index,
+            face.normal_code(),
+            face.sprite_layer(),
+            face.tint_index(),
             color & 0xffffff,
             rgb[0],
             rgb[1],

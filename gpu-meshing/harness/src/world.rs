@@ -588,7 +588,7 @@ pub fn build_model_table(registry: &StateRegistry) -> Result<ModelTable, String>
         for dir in 0..6u32 {
             let mut face = full_cube_face(dir, (variant % 8) as u32, NO_TINT);
             if tinted {
-                face.tint_index = 1;
+                face = face.with_tint_index(1);
             }
             faces.push(face);
         }

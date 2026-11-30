@@ -186,30 +186,226 @@ impl SectionInput {
 /// * `normal_code`: index into [`NORMAL_CODES`] (spirv side stores the code).
 /// * `tint_index`: `-1` = untinted, otherwise use the section tint colour.
 /// * `cull_face`: 0..=5 = cull against that neighbour, 6 = `any` (never cull).
+/// Manually packed 16-byte face record (two little-endian u64 words).
+///
+/// word0: A xyz (5 each), B xyz (5 each), u0/v0/u1/v1 (8 each), rotation (2).
+/// word1: sprite layer (12), tint+1 (3, 0 = untinted), cull (3), normal (3),
+///        four corner lights (8 each), four corner AO (2 each), skip-AO (1).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct GpuFace {
-    pub positions: [i32; 12],
-    pub uv: [u32; 8],
-    pub normal_code: u32,
-    pub tint_index: i32,
-    pub sprite_layer: u32,
-    pub cull_face: u32,
+    pub w0: u32,
+    pub w1: u32,
+    pub w2: u32,
+    pub w3: u32,
 }
 
 impl GpuFace {
+    pub const SIZE: usize = 16;
+
     pub const fn empty() -> Self {
-        Self {
-            positions: [0; 12],
-            uv: [0; 8],
-            normal_code: 0,
-            tint_index: NO_TINT,
-            sprite_layer: 0,
-            cull_face: ANY_FACE,
+        Self { w0: 0, w1: 0, w2: 0, w3: 0 }
+    }
+
+    /// Packs an axis-aligned rectangular face. Returns `None` for rotated /
+    /// non-axis-aligned faces (the caller counts those).
+    ///
+    /// w0: tangent a.u/a.v (5+5), tangent b.u/b.v (5+5), fixed coord (5),
+    ///     axis (2), normal (3), uv start (2).
+    /// w1: uv rect u0/v0/u1/v1 (8 each).
+    /// w2: sprite (12), tint+1 (3), cull (3), skip-ao (1), uv dir (1),
+    ///     four corner AO (2 each).
+    /// w3: four corner lights (8 each).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack(
+        positions: [i32; 12],
+        uv: [u32; 8],
+        normal_code: u32,
+        tint_index: i32,
+        sprite_layer: u32,
+        cull_face: u32,
+        light: [u8; 4],
+        ao: [u8; 4],
+        skip_ao: bool,
+    ) -> Option<Self> {
+        let mut axis = None;
+        for a in 0..3 {
+            if positions[a] == positions[3 + a]
+                && positions[a] == positions[6 + a]
+                && positions[a] == positions[9 + a]
+            {
+                axis = Some(a);
+                break;
+            }
         }
+        let axis = axis?;
+        let fixed = positions[axis].clamp(0, 16) as u32;
+        let t0 = (axis + 1) % 3;
+        let t1 = (axis + 2) % 3;
+
+        let mut amin = [16i32; 2];
+        let mut amax = [0i32; 2];
+        for v in 0..4 {
+            for k in 0..2 {
+                let t = if k == 0 { t0 } else { t1 };
+                let c = positions[v * 3 + t].clamp(0, 16);
+                amin[k] = amin[k].min(c);
+                amax[k] = amax[k].max(c);
+            }
+        }
+
+        // Canonical corner order: 0=(min,min) 1=(min,max) 2=(max,max) 3=(max,min).
+        let canon = |p0: i32, p1: i32| -> usize {
+            match (p0 == amax[0], p1 == amax[1]) {
+                (false, false) => 0,
+                (false, true) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            }
+        };
+        let mut uv_c = [[0u32; 2]; 4];
+        for v in 0..4 {
+            let i = canon(
+                positions[v * 3 + t0].clamp(0, 16),
+                positions[v * 3 + t1].clamp(0, 16),
+            );
+            uv_c[i] = [uv[v * 2].min(255), uv[v * 2 + 1].min(255)];
+        }
+
+        let mut u0 = 255u32;
+        let mut v0 = 255u32;
+        let mut u1 = 0u32;
+        let mut v1 = 0u32;
+        for c in uv_c {
+            u0 = u0.min(c[0]);
+            v0 = v0.min(c[1]);
+            u1 = u1.max(c[0]);
+            v1 = v1.max(c[1]);
+        }
+        let rect = |u: u32, v: u32| -> u32 {
+            let iu = if u0 == u1 || u == u0 { 0 } else { 1 };
+            let iv = if v0 == v1 || v == v0 { 0 } else { 1 };
+            iu | (iv << 1)
+        };
+        let start = rect(uv_c[0][0], uv_c[0][1]);
+        let dir = if rect(uv_c[1][0], uv_c[1][1]) == ((start + 1) & 3) { 1 } else { 3 };
+
+        let tint = if tint_index < 0 {
+            0
+        } else {
+            ((tint_index as u32) + 1).min(7)
+        };
+
+        let w0 = (amin[0] as u32)
+            | ((amin[1] as u32) << 5)
+            | ((amax[0] as u32) << 10)
+            | ((amax[1] as u32) << 15)
+            | (fixed << 20)
+            | ((axis as u32) << 25)
+            | ((normal_code & 7) << 27)
+            | (start << 30);
+        let w1 = u0 | (v0 << 8) | (u1 << 16) | (v1 << 24);
+        let mut w2 = (sprite_layer & 0xfff)
+            | ((tint & 7) << 12)
+            | (((cull_face as u32) & 7) << 15)
+            | ((skip_ao as u32) << 18)
+            | (dir << 19);
+        for i in 0..4 {
+            w2 |= ((ao[i] as u32) & 3) << (20 + i * 2);
+        }
+        let w3 = (light[0] as u32)
+            | ((light[1] as u32) << 8)
+            | ((light[2] as u32) << 16)
+            | ((light[3] as u32) << 24);
+        Some(Self { w0, w1, w2, w3 })
+    }
+
+    pub fn positions(self) -> [[i32; 3]; 4] {
+        let axis = ((self.w0 >> 25) & 3) as usize;
+        let fixed = ((self.w0 >> 20) & 0x1f) as i32;
+        let t0 = (axis + 1) % 3;
+        let t1 = (axis + 2) % 3;
+        let a0 = (self.w0 & 0x1f) as i32;
+        let a1 = ((self.w0 >> 5) & 0x1f) as i32;
+        let b0 = ((self.w0 >> 10) & 0x1f) as i32;
+        let b1 = ((self.w0 >> 15) & 0x1f) as i32;
+        let tangent = [[a0, a1], [a0, b1], [b0, b1], [b0, a1]];
+        let mut out = [[0i32; 3]; 4];
+        for i in 0..4 {
+            let t = tangent[i];
+            out[i][axis] = fixed;
+            out[i][t0] = t[0];
+            out[i][t1] = t[1];
+        }
+        out
+    }
+
+    pub fn uvs(self) -> [[u32; 2]; 4] {
+        let u0 = self.w1 & 0xff;
+        let v0 = (self.w1 >> 8) & 0xff;
+        let u1 = (self.w1 >> 16) & 0xff;
+        let v1 = (self.w1 >> 24) & 0xff;
+        let start = (self.w0 >> 30) & 3;
+        let dir = if ((self.w2 >> 19) & 1) == 1 { 1 } else { 3 };
+        let mut out = [[0u32; 2]; 4];
+        for i in 0..4 {
+            let r = (start + dir * i as u32) & 3;
+            out[i] = [if r & 1 == 1 { u1 } else { u0 }, if r & 2 == 2 { v1 } else { v0 }];
+        }
+        out
+    }
+
+    pub fn sprite_layer(self) -> u32 {
+        self.w2 & 0xfff
+    }
+
+    pub fn tint_index(self) -> i32 {
+        let tint = ((self.w2 >> 12) & 7) as i32;
+        if tint == 0 { NO_TINT } else { tint - 1 }
+    }
+
+    pub fn with_tint_index(mut self, tint_index: i32) -> Self {
+        let tint = if tint_index < 0 {
+            0
+        } else {
+            ((tint_index as u32) + 1).min(7)
+        };
+        self.w2 = (self.w2 & !(7 << 12)) | (tint << 12);
+        self
+    }
+
+    pub fn cull_face(self) -> u32 {
+        (self.w2 >> 15) & 7
+    }
+
+    pub fn normal_code(self) -> u32 {
+        (self.w0 >> 27) & 7
+    }
+
+    pub fn skip_ao(self) -> bool {
+        (self.w2 >> 18) & 1 == 1
+    }
+
+    pub fn light(self, corner: usize) -> u8 {
+        ((self.w3 >> (corner * 8)) & 0xff) as u8
+    }
+
+    pub fn ao(self, corner: usize) -> u8 {
+        ((self.w2 >> (20 + corner * 2)) & 3) as u8
+    }
+
+    pub fn with_light_ao(mut self, light: [u8; 4], ao: [u8; 4]) -> Self {
+        self.w3 = (light[0] as u32)
+            | ((light[1] as u32) << 8)
+            | ((light[2] as u32) << 16)
+            | ((light[3] as u32) << 24);
+        self.w2 &= !(0xffu32 << 20);
+        for i in 0..4 {
+            self.w2 |= ((ao[i] as u32) & 3) << (20 + i * 2);
+        }
+        self
     }
 }
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GpuModel {
@@ -605,7 +801,7 @@ pub fn mesh_block<S: MeshSink>(
         let face = table.faces[(model.face_start + f) as usize];
         f += 1;
 
-        let dir = face.cull_face;
+        let dir = face.cull_face();
         if dir < DIR_COUNT as u32 && neighbour_culls(neighborhood, table, pos, dir) {
             continue;
         }
@@ -624,27 +820,27 @@ pub fn mesh_block<S: MeshSink>(
         let normal_code = if dir < DIR_COUNT as u32 {
             NORMAL_CODES[dir as usize]
         } else {
-            3 // Up, matching the CPU `any` branch's placeholder direction.
+            face.normal_code()
         };
-        let color = if face.tint_index != NO_TINT {
+        let color = if face.tint_index() != NO_TINT {
             section.tint_color
         } else {
             0xffff_ffff
         };
+        let positions = face.positions();
+        let uvs = face.uvs();
+        let sprite_layer = face.sprite_layer();
+        let skip_ao = face.skip_ao();
 
         let mut v = 0;
         while v < 4 {
-            let lp = [
-                face.positions[v * 3],
-                face.positions[v * 3 + 1],
-                face.positions[v * 3 + 2],
-            ];
-            let uv = [face.uv[v * 2], face.uv[v * 2 + 1]];
+            let lp = positions[v];
+            let uv = uvs[v];
 
-            let (light, ao) = if dir < DIR_COUNT as u32 {
+            let (light, ao) = if dir < DIR_COUNT as u32 && !skip_ao {
                 light_and_ao(neighborhood, pos, lp, dir_vec)
             } else {
-                // CPU `model_mesh.any` branch: no AO, light sampled at block.
+                // Cross/cutout planes use flat light at the block and full AO.
                 (neighborhood.light(pos) & 0xff, 3)
             };
 
@@ -653,7 +849,7 @@ pub fn mesh_block<S: MeshSink>(
                 lp,
                 normal_code,
                 uv,
-                face.sprite_layer,
+                sprite_layer,
                 light,
                 ao,
                 color,
@@ -775,14 +971,18 @@ pub const CUBE_FACE_POSITIONS: [[i32; 12]; DIR_COUNT] = [
 pub const CUBE_FACE_UV: [[u32; 8]; DIR_COUNT] = [[0, 0, 0, 16, 16, 16, 16, 0]; DIR_COUNT];
 
 pub fn full_cube_face(dir: u32, sprite_layer: u32, tint_index: i32) -> GpuFace {
-    GpuFace {
-        positions: CUBE_FACE_POSITIONS[dir as usize],
-        uv: CUBE_FACE_UV[dir as usize],
-        normal_code: NORMAL_CODES[dir as usize],
+    GpuFace::pack(
+        CUBE_FACE_POSITIONS[dir as usize],
+        CUBE_FACE_UV[dir as usize],
+        NORMAL_CODES[dir as usize],
         tint_index,
         sprite_layer,
-        cull_face: dir,
-    }
+        dir,
+        [0; 4],
+        [3; 4],
+        false,
+    )
+    .expect("cube faces are axis-aligned")
 }
 
 /// Small synthetic table used by the hand-built sample harness: stone, dirt,
@@ -800,7 +1000,7 @@ pub fn sample_table() -> ModelTable {
         for dir in 0..6u32 {
             let mut face = full_cube_face(dir, sprite, NO_TINT);
             if tinted_top && dir == 3 {
-                face.tint_index = 1;
+                face = face.with_tint_index(1);
             }
             faces.push(face);
         }
@@ -918,5 +1118,48 @@ mod tests {
         assert_eq!(n.light([-1, 0, 0]), 0xf0);
         a.light[block_index(15, 0, 0)] = 0xab;
         let _ = a;
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    #[test]
+    fn packed_face_roundtrip() {
+        let positions = CUBE_FACE_POSITIONS[3];
+        let uv = CUBE_FACE_UV[3];
+        let light = [0x01, 0xf0, 0x12, 0xff];
+        let ao = [0, 1, 2, 3];
+        let f = GpuFace::pack(positions, uv, NORMAL_CODES[3], 0, 123, 3, light, ao, false).unwrap();
+        assert_eq!(f.sprite_layer(), 123);
+        assert_eq!(f.tint_index(), 0);
+        assert_eq!(f.cull_face(), 3);
+        assert_eq!(f.normal_code(), NORMAL_CODES[3]);
+        assert!(!f.skip_ao());
+        assert_eq!(f.light(1), 0xf0);
+        assert_eq!(f.light(3), 0xff);
+        assert_eq!(f.ao(2), 2);
+
+        let mut got: Vec<[i32; 3]> = f.positions().to_vec();
+        let mut want: Vec<[i32; 3]> = (0..4)
+            .map(|i| [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]])
+            .collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+
+        let mut got_uv: Vec<[u32; 2]> = f.uvs().to_vec();
+        let mut want_uv: Vec<[u32; 2]> = (0..4).map(|i| [uv[i * 2], uv[i * 2 + 1]]).collect();
+        got_uv.sort();
+        want_uv.sort();
+        assert_eq!(got_uv, want_uv);
+    }
+
+    #[test]
+    fn rotated_face_rejected() {
+        // A non-axis-aligned quad (no coordinate is constant).
+        let p = [0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16];
+        assert!(GpuFace::pack(p, CUBE_FACE_UV[3], 0, -1, 0, 3, [0; 4], [3; 4], false).is_none());
     }
 }

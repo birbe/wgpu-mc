@@ -213,6 +213,7 @@ pub struct Sprite {
     pub width: u16,
     pub height: u16,
     pub animated: bool,
+    pub has_alpha: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +223,7 @@ pub struct SpriteInfo {
     pub width: u16,
     pub height: u16,
     pub animated: bool,
+    pub has_alpha: bool,
 }
 
 #[derive(Default)]
@@ -240,7 +242,18 @@ impl SpriteMap {
         if let Some(s) = self.get(path) {
             return Some(s);
         }
-        let (w, h) = png_dimensions(bytes).unwrap_or((16, 16));
+        let (w, h, has_alpha) = match image::load_from_memory(bytes) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let has_alpha = rgba.pixels().any(|p| p.0[3] < 255);
+                (w as u16, h as u16, has_alpha)
+            }
+            Err(_) => {
+                let (w, h) = png_dimensions(bytes).unwrap_or((16, 16));
+                (w, h, false)
+            }
+        };
         if self.next == u16::MAX {
             self.missing += 1;
             return None;
@@ -252,6 +265,7 @@ impl SpriteMap {
             width: w,
             height: if animated { w } else { h },
             animated,
+            has_alpha,
         };
         self.next += 1;
         self.map.insert(path.0.clone(), sprite);
@@ -284,6 +298,7 @@ pub struct BlockModelFace {
     pub normal: Vec3,
     pub tint_index: i32,
     pub sprite_layer: u32,
+    pub has_alpha: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -333,7 +348,7 @@ fn get_sprite_uv(
     face: &schemas::models::ElementFace,
     sprites: &mut SpriteMap,
     provider: &dyn ResourceProvider,
-) -> Option<([(u16, u16); 2], u16)> {
+) -> Option<([(u16, u16); 2], Sprite)> {
     let texture_path = ResourcePath::from(&face.texture.0);
     let sprite = match sprites.get(&texture_path) {
         Some(s) => s,
@@ -358,7 +373,7 @@ fn get_sprite_uv(
         270 => ((uv[1], tw.0 - uv[0]), (uv[3], tw.0 - uv[2])),
         _ => return None,
     };
-    Some(([uvs.0, uvs.1], sprite.layer))
+    Some(([uvs.0, uvs.1], sprite))
 }
 
 fn bake_models<'a>(
@@ -444,7 +459,7 @@ fn bake_models<'a>(
                             verts: [Vec3; 4],
                             uv_idx: [(usize, usize); 4],
                             normal: Vec3| {
-                let Some((uv, layer)) = get_sprite_uv(face, sprites, provider) else {
+                let Some((uv, sprite)) = get_sprite_uv(face, sprites, provider) else {
                     return;
                 };
                 let vertices = [
@@ -469,7 +484,8 @@ fn bake_models<'a>(
                     vertices,
                     normal,
                     tint_index: face.tint_index,
-                    sprite_layer: layer as u32,
+                    sprite_layer: sprite.layer as u32,
+                    has_alpha: sprite.has_alpha,
                 };
                 let full_face = vertices.iter().all(|v| v.position.fract() == Vec3::ZERO) as u8;
                 if verts[0].x == 0.0 && verts[1].x == 0.0 && verts[2].x == 0.0 {
@@ -646,6 +662,7 @@ pub struct RealModelStats {
     pub sprite_info: Vec<SpriteInfo>,
     pub missing_textures: usize,
     pub clamped_vertices: usize,
+    pub skipped_rotated: usize,
     pub table_bytes: usize,
     pub gpu_table_bytes: usize,
 }
@@ -659,6 +676,7 @@ pub fn build_real_model_table(
     let mut clamped_vertices = 0usize;
     let mut resolved = 0usize;
     let mut missing = 0usize;
+    let mut skipped_rotated = 0usize;
 
     let mut models: Vec<GpuModel> = Vec::new();
     let mut gpu_faces: Vec<GpuFace> = Vec::new();
@@ -693,13 +711,23 @@ pub fn build_real_model_table(
                         face,
                         dir,
                         NORMAL_CODES[dir as usize],
+                        false,
                         &mut clamped_vertices,
+                        &mut skipped_rotated,
                     );
                 }
             }
             for face in &mesh.any {
                 let code = normal_code(&face.normal);
-                push_gpu_face(&mut gpu_faces, face, ANY_FACE, code, &mut clamped_vertices);
+                push_gpu_face(
+                    &mut gpu_faces,
+                    face,
+                    ANY_FACE,
+                    code,
+                    true,
+                    &mut clamped_vertices,
+                    &mut skipped_rotated,
+                );
             }
             let count = gpu_faces.len() as u32 - face_start;
 
@@ -751,6 +779,7 @@ pub fn build_real_model_table(
                     .iter()
                     .map(|(path, s)| SpriteInfo {
                         path: path.clone(),
+                        has_alpha: s.has_alpha,
                         layer: s.layer,
                         width: s.width,
                         height: s.height,
@@ -762,6 +791,7 @@ pub fn build_real_model_table(
             },
             missing_textures: manager.sprites.missing,
             clamped_vertices,
+            skipped_rotated,
             table_bytes,
             gpu_table_bytes,
         },
@@ -832,12 +862,15 @@ fn normal_code(n: &Vec3) -> u32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_gpu_face(
     faces: &mut Vec<GpuFace>,
     face: &BlockModelFace,
     cull_face: u32,
     normal: u32,
+    skip_ao: bool,
     clamped: &mut usize,
+    skipped_rotated: &mut usize,
 ) {
     let mut positions = [0i32; 12];
     let mut uv = [0u32; 8];
@@ -853,12 +886,20 @@ fn push_gpu_face(
         uv[v * 2] = vert.tex_coords[0] as u32;
         uv[v * 2 + 1] = vert.tex_coords[1] as u32;
     }
-    faces.push(GpuFace {
+    let skip_ao = skip_ao || face.has_alpha;
+    let Some(packed) = GpuFace::pack(
         positions,
         uv,
-        normal_code: normal,
-        tint_index: face.tint_index,
-        sprite_layer: face.sprite_layer,
+        normal,
+        face.tint_index,
+        face.sprite_layer,
         cull_face,
-    });
+        [0; 4],
+        [3; 4],
+        skip_ao,
+    ) else {
+        *skipped_rotated += 1;
+        return;
+    };
+    faces.push(packed);
 }
