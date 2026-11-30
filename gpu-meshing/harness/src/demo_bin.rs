@@ -79,7 +79,7 @@ fn parse_args() -> Result<Opts, String> {
         layers: 0,
         y_min: -64,
         y_max: 128,
-        center_chunk: None,
+        center_chunk: Some((6259, 6269)),
         sections_explicit: false,
         grid_explicit: false,
         cpu_seconds: 5.0,

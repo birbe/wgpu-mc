@@ -51,6 +51,17 @@ pub struct Options {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct IdentityRecord {
+    pub gi: u32,
+    pub grid: [i32; 3],
+    pub palette_len: u32,
+    pub checksum: u32,
+    pub origin: [f32; 3],
+    /// State ids at local x=8,z=8, y=0..15.
+    pub samples: [u32; 16],
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct GpuStats {
     pub drawn: u32,
     pub overflow: u32,
@@ -138,6 +149,10 @@ fn cull_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let count = u32(scene.params.z);
     if (i >= count) { return; }
 
+    // Keep draw slot == section id (== meta id) for every section. Culled
+    // sections get a zero draw instead of leaving stale compacted commands.
+    draws[i] = Draw(0u, 0u, 0u, 0, 0u);
+
     let base = i * 4u;
     let overflow = counters[base + 3u];
     if (overflow != 0u) {
@@ -184,7 +199,10 @@ fn cull_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let slot = atomicAdd(&stats[0], 1u);
     visible[slot] = i;
-    draws[slot] = Draw(index_count, 1u, ibase, i32(vbase), i);
+    // Compact arena indices are absolute vertex indices; fixed-slot meshes
+    // store slot-local indices and need base_vertex = range base.
+    let base_vertex = select(i32(vbase), 0, scene.slots.w != 0u);
+    draws[i] = Draw(index_count, 1u, ibase, base_vertex, i);
 }
 "#;
 
@@ -253,7 +271,7 @@ fn vs_main(in: VsIn, @builtin(instance_index) section_id: u32) -> VsOut {
     if ((flags & 2u) != 0u) { p.y = p.y + 256u; }
     if ((flags & 4u) != 0u) { p.z = p.z + 256u; }
 
-    let layer = in.sprite_light.x % 8u;
+    let layer = in.sprite_light.x;
     let light = in.sprite_light.y & 0xffu;
     let ao = (in.sprite_light.y >> 8u) & 0xffu;
     let normal_code = in.pos_flags.w >> 3u;
@@ -262,7 +280,14 @@ fn vs_main(in: VsIn, @builtin(instance_index) section_id: u32) -> VsOut {
     let world = origin + vec3<f32>(f32(p.x), f32(p.y), f32(p.z)) / 16.0;
     let pos = (world - scene.center.xyz) * scene.params.x;
 
-    let tint = vec3<f32>(f32(in.color.x), f32(in.color.y), f32(in.color.z)) / 255.0;
+    let tint_srgb = vec3<f32>(f32(in.color.x), f32(in.color.y), f32(in.color.z)) / 255.0;
+    // Biome tint is authored in sRGB; the texture sample is linear. Convert
+    // before multiplying so grass is not an over-bright lime green.
+    let tint = select(
+        pow((tint_srgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+        tint_srgb / 12.92,
+        tint_srgb <= vec3<f32>(0.04045),
+    );
     let sky = f32(light >> 4u) / 15.0;
     let block = f32(light & 15u) / 15.0;
     let light_factor = 0.35 + 0.65 * max(sky, block);
@@ -290,6 +315,59 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     );
     if (tex.a < 0.5) { discard; }
     return vec4<f32>(tex.rgb * in.tint * in.shade, 1.0);
+}
+"#;
+
+// Debug-only readback of what the GPU actually fetched from the resident
+// section grid. The section buffer is viewed as raw u32 words so this checks
+// the host SectionInput ABI rather than reusing the Rust struct layout.
+const IDENTITY_SHADER: &str = r#"
+struct Meta {
+    origin: vec4<f32>,
+    center_radius: vec4<f32>,
+};
+@group(0) @binding(0) var<storage, read> sections: array<u32>;
+@group(0) @binding(1) var<storage, read> mesh_indices: array<u32>;
+@group(0) @binding(2) var<storage, read> metas: array<Meta>;
+@group(0) @binding(3) var<storage, read> params: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<u32>;
+
+const SECTION_WORDS: u32 = 8452u;   // sizeof(SectionInput) / 4
+const INDICES_WORD: u32 = 256u;
+const PALETTE_LEN_WORD: u32 = 8448u;
+const RECORD_WORDS: u32 = 24u;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let mi = gid.x;
+    if (mi >= params[0]) { return; }
+    let gi = mesh_indices[mi];
+    let dims = vec3<i32>(i32(params[5]), i32(params[6]), i32(params[7]));
+    let origin = vec3<i32>(i32(params[8]), i32(params[9]), i32(params[10]));
+    let x = i32(gi % u32(dims.x));
+    let z = i32((gi / u32(dims.x)) % u32(dims.z));
+    let y = i32(gi / (u32(dims.x) * u32(dims.z)));
+    let base = gi * SECTION_WORDS;
+    let plen = sections[base + PALETTE_LEN_WORD];
+    var sum = 0u;
+    for (var i = 0u; i < 4096u; i = i + 1u) {
+        let idx = sections[base + INDICES_WORD + i];
+        let state = select(0u, sections[base + idx], idx < plen);
+        sum = sum * 31u + state;
+    }
+    let o = mi * RECORD_WORDS;
+    out[o] = bitcast<u32>(origin.x + x);
+    out[o + 1u] = bitcast<u32>(origin.y + y);
+    out[o + 2u] = bitcast<u32>(origin.z + z);
+    out[o + 3u] = plen;
+    out[o + 4u] = sum;
+    out[o + 5u] = bitcast<u32>(metas[mi].origin.x);
+    out[o + 6u] = bitcast<u32>(metas[mi].origin.y);
+    out[o + 7u] = bitcast<u32>(metas[mi].origin.z);
+    for (var ly = 0u; ly < 16u; ly = ly + 1u) {
+        let idx = sections[base + INDICES_WORD + ly * 256u + 8u * 16u + 8u];
+        out[o + 8u + ly] = select(0u, sections[base + idx], idx < plen);
+    }
 }
 "#;
 
@@ -1149,6 +1227,7 @@ impl GpuDrivenTerrain {
 
         let mut offsets = vec![0u8; mesh_count * 8];
         let mut counters = vec![0u8; mesh_count * 16];
+        let mut ranges = Vec::with_capacity(mesh_count);
         let mut vertex_base = 0u32;
         let mut index_base = 0u32;
         for i in 0..mesh_count {
@@ -1158,8 +1237,41 @@ impl GpuDrivenTerrain {
             offsets[i * 8 + 4..i * 8 + 8].copy_from_slice(&ix.to_le_bytes());
             counters[i * 16..i * 16 + 4].copy_from_slice(&v.to_le_bytes());
             counters[i * 16 + 4..i * 16 + 8].copy_from_slice(&ix.to_le_bytes());
+            ranges.push([v, ix]);
             vertex_base += faces[i] * 4;
             index_base += faces[i] * 6;
+        }
+        if std::env::var("MC_IDENTITY").ok().as_deref() == Some("1") {
+            let dims = self.scene.grid_dims;
+            let origin = self.scene.grid_origin;
+            let mut samples = vec![0usize, 1, 2];
+            if mesh_count > 4 {
+                samples.push(mesh_count / 2);
+            }
+            samples.push(mesh_count.saturating_sub(1));
+            samples.sort_unstable();
+            samples.dedup();
+            for &mi in samples.iter().filter(|&&mi| mi < mesh_count) {
+                let gi = self.scene.mesh_indices[mi];
+                let ix = (gi % dims[0]) as i32;
+                let iz = ((gi / dims[0]) % dims[2]) as i32;
+                let iy = (gi / (dims[0] * dims[2])) as i32;
+                let src = &self.scene.sections[mi];
+                println!(
+                    "id-chain mi={mi} gi={gi} grid=({},{},{}) source=({},{},{}) range=({},{}) meta_origin=({},{},{}) draw_index={mi} first_instance={mi}",
+                    origin[0] + ix,
+                    origin[1] + iy,
+                    origin[2] + iz,
+                    src.chunk_x,
+                    src.section_y,
+                    src.chunk_z,
+                    ranges[mi][0],
+                    ranges[mi][1],
+                    src.chunk_x * 16,
+                    src.section_y as i32 * 16,
+                    src.chunk_z * 16
+                );
+            }
         }
         queue.write_buffer(&self.offsets_buf, 0, &offsets);
         queue.write_buffer(&self.counter_buf, 0, &counters);
@@ -1407,6 +1519,184 @@ impl GpuDrivenTerrain {
         Ok(())
     }
 
+    /// GPU-side identity/readback check. For every mesh index the debug kernel
+    /// recomputes the grid coordinates from `mesh_indices[mi]`, checksums the
+    /// SectionInput it actually read from the resident grid, and reads the
+    /// SectionMeta origin used by the draw. Every record is compared with the
+    /// CPU source section before returning.
+    pub fn debug_identity(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Vec<IdentityRecord>, String> {
+        let Some(mesh_indices_buf) = &self.mesh_indices_buf else {
+            return Err("debug_identity requires grid mode".into());
+        };
+        if !self.grid_mode {
+            return Err("debug_identity requires grid mode".into());
+        }
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("identity debug shader"),
+            source: wgpu::ShaderSource::Wgsl(IDENTITY_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("identity debug layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("identity debug pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("identity debug pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let record_words = 24usize;
+        let byte_len = self.section_count * record_words * 4;
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("identity debug output"),
+            size: byte_len as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("identity debug staging"),
+            size: byte_len as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("identity debug bind"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.section_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: mesh_indices_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.meta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: out.as_entire_binding(),
+                },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("identity debug encoder"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("identity debug pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups((self.section_count as u32).div_ceil(64), 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&out, 0, &staging, 0, byte_len as u64);
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| format!("identity map: {e}"))?
+            .map_err(|e| format!("identity map: {e}"))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| format!("identity mapped range: {e}"))?;
+        let words: &[u32] = bytemuck::cast_slice(data.as_ref());
+        let mut records = Vec::with_capacity(self.section_count);
+        for mi in 0..self.section_count {
+            let w = &words[mi * record_words..(mi + 1) * record_words];
+            let mut samples = [0u32; 16];
+            samples.copy_from_slice(&w[8..24]);
+            records.push(IdentityRecord {
+                gi: self.scene.mesh_indices[mi],
+                grid: [w[0] as i32, w[1] as i32, w[2] as i32],
+                palette_len: w[3],
+                checksum: w[4],
+                origin: [
+                    f32::from_bits(w[5]),
+                    f32::from_bits(w[6]),
+                    f32::from_bits(w[7]),
+                ],
+                samples,
+            });
+        }
+        drop(data);
+        staging.unmap();
+        Ok(records)
+    }
+
     /// Re-upload one changed section. The caller should re-run [`Self::mesh_all`]
     /// (or a future dirty-list mesh pass) afterwards.
     pub fn upload_section(&self, queue: &wgpu::Queue, index: usize, input: &SectionInput) {
@@ -1436,7 +1726,12 @@ impl GpuDrivenTerrain {
                 self.section_count as f32,
                 self.texture_size as f32,
             ],
-            slots: [0, self.total_vertices, self.total_indices, 0],
+            slots: [
+                0,
+                self.total_vertices,
+                self.total_indices,
+                if self.grid_mode { 1 } else { 0 },
+            ],
         };
         queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&scene));
     }
@@ -1632,6 +1927,8 @@ pub struct SceneData {
     pub grid_dims: [u32; 3],
     pub grid_origin: [i32; 3],
     pub mesh_indices: Vec<u32>,
+    /// State id (1-based) -> block-state name, for diagnostics.
+    pub state_names: Vec<String>,
     pub sprite_textures: Vec<SpriteTexture>,
     pub texture_size: u32,
     pub texture_animated: usize,
@@ -1912,6 +2209,12 @@ pub fn load_scene(
         grid_dims,
         grid_origin,
         mesh_indices,
+        state_names: loaded
+            .registry
+            .states
+            .iter()
+            .map(|s| s.name.clone())
+            .collect(),
         sprite_textures,
         texture_size,
         texture_animated,
@@ -2292,15 +2595,22 @@ impl WindowState {
         } else {
             let yaw = (self.opts.orbit_yaw + self.angle).to_radians();
             let pitch = self.opts.orbit_pitch.to_radians();
-            let target_y = self.terrain.scene.surface_y * 0.5;
-            let target = Vec3::new(0.0, target_y, 0.0);
+            // Normal orbit frames the surface; at extreme zoom the target is
+            // the scene origin so the camera can fly into it. Near scales with
+            // distance so low zoom does not clip the whole scene.
+            let target = if self.orbit_zoom <= 0.01 {
+                Vec3::ZERO
+            } else {
+                Vec3::new(0.0, self.terrain.scene.surface_y * 0.8, 0.0)
+            };
             let dir = Vec3::new(
                 yaw.sin() * pitch.cos(),
                 pitch.sin(),
                 yaw.cos() * pitch.cos(),
             );
             let eye = target + dir * self.orbit_zoom;
-            (eye, target, 0.05, 100.0, self.opts.max_distance)
+            let near = (self.orbit_zoom * 1e-4).max(1e-6);
+            (eye, target, near, 100.0, self.opts.max_distance)
         };
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
@@ -2688,6 +2998,168 @@ pub fn run(opts: Options) -> Result<(), Box<dyn Error>> {
 // Headless smoke
 // ---------------------------------------------------------------------------
 
+fn cpu_checksum(input: &SectionInput) -> u32 {
+    let mut sum = 0u32;
+    for &idx in &input.indices {
+        let state = if idx < input.palette_len {
+            input.palette[idx as usize]
+        } else {
+            0
+        };
+        sum = sum.wrapping_mul(31).wrapping_add(state);
+    }
+    sum
+}
+
+fn print_grass_tint(terrain: &GpuDrivenTerrain) {
+    let Some(pos) = terrain
+        .scene
+        .state_names
+        .iter()
+        .position(|n| n == "minecraft:grass_block")
+    else {
+        return;
+    };
+    let state = (pos + 1) as u32;
+    let Some(mapping) = terrain
+        .scene
+        .table
+        .mappings
+        .iter()
+        .find(|m| m.state == state)
+    else {
+        println!("grass tint: state {state} has no mapping");
+        return;
+    };
+    let model = terrain.scene.table.models[mapping.model as usize];
+    println!(
+        "grass tint: state={state} model={} tint_color=#{:06x}",
+        mapping.model,
+        terrain
+            .scene
+            .sections
+            .first()
+            .map_or(0, |s| s.to_input().tint_color & 0xffffff)
+    );
+    for face in &terrain.scene.table.faces
+        [model.face_start as usize..(model.face_start + model.face_count) as usize]
+    {
+        let color = if face.tint_index >= 0 {
+            terrain
+                .scene
+                .sections
+                .first()
+                .map_or(0xffff_ffff, |s| s.to_input().tint_color)
+        } else {
+            0xffff_ffff
+        };
+        let rgb = [color & 0xff, (color >> 8) & 0xff, (color >> 16) & 0xff];
+        println!(
+            "  face dir={} layer={} tint_index={} packed_color=#{:06x} rgb_srgb=({},{},{})",
+            face.normal_code,
+            face.sprite_layer,
+            face.tint_index,
+            color & 0xffffff,
+            rgb[0],
+            rgb[1],
+            rgb[2]
+        );
+    }
+}
+
+fn print_identity_report(terrain: &GpuDrivenTerrain, records: &[IdentityRecord]) {
+    let dims = terrain.scene.grid_dims;
+    let origin = terrain.scene.grid_origin;
+    let mut bad = 0usize;
+    for (mi, rec) in records.iter().enumerate() {
+        let gi = terrain.scene.mesh_indices[mi];
+        let ix = (gi % dims[0]) as i32;
+        let iz = ((gi / dims[0]) % dims[2]) as i32;
+        let iy = (gi / (dims[0] * dims[2])) as i32;
+        let source = &terrain.scene.sections[mi];
+        let expected_input = source.to_input();
+        let expected_grid = [origin[0] + ix, origin[1] + iy, origin[2] + iz];
+        let expected_origin = [
+            source.chunk_x as f32 * 16.0,
+            source.section_y as f32 * 16.0,
+            source.chunk_z as f32 * 16.0,
+        ];
+        let expected_checksum = cpu_checksum(&expected_input);
+        let mut expected_samples = [0u32; 16];
+        for (ly, slot) in expected_samples.iter_mut().enumerate() {
+            let idx = shared_mesh::block_index(8, ly as i32, 8);
+            let local = expected_input.indices[idx];
+            *slot = if local < expected_input.palette_len {
+                expected_input.palette[local as usize]
+            } else {
+                0
+            };
+        }
+        let grid_ok = rec.grid == expected_grid;
+        let origin_ok = rec.origin == expected_origin;
+        let checksum_ok =
+            rec.checksum == expected_checksum && rec.palette_len == expected_input.palette_len;
+        let samples_ok = rec.samples == expected_samples;
+        if !(grid_ok && origin_ok && checksum_ok && samples_ok) {
+            bad += 1;
+            if bad <= 12 {
+                println!(
+                    "IDENTITY MISMATCH mi={mi} gi={gi} gpu_grid={:?} cpu_grid={:?} gpu_origin={:?} cpu_origin={:?} gpu_pal={} cpu_pal={} gpu_sum={:#x} cpu_sum={:#x} samples_ok={samples_ok}",
+                    rec.grid,
+                    expected_grid,
+                    rec.origin,
+                    expected_origin,
+                    rec.palette_len,
+                    expected_input.palette_len,
+                    rec.checksum,
+                    expected_checksum
+                );
+            }
+        }
+        if mi < 5 {
+            println!(
+                "identity mi={mi} gi={gi} grid={:?} origin={:?} pal={} checksum={:#x}",
+                rec.grid, rec.origin, rec.palette_len, rec.checksum
+            );
+        }
+    }
+    println!(
+        "identity: {} sections checked, {} mismatches",
+        records.len(),
+        bad
+    );
+
+    // Decode the GPU-fetched x=8,z=8 column for the player-area chunk.
+    let (cx, cz) = (6259, 6269);
+    for (mi, rec) in records.iter().enumerate() {
+        let source = &terrain.scene.sections[mi];
+        if source.chunk_x != cx || source.chunk_z != cz {
+            continue;
+        }
+        let sy = source.section_y;
+        println!(
+            "gpu column chunk=({cx},{cz}) section_y={sy} gi={} grid={:?} origin={:?}",
+            rec.gi, rec.grid, rec.origin
+        );
+        for (ly, &state) in rec.samples.iter().enumerate() {
+            let name = if state == 0 {
+                "minecraft:air"
+            } else {
+                terrain
+                    .scene
+                    .state_names
+                    .get(state as usize - 1)
+                    .map(String::as_str)
+                    .unwrap_or("?")
+            };
+            println!(
+                "  y={:4} state={state:5} {name}",
+                sy as i32 * 16 + ly as i32
+            );
+        }
+    }
+}
+
 fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<dyn Error>> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
@@ -2730,6 +3202,11 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
         caps,
         format,
     )?;
+    if std::env::var("MC_IDENTITY").ok().as_deref() == Some("1") {
+        let records = terrain.debug_identity(&device, &queue)?;
+        print_identity_report(&terrain, &records);
+        print_grass_tint(&terrain);
+    }
     terrain.mesh_all(&device, &queue)?;
     println!(
         "GPU mesh: {:.2} ms, {} sections, {:.1} MiB, {}",
@@ -2780,7 +3257,11 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
     } else {
         let yaw = opts.orbit_yaw.to_radians();
         let pitch = opts.orbit_pitch.to_radians();
-        let target = Vec3::ZERO;
+        let target = if opts.orbit_zoom <= 0.01 {
+            Vec3::ZERO
+        } else {
+            Vec3::new(0.0, terrain.scene.surface_y * 0.8, 0.0)
+        };
         let dir = Vec3::new(
             yaw.sin() * pitch.cos(),
             pitch.sin(),

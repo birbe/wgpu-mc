@@ -394,10 +394,15 @@ cargo run --release -p gpu-meshing-harness --bin demo -- --grid 0 --sections 256
 ```
 
 Camera controls: mouse wheel zooms the orbit camera (0.0001..30 normalized
-units, smoothed; near plane = max(distance*1e-4, 1e-6)); the orbit target is
-the scene origin, so minimum zoom flies into the origin. `P` toggles the
-player-like camera at the surface edge looking across; `Esc` closes.
-`--sections N` now means a contiguous ceil(sqrt(N)) x ceil(sqrt(N)) grid.
+units, smoothed; near plane = max(distance*1e-4, 1e-6)). Normal orbit targets
+the surface centre; at zoom <= 0.01 it targets the scene origin so minimum
+zoom flies into the origin. `P` toggles the player-like camera at the surface
+edge looking across; `Esc` closes. `--sections N` means a contiguous
+ceil(sqrt(N)) x ceil(sqrt(N)) grid.
+
+`MC_IDENTITY=1` enables the debug GPU section readback: it checks every
+section's computed grid coords, SectionInput checksum, x=8,z=8 column, and
+meta origin against the CPU, and prints the mi/gi/range/meta/draw id chain.
 
 Full-height 40x40 at `6256,6256`:
 

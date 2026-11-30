@@ -781,10 +781,14 @@ fn bake_state(
             keys.sort_by(|a, b| a.0.cmp(b.0));
             let state_map: HashMap<&str, &StateValue> =
                 props.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            // NBT state keys only carry non-default properties. Treat a
+            // property absent from the state as "any", then take the first
+            // sorted variant. This makes the property-less canonical state
+            // (e.g. minecraft:grass_block) resolve to its snowy=false model.
             let found = keys.into_iter().find(|(variant_key, _)| {
                 parse_variant_key(variant_key)
                     .iter()
-                    .all(|(k, v)| state_map.get(k.as_str()).is_some_and(|sv| *sv == v))
+                    .all(|(k, v)| state_map.get(k.as_str()).is_none_or(|sv| *sv == v))
             })?;
             let mp = found.1.models().first()?;
             manager.missing_textures += 0;
