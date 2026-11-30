@@ -442,6 +442,11 @@ total mesh memory 2,261.9 MiB (includes 1.3 GiB section grid)
 frame cull+draw image pass ~24 ms at 1280x720
 ```
 
+Raw NBT validation for the player-area chunk (6259,6269), section Y=0:
+air at local (8,8,0) and (8,8,7), stone at (8,8,15), deepslate at
+(0,0,0), stone at (15,15,15); the decoded fastanvil/palette path matches
+the raw `data` LongArray exactly.
+
 8×8 full-height compact result: 450,700 faces, 89.0 MiB total vs 451.3 MiB
 with fixed slots, 0 overflow, 555/582 drawn.
 
