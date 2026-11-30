@@ -31,15 +31,20 @@ pub const ANY_FACE: u32 = 6;
 pub const NO_TINT: i32 = -1;
 
 pub const MAX_PALETTE: usize = 256;
-pub const MAX_MODELS: usize = 32;
-pub const MAX_FACES: usize = 96;
-pub const MAX_STATE_MAPPINGS: usize = 64;
+/// Number of shared full-cube model variants (8 tinted + 56 untinted).
+pub const MAX_MODELS: usize = 64;
+pub const MAX_FACES: usize = MAX_MODELS * 6;
+/// One mapping per distinct solid block state seen in the selected world.
+pub const MAX_STATE_MAPPINGS: usize = 4096;
 
 pub const VERTEX_WORDS: usize = 4;
 pub const VERTICES_PER_FACE: u32 = 4;
 pub const INDICES_PER_FACE: u32 = 6;
-pub const MAX_VERTICES: usize = 8192;
-pub const MAX_INDICES: usize = 12288;
+/// 4096 faces is above the largest real section observed in the demo world
+/// (2,772 faces); the old 2048-face cap was too small.
+pub const MAX_VERTICES: usize = 16384;
+pub const MAX_INDICES: usize = 24576;
+pub const MAX_VERTEX_WORDS: usize = MAX_VERTICES * VERTEX_WORDS;
 
 /// Counter buffer indices.
 pub const COUNTER_VERTEX: usize = 0;
@@ -278,7 +283,7 @@ pub fn block_state(section: &SectionInput, p: [i32; 3]) -> u32 {
         return 0;
     }
     let local = section.indices[block_index(p[0], p[1], p[2])];
-    if local == 0 || local >= section.palette_len {
+    if local >= section.palette_len {
         0
     } else {
         section.palette[local as usize]

@@ -2,53 +2,59 @@
 
 Exploratory prototype that runs the chunk-section mesher as a compute shader
 written in Rust and compiled to SPIR-V with [rust-gpu](https://github.com/Rust-GPU/rust-gpu).
-The CPU reference and the GPU kernel share the same data model and the same
+The CPU reference and the GPU kernels share the same data model and the same
 per-block meshing algorithm (`shared-mesh`).
 
 This directory lives on its own branch/worktree and is intentionally **not**
-wired into the real engine or the `rust/` workspace.
+wired into the real engine or the `rust/` workspace. The main tree
+`/Users/river/wgpu-mc` was only read, never modified.
 
 * Worktree: `/Users/river/wgpu-mc-gpumeshing`
 * Branch: `gpu-meshing`
 * Base commit: `fc27c76` (the main tree's HEAD)
-* Main tree `/Users/river/wgpu-mc` was only read, never modified.
 
 ## Verdict
 
-**Feasible on this machine.** The exact rust-gpu nightly is already installed,
-the kernel compiles to SPIR-V, and the CPU/GPU comparison passes on Metal.
+**Feasible on this machine.** rust-gpu compiles both compute entry points to
+SPIR-V, and the batched GPU mesher matches the CPU reference on 5,000 real
+world sections (0 mismatches).
 
 | Component | Version |
 | --- | --- |
 | rust-gpu / `spirv-std` / `spirv-builder` / `rustc_codegen_spirv` | `0.11.0` (released 2026-10-13) |
 | Required nightly | `nightly-2026-08-15`, rustc `1.99.0-nightly (d453bdd8f 2026-08-14)` |
-| Installed components | `rust-src`, `rustc-dev`, `llvm-tools` (component check passes) |
+| Installed components | `rust-src`, `rustc-dev`, `llvm-tools` |
 | wgpu | `30.0.2` (`spirv`, `wgsl` features) |
 | naga | `30.0.2` (`spv-in`, `wgsl-out`) |
+| fastanvil / fastnbt | `0.32.0` / `2.6.3` |
 | Edition | 2024 |
 | GPU used by the harness | Apple M5 Max, Metal, IntegratedGpu |
 | rustup | 1.29.2 |
 
-`rust-gpu` v0.11.0 pins `nightly-2026-08-15`, which happened to be installed
-already (rustc 1.99.0-nightly). No toolchain installation was needed, but the
-`rust-toolchain.toml` in this directory pins it for reproducibility. The build
-does not need network access after the crates are fetched.
-
 ### wgpu 30 SPIR-V loading
 
 `wgpu` 30.0.2 exposes `wgpu::ShaderSource::SpirV(Cow<[u32]>)` behind the
-`spirv` feature (see `wgpu-30.0.2/src/api/shader_module.rs`), plus
-`create_shader_module_passthrough` / `Features::SPIRV_SHADER_PASSTHROUGH`.
-Those paths only work on backends that consume SPIR-V (Vulkan). The harness
-therefore does:
+`spirv` feature, plus `create_shader_module_passthrough` /
+`Features::SPIRV_SHADER_PASSTHROUGH`. Those paths only work on backends that
+consume SPIR-V (Vulkan). The harness therefore does:
 
 * Vulkan backend: pass the SPIR-V words directly via `ShaderSource::SpirV`.
-* Metal (this machine): parse SPIR-V with naga (`spv-in`) and emit WGSL
-  (`wgsl-out`), then use `ShaderSource::Wgsl`. The generated WGSL is written to
-  `target/mesher_gpu.wgsl` for inspection.
+* Metal (this machine): parse SPIR-V with naga (`spv-in`), emit WGSL
+  (`wgsl-out`), then use `ShaderSource::Wgsl`. The WGSL is written to
+  `target/mesher_gpu.wgsl`.
 
-Both paths are implemented in `harness/src/main.rs`; only the Metal path was
-executed here because no Vulkan adapter is present.
+Both paths are implemented; only Metal was executed because no Vulkan adapter
+is present.
+
+### Why `spirv-unknown-spv1.5` instead of `vulkan1.2`?
+
+`spirv-unknown-vulkan1.2` uses the VulkanKHR memory model, whose device-scope
+atomics require the `VulkanMemoryModelDeviceScope` capability. naga 30.0.2
+rejects that capability (`UnsupportedCapability(VulkanMemoryModelDeviceScope)`),
+so the module cannot be translated for Metal. `spirv-unknown-spv1.5` uses the
+SPIR-V "simple" memory model, which naga supports and Vulkan can still load.
+For a Vulkan-only passthrough build, use `vulkan1.2` plus
+`.capability(Capability::VulkanMemoryModelDeviceScope)` in `harness/build.rs`.
 
 ## Layout
 
@@ -59,10 +65,14 @@ gpu-meshing/
 ├── shared-mesh/               # no_std, dependency-free, host + spirv
 │   └── src/lib.rs             # structs, encoding, culling/AO/light, sample data
 ├── mesher-gpu/                # shader crate, crate-type = ["lib"]
-│   └── src/lib.rs             # #[spirv(compute(threads(64)))] entry point
-└── harness/                   # host binary
+│   └── src/lib.rs             # main (single) + main_batch (batched) entry points
+└── harness/
     ├── build.rs               # spirv-builder -> SPIR-V + env!("mesher_gpu.spv")
-    └── src/main.rs            # CPU reference, wgpu dispatch, comparison, timing
+    ├── src/lib.rs             # world loader + CPU/GPU comparison helpers
+    ├── src/world.rs           # fastanvil loading + modern-palette decoder
+    ├── src/cmp.rs             # CPU sink + order-independent comparison
+    ├── src/main.rs            # small hand-built correctness harness
+    └── src/bin/stress.rs      # real-world CPU-vs-GPU stress harness
 ```
 
 ## Build and run
@@ -70,86 +80,181 @@ gpu-meshing/
 ```sh
 cd /Users/river/wgpu-mc-gpumeshing/gpu-meshing
 
-# Hand-built sample: 46 faces after interior culling.
+# Small hand-built sample: 46 faces after interior culling.
 cargo run -p gpu-meshing-harness
 
-# Dense stress case: 16x16x16 stone, 1536 boundary faces / 6144 vertices.
-# --iters N repeats the dispatch (resetting counters) and reports per-section time.
-cargo run --release -p gpu-meshing-harness -- --dense --iters 20
+# Real-world stress run (defaults: 20k throughput, 5k correctness, batch 32).
+cargo run --release -p gpu-meshing-harness --bin stress -- \
+  --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld \
+  --sections 20000 --correctness 5000 --batch 32 --iters 20
+
+# Region/world selection and backend options:
+cargo run --release -p gpu-meshing-harness --bin stress -- \
+  --region-dir /Users/river/wgpu-mc/fabric/run/saves/NewWorld/dimensions/minecraft/overworld/region \
+  --regions r.-1.-1,r.0.0 --max-regions 4 \
+  --sections 20000 --correctness 5000 --backend both
 ```
+
+`stress` options: `--world`, `--region-dir`, `--regions` (comma-separated
+`r.x.z` stems), `--max-regions`, `--sections`, `--correctness`, `--batch`,
+`--iters`, `--backend both|cpu|gpu`, `--seed`.
 
 The first build compiles `rustc_codegen_spirv` and takes a few minutes. The
 SPIR-V module is written under
 `target/spirv-builder/spirv-unknown-spv1.5/release/.../out/mesher_gpu.spv`;
-`harness/build.rs` also emits `cargo:rustc-env=mesher_gpu.spv=<path>`, so the
-harness embeds it with `include_bytes!(env!("mesher_gpu.spv"))`.
-
-### Why `spirv-unknown-spv1.5` instead of `vulkan1.2`?
-
-The first attempt used `spirv-unknown-vulkan1.2`. Device-scope atomics for the
-append counters then require the `VulkanMemoryModelDeviceScope` capability
-under the VulkanKHR memory model. rust-gpu can emit that capability, but naga
-30.0.2 rejects it (`UnsupportedCapability(VulkanMemoryModelDeviceScope)`), so
-the Metal path cannot translate the module.
-
-`spirv-unknown-spv1.5` uses the SPIR-V "simple" logical memory model, which naga
-supports and which Vulkan can still load. If a Vulkan-only direct-passthrough
-path is wanted later, build `vulkan1.2` and add
-`.capability(Capability::VulkanMemoryModelDeviceScope)` to `SpirvBuilder`.
+`harness/build.rs` emits `cargo:rustc-env=mesher_gpu.spv=<path>`, embedded with
+`include_bytes!(env!("mesher_gpu.spv"))`.
 
 ## Shared data model
 
-`shared-mesh` is `no_std` and has no dependencies, so it compiles both for the
-host and for `spirv-unknown-*`.
+`shared-mesh` is `no_std` and dependency-free, so it compiles for both host and
+`spirv-unknown-*`.
 
-* `SectionInput`: fixed 256-entry palette, 4096 palette indices in the JNI
-  section-feed order `(y << 8) | (z << 4) | x`, 4096 light words, palette length,
-  and one biome tint colour. Light bytes from `section_feed.rs` are widened to
-  `u32`.
-* `ModelTable`: 32 models, 96 faces, 64 state mappings. `GpuFace` stores four
-  vertices as `[i32; 12]` positions in 1/16 block units plus `[u32; 8]` UVs,
-  normal code, tint index, sprite layer and cull direction. `GpuModel` stores
-  `face_start`, `face_count` and the full-face `cull_mask` used by the CPU
-  mesher's `(mesh.cull >> opposite(dir)) & 1` test.
-* `Vertex` (host-facing): the engine's 16-byte layout (`[u8;3] position`,
-  `normal_flags`, `[u16;2] uv`, `sprite_layer`, `light`, `ao`, `[u8;3] color`,
-  padding). Buffer types avoid `u8`/`u16` because WGSL is not host-shareable
-  with them; `pack_vertex_words` produces exactly the same 16 bytes as
+* `SectionInput`: 256-entry palette, 4096 palette indices in JNI section-feed
+  order `(y << 8) | (z << 4) | x`, 4096 light words, palette length, and one
+  biome tint colour. `block_state` treats palette index 0 as a normal entry;
+  state id 0 is the air/empty sentinel.
+* `ModelTable`: 64 full-cube model variants (384 faces) and up to 4096
+  state→model mappings. `GpuFace` stores four vertices as `[i32; 12]`
+  positions in 1/16 block units plus `[u32; 8]` UVs, normal code, tint index,
+  sprite layer and cull direction. `GpuModel` stores `face_start`,
+  `face_count` and the full-face `cull_mask` used by the CPU mesher's
+  `(mesh.cull >> opposite(dir)) & 1` test.
+* `Vertex` (host-facing): the engine's 16-byte layout. Buffer types avoid
+  `u8`/`u16` because WGSL is not host-shareable with them;
+  `pack_vertex_words` produces exactly the same 16 bytes as
   `Vertex::new(...).bytes()` as four little-endian `u32` words.
 * `MeshSink`: reservation/write trait. The CPU sink appends to `Vec`s; the GPU
-  sink uses `atomic_i_add` on the vertex/index counters. `mesh_block` (and
-  `mesh_section` for the CPU) contains all culling, AO, light, tint and vertex
-  encoding, so the kernel and reference execute the same code.
+  sink uses `atomic_i_add` on per-section vertex/index counters. `mesh_block`
+  (and `mesh_section` for the CPU) contains all culling, AO, light, tint and
+  vertex encoding, so the kernels and the reference execute the same code.
+* Output capacity per section: 16,384 vertices (4,096 faces) / 24,576 indices.
 
-naga's regenerated WGSL has the same scalar layout (all members are `u32`/`i32`
-scalars or arrays, alignment 4), so no padding mismatch was observed.
+naga's regenerated WGSL preserves the scalar layout (all buffer members are
+`u32`/`i32` scalars or arrays, alignment 4), so no padding mismatch was
+observed. The batched kernel uses `SectionInput[]` with a runtime array; the
+structure size (33,808 bytes) is 4-byte aligned.
 
-## Results
+## Real-world stress test
 
-Sample (`cargo run`, debug):
+World used: `fabric/run/saves/NewWorld`, overworld
+`dimensions/minecraft/overworld/region` (32 `.mca` files, 136.4 MiB, the largest
+region directory in either save under `fabric/run/saves/`).
+
+### fastanvil data-version caveat
+
+* World `DataVersion = 5023` (all 18,424 parsed chunks).
+* fastanvil 0.32.0's `CurrentJavaChunk` **cannot parse it**:
+  `invalid type: string "minecraft:air", expected struct BlockRaw`.
+* Modern sections use palette entries that are strings, `{id, properties}`
+  compounds, or `{"": name}` compounds. fastanvil's `Block` expects the older
+  `{Name, Properties}` shape.
+* The stress harness therefore uses `fastanvil::Region` for region/compression
+  handling and `fastanvil::BlockData<fastnbt::Value>` for the packed 1.18+
+  block-state arrays, with a small local decoder for those three palette
+  shapes. This is not a silent skip: the failure is printed, and any parse
+  errors are counted/reported (0 in the runs below).
+
+Across all 32 overworld region files the loader saw 18,424 chunks, 442,176
+chunk-section entries, and **129,249 sections with solid blocks**. It
+reservoir-samples 20,000 of those (deterministic seed `0x5eed1234`) so the run
+covers every region file without holding all 129k sections in memory.
+
+### Block-state mapping
+
+This is synthetic geometry for stress, not real block models/textures:
+
+* Air (`air`, `cave_air`, `void_air`), liquids (`water`, `lava`,
+  `bubble_column`, kelp/seagrass), and small plants/flowers/crops/decoration
+  (saplings, mushrooms, torches, rails, redstone wire, …) map to state 0 with
+  **no model**.
+* Every other block maps to a **full cube** with six cullable faces.
+* 64 shared cube model variants are uploaded: 8 tinted and 56 untinted. Each
+  distinct solid state is mapped deterministically with FNV-1a over its full
+  state key (name + sorted properties) to one of the 64 variants. The mapping
+  table has one entry per distinct solid state (1,272 in the run below).
+* Tinted variants use the section tint colour `0x0059bd91`; untinted faces use
+  white. Sprite layers are synthetic.
+* The world has **no light region files**, so light is synthetic: sky nibble 15
+  for empty cells, 0 for solid cells, block nibble 0. This is documented here
+  rather than silently invented as real light.
+
+### Results (single run, Apple M5 Max / Metal)
+
+```
+loaded 20000 solid sections (reservoir sample) from 32 region file(s),
+  18424 chunks, 442176 chunk sections seen, 129249 solid candidates in 3.373 s
+data versions: [5023]
+fastanvil::CurrentJavaChunk FAILED: invalid type: string "minecraft:air",
+  expected struct BlockRaw; using local modern-palette decoder
+distinct solid states: 1272
+model table: 64 models, 384 faces, 1272 mappings, 69.0 KiB
+
+CPU throughput: 3.367 s total, 20000 sections, 30684912 faces, 122739648 vertices
+  5940.0 sections/s, 9.11 Mfaces/s, 36.45 Mvertices/s
+  max 3512 faces/section; CPU overflows=0
+CPU per-section: median 0.153 ms, p95 0.259 ms, mean 0.165 ms
+
+CPU correctness: 7666008 faces, median 0.153 ms/section, p95 0.273 ms/section
+GPU correctness: 5000 sections, 7666008 faces, 30664032 vertices, mismatches=0
+GPU correctness upload: median 0.192 ms/batch, p95 0.350 ms/batch (157 batches)
+GPU correctness dispatch submit: median 0.056 ms/batch, p95 0.070 ms/batch
+GPU correctness readback (copy+map): median 2.553 ms/batch, p95 5.228 ms/batch
+
+GPU kernel bench: 32 sections/batch, 22 iterations
+  wall (reset+dispatch+sync): median 1.059 ms/batch, p95 1.145 ms/batch
+  GPU timestamp kernel: median 0.449 ms/batch, p95 0.461 ms/batch
+    -> 71315.7 sections/s, 106.36 Mfaces/s
+
+GPU throughput (20000 sections, no readback): 0.404 s total
+  49480.3 sections/s, 75.91 Mfaces/s, 303.66 Mvertices/s
+  upload enqueue 111.6 ms, dispatch enqueue 55.5 ms, 625 batches
+
+dense worst case: 32 sections x 1536 faces = 49152 faces, mismatches=0
+  wall: median 0.306 ms/batch, p95 0.326 ms/batch (104447 sections/s, 160.43 Mfaces/s)
+  GPU timestamp kernel: median 0.157 ms/batch, p95 0.159 ms/batch
+    -> 204201.4 sections/s, 313.65 Mfaces/s
+
+peak RSS: 750.9 MiB; decoded section cache: 157.1 MiB; GPU buffers: 23.1 MiB
+```
+
+Methodology:
+
+* Correctness sections are the first 5,000 of the deterministic shuffle; GPU
+  and CPU consume the same `SectionInput`s. Comparison checks face/vertex/index
+  counts, the sorted vertex multiset, the sorted per-face vertex-quad multiset,
+  and the `[1,3,0,2,3,1]` index topology. Exact ordering is not compared
+  because atomics assign slots in a non-deterministic order.
+* CPU throughput includes `SectionSource -> SectionInput` conversion and
+  `mesh_section`; outputs are discarded. Per-section timings exclude
+  conversion.
+* GPU “throughput” includes conversion, `queue.write_buffer` uploads, dispatch
+  encoding and GPU execution, with **no readback**. Upload/dispatch enqueue
+  times are reported separately.
+* GPU timestamp numbers use `TIMESTAMP_QUERY` around the compute pass only
+  (counter clear is outside the pass), so they exclude upload/readback/sync.
+* The correctness pass copies full per-section output slots (16,384 vertices /
+  24,576 indices) even though the largest real section has 3,512 faces; the
+  readback numbers reflect that conservative copy.
+* Dense is synthetic: 32 copies of a 16×16×16 solid-stone section (1,536
+  boundary faces each).
+* Peak RSS comes from `getrusage(RUSAGE_SELF)` on macOS. The reservation
+  happens while parsing 442k section entries; the retained cache is only
+  157 MiB.
+
+## Small hand-built harness
+
+`cargo run -p gpu-meshing-harness` still runs the 46-face sample plus the
+dense single-section case:
 
 ```
 CPU: 46 faces, 184 vertices, 276 indices
 adapter: Apple M5 Max (Metal, IntegratedGpu)
-SPIR-V binary: 29112 bytes
-translated SPIR-V -> WGSL (87644 bytes)
+SPIR-V binary: 54352 bytes
+translated SPIR-V -> WGSL (167733 bytes)
 GPU: 46 faces, 184 vertices, 276 indices (overflow=0)
 RESULT: PASS - CPU and GPU meshes match.
 ```
-
-Dense (`cargo run --release -- --dense --iters 20`):
-
-```
-CPU: 1536 faces, 6144 vertices, 9216 indices in 477.042µs
-GPU: 1536 faces, 6144 vertices, 9216 indices (overflow=0)
-GPU timing: 10.317291ms total for 50 iteration(s), 206.345µs/section (includes readback)
-RESULT: PASS - CPU and GPU meshes match.
-```
-
-The harness compares face/vertex/index counts, the sorted vertex multiset,
-the sorted per-face vertex-quad multiset, and the `[1,3,0,2,3,1]` index
-topology. Exact ordering is not compared because atomics assign slots in a
-non-deterministic order.
 
 ## Differences from the real CPU mesher
 
@@ -159,27 +264,29 @@ non-deterministic order.
    The real provider can see the 3x3x3 neighbourhood.
 3. AO/light implement the `model_mesh.any.is_empty()` full-cube branch of
    `bake_layers` (three occlusion samples + four light samples). Faces in the
-   `any` list use `ao = 3` and light sampled at the block, matching the CPU
-   fallback approximately.
+   `any` list use `ao = 3` and light sampled at the block.
 4. A single section tint colour is used for every tinted face; the real path
    asks `get_block_color(pos + section_offset, tint_index)` per block.
 5. Model geometry is pre-baked into 1/16 integer positions. Rotations/scales
    from `ModelMesh::bake` must be applied when building the GPU face table.
-6. Fixed capacities: 256 palette entries, 32 models, 96 faces, 64 state
-   mappings, 8192 output vertices (2048 faces), 12288 indices. Overflow sets a
-   flag and stops emitting; there is no compaction/retry.
-7. State-to-model resolution is a linear scan over at most 64 mappings.
+6. Fixed capacities: 256 palette entries, 64 models / 384 faces, 4096 state
+   mappings, 16,384 output vertices (4,096 faces), 24,576 indices. Overflow
+   sets a flag and stops emitting; there is no compaction/retry.
+7. State-to-model resolution is a linear scan over up to 4096 mappings. The
+   real engine should use a hash/dense table.
 8. The CPU reference iterates blocks 0..4096; the GPU runs one invocation per
    block and uses atomics, so output order differs.
 9. `Vertex::new`'s u8 wraparound and 256-flag behaviour is reproduced exactly
    in `pack_vertex_words`.
+10. The stress block mapping is synthetic (full cubes for everything not
+    air/liquid/small-plant), not the real block models.
 
 ## Integration work needed in the real engine
 
-* Upload one `ModelTable` per asset reload. Build it from `BlockManager`'s
-  `ModelMesh`s, mapping `BlockstateKey` (`block << 16 | augment`) to a model
-  index. Raise the fixed limits (or switch to offset arrays) because vanilla
-  models can exceed 32 models / 96 faces.
+* Upload one `ModelTable` per asset reload from `BlockManager`'s `ModelMesh`s,
+  mapping `BlockstateKey` (`block << 16 | augment`) to a model index with a
+  hash/dense table. The 64-variant table used by the stress harness is only a
+  stand-in; real models can have more faces and non-cube geometry.
 * Feed `SectionInput` from `section_feed.rs` (palette + 4096 indices + light
   bytes). Consider packing four light bytes per `u32` to cut bandwidth.
 * Provide the 3x3x3 neighbourhood for boundary culling, AO and light. Either
@@ -189,9 +296,9 @@ non-deterministic order.
   separate problem.
 * Use GPU-side allocation without readback: atomic append into a shared mesh
   buffer, then write indirect draw arguments on the GPU (or a prefix-sum pass
-  for deterministic slots). The current readback is only for validation.
+  for deterministic slots). The stress readback is validation-only.
 * Handle overflow with a two-pass/compaction design instead of stopping at a
-  fixed capacity.
+  fixed per-section capacity.
 * Replace the single tint colour with per-block biome tint input.
 * Add section origin/rebase when writing into the global mesh; the prototype
   stores section-local 0..256 positions.
@@ -203,10 +310,13 @@ non-deterministic order.
 
 ## Performance caveats
 
-These numbers are single-section latency, not engine throughput. Per-section
-dispatch overhead and the readback dominate: GPU is not faster than the CPU on
-one 1536-face section (about 206µs GPU vs 477µs release CPU in the run above;
-expect run-to-run variance). A real integration would batch many sections per
-submit and never synchronise/read back per section, which is where the GPU path
-can win. Timestamp queries and a multi-section batch are the obvious next
-measurements.
+* Numbers are from one machine/run; expect variance, especially GPU wall time
+  (Metal command submission and readback mapping).
+* GPU kernel timestamps are the closest measurement to pure meshing; the
+  end-to-end throughput also includes per-section input conversion and buffer
+  uploads (111.6 ms of the 404 ms run).
+* GPU faces/s uses CPU-computed face counts as the denominator. Only the 5,000
+  correctness sections were compared byte-for-byte; the other 15,000 use the
+  same inputs, table and proven kernel path.
+* The dense case is intentionally artificial and is not representative of the
+  mixed world workload.

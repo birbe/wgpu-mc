@@ -1,8 +1,13 @@
-//! rust-gpu compute kernel: one invocation meshes one block of a 16^3 section.
+//! rust-gpu compute kernels for the shared section mesher.
 //!
-//! The kernel calls the exact same [`shared_mesh::mesh_block`] traversal and
-//! encoding helpers as the CPU reference. Only face/vertex reservation is
-//! GPU-specific (atomics on two counters).
+//! * `main` meshes one section (used by the small correctness harness).
+//! * `main_batch` meshes a batch of sections in one dispatch; each section
+//!   owns a fixed output slot so the host can read back and compare sections
+//!   independently.
+//!
+//! Both call the exact same [`shared_mesh::mesh_block`] traversal and encoding
+//! helpers as the CPU reference. Only face/vertex reservation is GPU-specific
+//! (atomics on two per-section counters).
 
 #![cfg_attr(target_arch = "spirv", no_std)]
 // `target_arch = "spirv"` (and the `#[spirv]` macro's internal cfgs) only
@@ -12,8 +17,8 @@
 
 use shared_mesh::{
     BLOCK_COUNT, COUNTER_FACE, COUNTER_INDEX, COUNTER_OVERFLOW, COUNTER_VERTEX, INDICES_PER_FACE,
-    MAX_INDICES, MAX_VERTICES, MeshSink, ModelTable, SectionInput, VERTEX_WORDS, VERTICES_PER_FACE,
-    mesh_block,
+    MAX_INDICES, MAX_VERTEX_WORDS, MAX_VERTICES, MeshSink, ModelTable, SectionInput, VERTEX_WORDS,
+    VERTICES_PER_FACE, mesh_block,
 };
 use spirv_std::arch::atomic_i_add;
 use spirv_std::glam::UVec3;
@@ -23,44 +28,42 @@ struct GpuSink<'a> {
     vertices: &'a mut [u32],
     indices: &'a mut [u32],
     counters: &'a mut [u32],
+    vertex_word_offset: usize,
+    index_offset: usize,
+    counter_offset: usize,
 }
 
-impl MeshSink for GpuSink<'_> {
-    fn reserve_face(&mut self) -> Option<(u32, u32)> {
-        let vertex_base = unsafe {
-            atomic_i_add::<
-                u32,
-                { shared_mesh::ATOMIC_SCOPE_DEVICE },
-                { shared_mesh::ATOMIC_SEMANTICS_UNIFORM },
-            >(&mut self.counters[COUNTER_VERTEX], VERTICES_PER_FACE)
-        };
-        let index_base = unsafe {
-            atomic_i_add::<
-                u32,
-                { shared_mesh::ATOMIC_SCOPE_DEVICE },
-                { shared_mesh::ATOMIC_SEMANTICS_UNIFORM },
-            >(&mut self.counters[COUNTER_INDEX], INDICES_PER_FACE)
-        };
-
-        if vertex_base as usize + VERTICES_PER_FACE as usize > self.vertices.len() / VERTEX_WORDS
-            || index_base as usize + INDICES_PER_FACE as usize > self.indices.len()
-        {
-            self.counters[COUNTER_OVERFLOW] = 1;
-            return None;
-        }
-
+impl GpuSink<'_> {
+    #[inline]
+    fn atomic_add(&mut self, counter: usize, value: u32) -> u32 {
         unsafe {
             atomic_i_add::<
                 u32,
                 { shared_mesh::ATOMIC_SCOPE_DEVICE },
                 { shared_mesh::ATOMIC_SEMANTICS_UNIFORM },
-            >(&mut self.counters[COUNTER_FACE], 1);
+            >(&mut self.counters[self.counter_offset + counter], value)
         }
+    }
+}
+
+impl MeshSink for GpuSink<'_> {
+    fn reserve_face(&mut self) -> Option<(u32, u32)> {
+        let vertex_base = self.atomic_add(COUNTER_VERTEX, VERTICES_PER_FACE);
+        let index_base = self.atomic_add(COUNTER_INDEX, INDICES_PER_FACE);
+
+        if vertex_base as usize + VERTICES_PER_FACE as usize > MAX_VERTICES
+            || index_base as usize + INDICES_PER_FACE as usize > MAX_INDICES
+        {
+            self.counters[self.counter_offset + COUNTER_OVERFLOW] = 1;
+            return None;
+        }
+
+        self.atomic_add(COUNTER_FACE, 1);
         Some((vertex_base, index_base))
     }
 
     fn write_vertex(&mut self, index: u32, words: [u32; VERTEX_WORDS]) {
-        let base = index as usize * VERTEX_WORDS;
+        let base = self.vertex_word_offset + index as usize * VERTEX_WORDS;
         let mut i = 0;
         while i < VERTEX_WORDS {
             self.vertices[base + i] = words[i];
@@ -69,7 +72,7 @@ impl MeshSink for GpuSink<'_> {
     }
 
     fn write_index(&mut self, index: u32, value: u32) {
-        self.indices[index as usize] = value;
+        self.indices[self.index_offset + index as usize] = value;
     }
 }
 
@@ -91,12 +94,46 @@ pub fn main(
         vertices: out_vertices,
         indices: out_indices,
         counters,
+        vertex_word_offset: 0,
+        index_offset: 0,
+        counter_offset: 0,
     };
     mesh_block(section, table, block, &mut sink);
 }
 
-// Keep the buffer-capacity constants referenced from the shader so the SPIR-V
-// and the host-side allocations cannot silently diverge.
+#[spirv(compute(threads(64)))]
+pub fn main_batch(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] sections: &[SectionInput],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] table: &ModelTable,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] out_vertices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out_indices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counters: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] params: &[u32],
+) {
+    // params[0] = number of live sections in this batch. The section buffer is
+    // allocated for the maximum batch size, so the runtime array length alone
+    // is not enough.
+    let section_count = params[0] as usize;
+    let gid = global_id.x as usize;
+    if gid >= section_count * BLOCK_COUNT {
+        return;
+    }
+
+    let section_index = gid / BLOCK_COUNT;
+    let block = gid % BLOCK_COUNT;
+
+    let mut sink = GpuSink {
+        vertices: out_vertices,
+        indices: out_indices,
+        counters,
+        vertex_word_offset: section_index * MAX_VERTEX_WORDS,
+        index_offset: section_index * MAX_INDICES,
+        counter_offset: section_index * 4,
+    };
+    mesh_block(&sections[section_index], table, block, &mut sink);
+}
+
 const _: () = {
     assert!(MAX_VERTICES % VERTICES_PER_FACE as usize == 0);
     assert!(MAX_INDICES == MAX_VERTICES / 4 * 6);
