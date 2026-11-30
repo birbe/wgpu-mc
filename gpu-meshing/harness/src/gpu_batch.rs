@@ -105,7 +105,7 @@ impl BatchMesher {
         });
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("demo params"),
-            contents: &[0u8; 16],
+            contents: &[0u8; 32],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let counter_staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -195,7 +195,16 @@ impl BatchMesher {
         queue.write_buffer(&self.section_buf, 0, unsafe {
             std::slice::from_raw_parts(inputs.as_ptr().cast::<u8>(), std::mem::size_of_val(inputs))
         });
-        let params = [inputs.len() as u32, 0, 0, 0];
+        let params = [
+            inputs.len() as u32,
+            shared_mesh::MAX_VERTICES as u32,
+            shared_mesh::MAX_INDICES as u32,
+            MAX_VERTEX_WORDS as u32,
+            MAX_INDICES as u32,
+            0,
+            0,
+            0,
+        ];
         queue.write_buffer(&self.params_buf, 0, unsafe {
             std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), std::mem::size_of_val(&params))
         });

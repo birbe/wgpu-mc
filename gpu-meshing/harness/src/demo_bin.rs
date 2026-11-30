@@ -15,6 +15,7 @@ use egui::{Color32, RichText};
 use glam::{Mat4, Vec3};
 use gpu_meshing_harness::cmp::{CpuMesh, mesh_cpu};
 use gpu_meshing_harness::gpu_batch::BatchMesher;
+use gpu_meshing_harness::gpu_driven;
 use gpu_meshing_harness::terrain::{
     RenderVertex, SectionMeshRef, TerrainMesh, build_terrain, select_sections,
 };
@@ -37,22 +38,32 @@ struct Opts {
     cpu_seconds: f64,
     gpu_seconds: f64,
     smoke: Option<usize>,
+    classic: bool,
+    verify: Option<usize>,
+    slot_faces: usize,
+    max_distance: f32,
 }
 
 fn usage() -> &'static str {
     "demo [--world PATH] [--sections N] [--cpu-seconds S] [--gpu-seconds S] [--smoke N]\n\
-     Defaults: --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld\n\
-               --sections 128 --cpu-seconds 5 --gpu-seconds 5\n\
-     --smoke N renders N frames offscreen (no window) and exits."
+     Defaults: GPU-driven mode, --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld\n\
+               --sections 256 --slot-faces 4096 --max-distance 9.5\n\
+     --smoke N renders N frames offscreen (no window) and exits.\n\
+     --verify N compares N sections against the CPU reference.\n\
+     --classic runs the old alternating CPU/GPU demo with --cpu-seconds/--gpu-seconds."
 }
 
 fn parse_args() -> Result<Opts, String> {
     let mut o = Opts {
         world: PathBuf::from(DEFAULT_WORLD),
-        sections: 128,
+        sections: 256,
         cpu_seconds: 5.0,
         gpu_seconds: 5.0,
         smoke: None,
+        classic: false,
+        verify: None,
+        slot_faces: 4096,
+        max_distance: 9.5,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -89,6 +100,25 @@ fn parse_args() -> Result<Opts, String> {
                         .max(1),
                 )
             }
+            "--classic" => o.classic = true,
+            "--verify" => {
+                o.verify = Some(
+                    next("--verify")?
+                        .parse::<usize>()
+                        .map_err(|e| format!("--verify: {e}"))?
+                        .max(1),
+                )
+            }
+            "--slot-faces" => {
+                o.slot_faces = next("--slot-faces")?
+                    .parse()
+                    .map_err(|e| format!("--slot-faces: {e}"))?
+            }
+            "--max-distance" => {
+                o.max_distance = next("--max-distance")?
+                    .parse()
+                    .map_err(|e| format!("--max-distance: {e}"))?
+            }
             "-h" | "--help" => {
                 std::process::exit(0);
             }
@@ -104,6 +134,18 @@ fn parse_args() -> Result<Opts, String> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let opts = parse_args()?;
+    if let Some(n) = opts.verify {
+        return gpu_driven::run_verify(&opts.world, opts.sections, n);
+    }
+    if !opts.classic {
+        return gpu_driven::run(gpu_driven::Options {
+            world: opts.world,
+            sections: opts.sections,
+            slot_faces: opts.slot_faces,
+            max_distance: opts.max_distance,
+            smoke: opts.smoke,
+        });
+    }
     let data = load_demo_data(&opts)?;
     println!(
         "demo terrain: {} sections from {}  data versions {:?}",

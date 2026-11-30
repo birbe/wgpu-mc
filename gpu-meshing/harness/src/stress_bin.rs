@@ -818,7 +818,7 @@ impl GpuMesher {
         });
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("params"),
-            contents: &[0u8; 16],
+            contents: &[0u8; 32],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let counter_staging = device.create_buffer(&wgpu::BufferDescriptor {

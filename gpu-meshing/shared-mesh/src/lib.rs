@@ -138,7 +138,11 @@ pub struct SectionInput {
     pub palette_len: u32,
     /// ARGB colour returned by the biome tint provider for tinted faces.
     pub tint_color: u32,
-    pub _pad: [u32; 2],
+    /// Demo/GPU-driven render path packs this into the high bits of the vertex
+    /// `sprite_layer` field (low 3 bits remain the sprite layer). 0 for the
+    /// CPU/stress paths.
+    pub section_id: u32,
+    pub _pad: u32,
 }
 
 impl SectionInput {
@@ -149,7 +153,8 @@ impl SectionInput {
             light: [0; BLOCK_COUNT],
             palette_len: 0,
             tint_color: 0xffff_ffff,
-            _pad: [0; 2],
+            section_id: 0,
+            _pad: 0,
         }
     }
 }
@@ -444,7 +449,7 @@ pub fn mesh_block<S: MeshSink>(
                 lp,
                 normal_code,
                 uv,
-                face.sprite_layer,
+                face.sprite_layer | (section.section_id << 3),
                 light,
                 ao,
                 color,

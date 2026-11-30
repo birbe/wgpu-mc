@@ -17,8 +17,8 @@
 
 use shared_mesh::{
     BLOCK_COUNT, COUNTER_FACE, COUNTER_INDEX, COUNTER_OVERFLOW, COUNTER_VERTEX, INDICES_PER_FACE,
-    MAX_INDICES, MAX_VERTEX_WORDS, MAX_VERTICES, MeshSink, ModelTable, SectionInput, VERTEX_WORDS,
-    VERTICES_PER_FACE, mesh_block,
+    MAX_INDICES, MAX_VERTICES, MeshSink, ModelTable, SectionInput, VERTEX_WORDS, VERTICES_PER_FACE,
+    mesh_block,
 };
 use spirv_std::arch::atomic_i_add;
 use spirv_std::glam::UVec3;
@@ -31,6 +31,8 @@ struct GpuSink<'a> {
     vertex_word_offset: usize,
     index_offset: usize,
     counter_offset: usize,
+    vertex_capacity: u32,
+    index_capacity: u32,
 }
 
 impl GpuSink<'_> {
@@ -51,8 +53,8 @@ impl MeshSink for GpuSink<'_> {
         let vertex_base = self.atomic_add(COUNTER_VERTEX, VERTICES_PER_FACE);
         let index_base = self.atomic_add(COUNTER_INDEX, INDICES_PER_FACE);
 
-        if vertex_base as usize + VERTICES_PER_FACE as usize > MAX_VERTICES
-            || index_base as usize + INDICES_PER_FACE as usize > MAX_INDICES
+        if vertex_base + VERTICES_PER_FACE > self.vertex_capacity
+            || index_base + INDICES_PER_FACE > self.index_capacity
         {
             self.counters[self.counter_offset + COUNTER_OVERFLOW] = 1;
             return None;
@@ -97,6 +99,8 @@ pub fn main(
         vertex_word_offset: 0,
         index_offset: 0,
         counter_offset: 0,
+        vertex_capacity: MAX_VERTICES as u32,
+        index_capacity: MAX_INDICES as u32,
     };
     mesh_block(section, table, block, &mut sink);
 }
@@ -115,6 +119,10 @@ pub fn main_batch(
     // allocated for the maximum batch size, so the runtime array length alone
     // is not enough.
     let section_count = params[0] as usize;
+    let vertex_capacity = params[1];
+    let index_capacity = params[2];
+    let vertex_slot_words = params[3] as usize;
+    let index_slot_words = params[4] as usize;
     let gid = global_id.x as usize;
     if gid >= section_count * BLOCK_COUNT {
         return;
@@ -127,9 +135,11 @@ pub fn main_batch(
         vertices: out_vertices,
         indices: out_indices,
         counters,
-        vertex_word_offset: section_index * MAX_VERTEX_WORDS,
-        index_offset: section_index * MAX_INDICES,
+        vertex_word_offset: section_index * vertex_slot_words,
+        index_offset: section_index * index_slot_words,
         counter_offset: section_index * 4,
+        vertex_capacity,
+        index_capacity,
     };
     mesh_block(&sections[section_index], table, block, &mut sink);
 }

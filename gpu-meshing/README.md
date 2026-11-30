@@ -85,13 +85,20 @@ cd /Users/river/wgpu-mc-gpumeshing/gpu-meshing
 # Small hand-built sample: 46 faces after interior culling.
 cargo run -p gpu-meshing-harness
 
-# Interactive demo: real window, 128 sections, 5s CPU + 5s GPU display.
+# GPU-driven demo (default): 256 persistent sections, GPU meshing once,
+# per-frame GPU culling, indirect draws, spinning camera.
 cargo run --release -p gpu-meshing-harness --bin demo -- \
   --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld \
-  --sections 128 --cpu-seconds 5 --gpu-seconds 5
+  --sections 256 --slot-faces 4096 --max-distance 9.5
 
-# Headless smoke: render N frames offscreen to target/demo_smoke.ppm and exit.
+# GPU-driven headless smoke: offscreen frames + HUD, pixel check, then exits.
 cargo run --release -p gpu-meshing-harness --bin demo -- --smoke 5
+
+# GPU meshing vs CPU reference on a sample of sections.
+cargo run --release -p gpu-meshing-harness --bin demo -- --verify 256
+
+# Old alternating CPU/GPU demo (2s label + 5s render per phase).
+cargo run --release -p gpu-meshing-harness --bin demo -- --classic --sections 128
 
 # Real-world stress run (defaults: 20k throughput, 5k correctness, batch 32).
 cargo run --release -p gpu-meshing-harness --bin stress -- \
@@ -252,7 +259,181 @@ Methodology:
   happens while parsing 442k section entries; the retained cache is only
   157 MiB.
 
-## Interactive CPU-vs-GPU demo
+## GPU-driven terrain pipeline
+
+The default `demo` path is now GPU-only. It was added in
+`harness/src/gpu_driven.rs` and uses the existing rust-gpu mesher for the
+one-time mesh pass.
+
+### Actual runtime capabilities (Apple M5 Max, Metal)
+
+Probe: `cargo run --release -p gpu-meshing-harness --example caps`
+
+| Capability | Result |
+| --- | --- |
+| `multi_draw_indexed_indirect` | available (core indirect execution, downlevel `INDIRECT_EXECUTION=true`) |
+| `Features::MULTI_DRAW_INDIRECT_COUNT` | **false** |
+| `Features::INDIRECT_FIRST_INSTANCE` | true |
+| `Features::TIMESTAMP_QUERY` | true (`TIMESTAMP_QUERY_INSIDE_PASSES=false`) |
+| `Features::IMMEDIATES` | true |
+| max storage buffers / shader stage | 29 |
+| max storage buffer binding | 4096 MiB |
+| max buffer size | 4096 MiB |
+
+Because `MULTI_DRAW_INDIRECT_COUNT` is unavailable, the renderer issues **one
+`multi_draw_indexed_indirect` with a fixed maximum command count** (section
+count). Culling writes compacted commands into the front of the indirect
+buffer; the buffer is cleared each frame so unused commands have
+`index_count=0` and draw nothing. There is no CPU draw loop.
+
+### Architecture as built
+
+1. **Persistent section data.** All `SectionInput`s (palette/indices/light +
+   origin-derived section id) are uploaded once into a resident storage
+   buffer. `GpuDrivenTerrain::upload_section` can re-upload one changed section
+   (currently followed by `mesh_all`; a dirty-list mesh dispatch is future
+   work). The default demo never re-uploads or re-meshes after startup.
+2. **One-time fixed-slot GPU meshing.** `main_batch` writes each section into a
+   private vertex/index slot. The slot stride is explicit
+   (`--slot-faces`, default 4096 faces). Overflow is detected per section from
+   the atomic counters and counted in the stats buffer; a section that
+   overflows is not drawn (neighbors are never touched).
+3. **GPU culling.** A `cull_main` compute pass reads per-section sphere
+   metadata, checks frustum planes (extracted from the view-projection matrix)
+   and a distance limit, atomically appends to `visible[]` and to a stats
+   buffer, and writes `DrawIndexedIndirectArgs` with
+   `first_index = section_id * index_slot`, `base_vertex = section_id *
+   vertices_per_slot`.
+4. **Indirect rendering.** A packed-vertex shader decodes the existing 16-byte
+   vertex layout directly (position, normal/light/AO/tint) and reads the
+   section origin from a metadata storage buffer. The section id is packed into
+   the high bits of the vertex `sprite_layer` field (low 3 bits remain the
+   sprite layer), so no extra vertex attribute is needed.
+5. **No mesh readback.** The mesh pass never reads vertices/indices back.
+   Draw-call decisions are entirely GPU-side. A 16-byte stats buffer (visible /
+   overflow / empty counts) plus timestamp results are copied back roughly
+   once per second **for the HUD only**; they are never used for uploads or
+   draws. No mesh data is read back.
+6. **HUD.** Sections total / drawn / culled / overflow, one-time mesh time,
+   per-frame cull+draw timestamp (or cull-only when Metal reorders the render
+   timestamp), mesh memory, section slot capacity, and the indirect-draw mode.
+
+The camera orbits the same normalized terrain as before. `--classic` still
+runs the older alternating CPU-vs-GPU demo.
+
+### Commands
+
+```sh
+cd /Users/river/wgpu-mc-gpumeshing/gpu-meshing
+
+# Windowed GPU-driven demo (default).
+cargo run --release -p gpu-meshing-harness --bin demo -- \
+  --sections 256 --slot-faces 4096 --max-distance 9.5
+
+# Headless GPU-driven smoke (default demo path; writes target/gpu_driven_smoke.ppm).
+cargo run --release -p gpu-meshing-harness --bin demo -- --smoke 5
+
+# Correctness sample against the CPU reference (no window).
+cargo run --release -p gpu-meshing-harness --bin demo -- --verify 256
+
+# Feature/limit probe.
+cargo run --release -p gpu-meshing-harness --example caps
+
+# Legacy alternating demo.
+cargo run --release -p gpu-meshing-harness --bin demo -- --classic --sections 128
+```
+
+### Measured GPU-driven results
+
+Smoke, 256 sections / 4096-face slots / max-distance 9.5 (one run):
+
+```
+GPU mesh: 14.39 ms, 256 sections, 96.3 MiB mesh memory
+smoke render: 5 frames, drawn 254 / 256, overflow 0,
+              frame 0.008 ms (cull timestamp; render timestamp reordered),
+              347409 non-bg px, 3364 text px
+SMOKE PASS
+```
+
+During the same 5-frame smoke run the first stats readback reported
+`drawn 251/256`, `cull+draw 1.790 ms`; the final readback reported 254/256 and a
+reordered render timestamp, so the HUD fell back to cull-only 0.008 ms. The
+cull+draw GPU time is therefore roughly 1–2 ms when Metal orders both timestamp
+pairs; the render-pass timestamp is not always ordered.
+
+Culling behavior:
+
+* `--max-distance 9.5`: 252–254 of 256 sections drawn, 2–4 culled; terrain is
+  visually complete.
+* `--max-distance 8`: ~123/256 drawn (visible holes, useful for demonstrating
+  culling).
+* `--slot-faces 512` overflow test: mesh 10.16 ms, 54/256 drawn,
+  **202 overflow**, 19.3 MiB mesh memory. Overflow is counted and those
+  sections are skipped; no neighbor corruption.
+
+Correctness: `--verify 256` compared 256 sections / 317,466 faces against
+`mesh_cpu` and `cmp::compare`:
+
+```
+verify: 256 sections, 317466 faces, 0 mismatches
+VERIFY PASS
+```
+
+Windowed verification (three 20 s bursts, 256 sections, max-distance 9.5):
+all three created a 2560×1440 window, logged `GPU mesh: 18.74 / 90.37 /
+16.81 ms`, stayed alive until killed, and left no processes. In this
+background/locked macOS session the Metal surface reported
+`timeout/occluded`, so the HUD was not captured from the window; the identical
+GPU-driven render path and HUD were verified by the pixel-checked offscreen
+smoke image. Window creation is logged
+(`window: visible=Some(true) minimized=Some(false)`).
+
+### Memory math and limits
+
+Per section (16-byte vertices, 32-bit indices):
+
+```
+SectionInput            33,808 B
+vertex slot   F*4*16      F*64 B
+index slot    F*6*4       F*24 B
+meta + draw + counters     68 B
+----------------------------------
+total                 ~F*88 + 33,876 B
+```
+
+For `F=4096`, that is ~394 KB/section. The measured 256-section mesh buffer is
+96.3 MiB (64 MiB vertices + 24 MiB indices + 8.5 MiB inputs + metadata).
+
+| Sections | Mesh memory @ F=4096 | Single vertex buffer |
+| --- | --- | --- |
+| 256 (default) | 96.3 MiB | 64 MiB |
+| 1,089 (RD 16) | ~409 MiB | ~273 MiB |
+| 4,225 (RD 32) | ~1.55 GiB | ~1.03 GiB |
+
+RD 16/32 exceeds the WebGPU default 128 MiB storage-binding limit for the
+single vertex buffer; this adapter allows 4 GiB, but a portable engine must
+split buffers or use multiple bind groups. The fixed 4096-face slot covers the
+largest real section observed in this world (3,512 faces); smaller slots
+(e.g. 512) overflow and are counted/skipped. RD 32 with fixed slots is the
+point where memory, not culling, becomes the limiting factor.
+
+Known limits/caveats:
+
+* No `MULTI_DRAW_INDIRECT_COUNT`: one multi-draw with `section_count` command
+  slots per frame; culled slots are zero-count commands. This is O(total
+  sections) command-buffer work, not O(visible).
+* Mesh update API is partial: a single changed section can be re-uploaded, but
+  the demo re-meshes the whole resident set if that happens. Dirty-list mesh
+  dispatch is future work.
+* Stats/timestamps use a throttled, non-blocking-for-submission readback for
+  HUD numbers; no mesh vertices are ever read back.
+* Metal timestamp writes across render passes are not always ordered; the HUD
+  detects and falls back to cull-only timing.
+* This macOS session is a background launchd session: windows are created and
+  visible but the Metal surface is occluded. An interactive login session is
+  required to see the window; the offscreen smoke path proves the renderer.
+
+## Classic CPU-vs-GPU demo (`--classic`)
 
 `bin/demo` opens a real winit/macOS window (wgpu/Metal) and loops forever:
 

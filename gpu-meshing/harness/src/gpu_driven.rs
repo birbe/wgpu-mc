@@ -1,0 +1,2060 @@
+//! GPU-driven terrain prototype: persistent section data, one-time GPU meshing,
+//! per-frame GPU culling into indirect commands, and indirect rendering.
+//!
+//! Default demo: no CPU meshing and no per-frame readback. A small stats buffer
+//! (visible/overflow counts + timestamps) is copied back roughly once per
+//! second only for the HUD; it is never used to decide draws.
+
+use std::borrow::Cow;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use bytemuck::{Pod, Zeroable};
+use egui::{Color32, RichText};
+use glam::{Mat4, Vec3};
+use shared_mesh::{ModelTable, SectionInput};
+use wgpu::util::DeviceExt;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use crate::cmp::{self, mesh_cpu};
+use crate::gpu_batch::BatchMesher;
+use crate::terrain::select_sections;
+use crate::world::{
+    LoadOptions, SectionSource, build_model_table, discover_region_dirs, load_world,
+    shuffled_indices,
+};
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub world: PathBuf,
+    pub sections: usize,
+    pub slot_faces: usize,
+    pub max_distance: f32,
+    pub smoke: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GpuStats {
+    pub drawn: u32,
+    pub overflow: u32,
+    pub empty: u32,
+    pub frame_ms: f32,
+    pub render_valid: bool,
+    pub readback_age: u32,
+    pub valid: bool,
+}
+
+impl Default for GpuStats {
+    fn default() -> Self {
+        Self {
+            drawn: 0,
+            overflow: 0,
+            empty: 0,
+            frame_ms: 0.0,
+            render_valid: false,
+            readback_age: 0,
+            valid: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct SceneUniform {
+    view_proj: [[f32; 4]; 4],
+    center: [f32; 4],
+    camera: [f32; 4],
+    // scale, max_distance, section_count, 0
+    params: [f32; 4],
+    // index_capacity, vertex_slot_words, index_slot_words, 0
+    slots: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SectionMeta {
+    origin: [f32; 4],
+    center_radius: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DrawArgs {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+}
+
+const CULL_SHADER: &str = r#"
+struct Scene {
+    view_proj: mat4x4<f32>,
+    center: vec4<f32>,
+    camera: vec4<f32>,
+    params: vec4<f32>,   // scale, max_distance, section_count, -
+    slots: vec4<u32>,    // index_capacity, vertex_slot_words, index_slot_words, -
+};
+struct Meta {
+    origin: vec4<f32>,
+    center_radius: vec4<f32>,
+};
+struct Draw {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(0) @binding(1) var<storage, read> section_data: array<Meta>;
+@group(0) @binding(2) var<storage, read> counters: array<u32>;
+@group(0) @binding(3) var<storage, read_write> draws: array<Draw>;
+@group(0) @binding(4) var<storage, read_write> visible: array<u32>;
+@group(0) @binding(5) var<storage, read_write> stats: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn cull_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let count = u32(scene.params.z);
+    if (i >= count) { return; }
+
+    let base = i * 4u;
+    let vertex_count = counters[base];
+    let index_count = counters[base + 1u];
+    let overflow = counters[base + 3u];
+    if (overflow != 0u) {
+        atomicAdd(&stats[1], 1u);
+        return;
+    }
+    if (vertex_count == 0u) {
+        atomicAdd(&stats[2], 1u);
+        return;
+    }
+
+    let c = section_data[i].center_radius.xyz;
+    let r = section_data[i].center_radius.w;
+    if (distance(scene.camera.xyz, c) > scene.params.y + r) { return; }
+
+    // Frustum planes from the view-projection matrix (wgpu depth 0..1).
+    let vp = scene.view_proj;
+    let row0 = vec4<f32>(vp[0].x, vp[1].x, vp[2].x, vp[3].x);
+    let row1 = vec4<f32>(vp[0].y, vp[1].y, vp[2].y, vp[3].y);
+    let row2 = vec4<f32>(vp[0].z, vp[1].z, vp[2].z, vp[3].z);
+    let row3 = vec4<f32>(vp[0].w, vp[1].w, vp[2].w, vp[3].w);
+    let planes = array<vec4<f32>, 6>(
+        row3 + row0, // left
+        row3 - row0, // right
+        row3 + row1, // bottom
+        row3 - row1, // top
+        row2,        // near
+        row3 - row2, // far
+    );
+    for (var p = 0u; p < 6u; p++) {
+        if (dot(planes[p].xyz, c) + planes[p].w < -r) { return; }
+    }
+
+    let slot = atomicAdd(&stats[0], 1u);
+    visible[slot] = i;
+    let index_capacity = scene.slots.x;
+    draws[slot] = Draw(
+        min(index_count, index_capacity),
+        1u,
+        i * scene.slots.z,
+        i32(i * scene.slots.y),
+        0u,
+    );
+}
+"#;
+
+const RENDER_SHADER: &str = r#"
+struct Scene {
+    view_proj: mat4x4<f32>,
+    center: vec4<f32>,
+    camera: vec4<f32>,
+    params: vec4<f32>,
+    slots: vec4<u32>,
+};
+struct Meta {
+    origin: vec4<f32>,
+    center_radius: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(0) @binding(1) var<storage, read> section_data: array<Meta>;
+
+struct VsIn {
+    @location(0) pos_flags: vec4<u32>,
+    @location(1) uv: vec2<u32>,
+    @location(2) sprite_light: vec2<u32>,
+    @location(3) color: vec4<u32>,
+};
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
+fn layer_color(layer: u32) -> vec3<f32> {
+    switch layer {
+        case 0u: { return vec3<f32>(0.55, 0.55, 0.60); }
+        case 1u: { return vec3<f32>(0.45, 0.30, 0.18); }
+        case 2u: { return vec3<f32>(0.30, 0.50, 0.22); }
+        case 3u: { return vec3<f32>(0.36, 0.68, 0.26); }
+        case 4u: { return vec3<f32>(0.42, 0.28, 0.14); }
+        case 5u: { return vec3<f32>(0.18, 0.45, 0.18); }
+        case 6u: { return vec3<f32>(0.78, 0.70, 0.48); }
+        default: { return vec3<f32>(0.26, 0.46, 0.72); }
+    }
+}
+
+fn normal_shade(code: u32) -> f32 {
+    switch code {
+        case 1u: { return 0.72; }
+        case 2u: { return 0.88; }
+        case 3u: { return 1.00; }
+        case 4u: { return 0.55; }
+        case 5u: { return 0.80; }
+        case 6u: { return 0.66; }
+        default: { return 0.90; }
+    }
+}
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    let flags = in.pos_flags.w & 7u;
+    var p = vec3<u32>(in.pos_flags.x, in.pos_flags.y, in.pos_flags.z);
+    if ((flags & 1u) != 0u) { p.x = p.x + 256u; }
+    if ((flags & 2u) != 0u) { p.y = p.y + 256u; }
+    if ((flags & 4u) != 0u) { p.z = p.z + 256u; }
+
+    let section_id = in.sprite_light.x >> 3u;
+    let layer = in.sprite_light.x & 7u;
+    let light = in.sprite_light.y & 0xffu;
+    let ao = (in.sprite_light.y >> 8u) & 0xffu;
+    let normal_code = in.pos_flags.w >> 3u;
+
+    let origin = section_data[section_id].origin.xyz;
+    let world = origin + vec3<f32>(f32(p.x), f32(p.y), f32(p.z)) / 16.0;
+    let pos = (world - scene.center.xyz) * scene.params.x;
+
+    let tint = vec3<f32>(f32(in.color.x), f32(in.color.y), f32(in.color.z)) / 255.0;
+    var color = layer_color(layer) * tint;
+    let sky = f32(light >> 4u) / 15.0;
+    let block = f32(light & 15u) / 15.0;
+    let light_factor = 0.35 + 0.65 * max(sky, block);
+    let ao_factor = 0.45 + 0.55 * (min(f32(ao), 3.0) / 3.0);
+    let brightness = clamp(light_factor * ao_factor * normal_shade(normal_code), 0.02, 1.0);
+    color = color * brightness;
+
+    var out: VsOut;
+    out.position = scene.view_proj * vec4<f32>(pos, 1.0);
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
+"#;
+
+#[allow(dead_code)]
+pub struct GpuDrivenTerrain {
+    pub scene: SceneData,
+    pub slot_faces: usize,
+    pub mesh_ms: f64,
+    pub stats: GpuStats,
+    pub mesh_memory_bytes: u64,
+    pub draw_mode: &'static str,
+
+    section_buf: wgpu::Buffer,
+    table_buf: wgpu::Buffer,
+    params_buf: wgpu::Buffer,
+    counter_buf: wgpu::Buffer,
+    vertex_buf: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    meta_buf: wgpu::Buffer,
+    indirect_buf: wgpu::Buffer,
+    visible_buf: wgpu::Buffer,
+    stats_buf: wgpu::Buffer,
+    stats_staging: wgpu::Buffer,
+    scene_buf: wgpu::Buffer,
+
+    mesh_pipeline: wgpu::ComputePipeline,
+    mesh_bind: wgpu::BindGroup,
+    cull_pipeline: wgpu::ComputePipeline,
+    cull_bind: wgpu::BindGroup,
+    render_pipeline: wgpu::RenderPipeline,
+    render_bind: wgpu::BindGroup,
+
+    query_set: Option<wgpu::QuerySet>,
+    timestamp_resolve: Option<wgpu::Buffer>,
+    timestamp_staging: Option<wgpu::Buffer>,
+    timestamp_period_ns: f32,
+
+    vertex_slot_words: u32,
+    index_slot_words: u32,
+    section_count: usize,
+    frame_index: u64,
+    caps: Caps,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    pub backend: wgpu::Backend,
+    pub adapter: [u8; 64],
+    pub multi_draw_indirect_count: bool,
+    pub indirect_first_instance: bool,
+    pub timestamp_query: bool,
+    pub immediates: bool,
+    pub indirect_execution: bool,
+    pub max_storage_buffers: u32,
+    pub max_storage_binding: u64,
+    pub max_buffer_size: u64,
+    pub multi_draw: bool,
+}
+
+impl GpuDrivenTerrain {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: SceneData,
+        slot_faces: usize,
+        max_distance: f32,
+        caps: Caps,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, String> {
+        let section_count = scene.sections.len();
+        if section_count == 0 {
+            return Err("GPU-driven scene has no sections".into());
+        }
+        let slot_faces = slot_faces.max(1);
+        let vertices_per_slot = (slot_faces * 4) as u32;
+        let vertex_slot_words = vertices_per_slot * 4; // 4 u32 words per 16-byte vertex
+        let index_slot_words = (slot_faces * 6) as u32;
+        let index_capacity = index_slot_words;
+        let vertex_capacity = vertices_per_slot;
+
+        let mesh_wgsl = spirv_to_wgsl(include_bytes!(env!("mesher_gpu.spv")))?;
+        let mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("persistent mesh module"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(mesh_wgsl)),
+        });
+        let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cull module"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CULL_SHADER)),
+        });
+        let render_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("render module"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(RENDER_SHADER)),
+        });
+
+        let mesh_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh layout"),
+            entries: &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                storage_entry(4, false),
+                storage_entry(5, true),
+            ],
+        });
+        let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cull layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage_entry_compute(1, true),
+                storage_entry_compute(2, true),
+                storage_entry_compute(3, false),
+                storage_entry_compute(4, false),
+                storage_entry_compute(5, false),
+            ],
+        });
+        let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage_entry_vertex(1, true),
+            ],
+        });
+
+        let mesh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh pl"),
+            bind_group_layouts: &[Some(&mesh_layout)],
+            immediate_size: 0,
+        });
+        let mesh_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("persistent mesh pipeline"),
+            layout: Some(&mesh_pl),
+            module: &mesh_module,
+            entry_point: Some("main_batch"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cull_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cull pl"),
+            bind_group_layouts: &[Some(&cull_layout)],
+            immediate_size: 0,
+        });
+        let cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cull pipeline"),
+            layout: Some(&cull_pl),
+            module: &cull_module,
+            entry_point: Some("cull_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("render pl"),
+            bind_group_layouts: &[Some(&render_layout)],
+            immediate_size: 0,
+        });
+        let attrs = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint8x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint16x2,
+                offset: 4,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint16x2,
+                offset: 8,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint8x4,
+                offset: 12,
+                shader_location: 3,
+            },
+        ];
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: 16,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attrs,
+        };
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("indirect terrain pipeline"),
+            layout: Some(&render_pl),
+            vertex: wgpu::VertexState {
+                module: &render_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &render_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let section_size = std::mem::size_of::<SectionInput>() as u64;
+        let section_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident sections"),
+            size: section_size * section_count as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let table_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident model table"),
+            size: std::mem::size_of::<ModelTable>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params = [
+            section_count as u32,
+            vertex_capacity,
+            index_capacity,
+            vertex_slot_words,
+            index_slot_words,
+            0,
+            0,
+            0,
+        ];
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mesh params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let counter_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh counters"),
+            size: (section_count * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh vertex slots"),
+            size: (section_count * vertex_slot_words as usize * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh index slots"),
+            size: (section_count * index_slot_words as usize * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDEX
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut meta = Vec::with_capacity(section_count);
+        for s in &scene.sections {
+            let ox = s.chunk_x as f32 * 16.0;
+            let oy = s.section_y as f32 * 16.0;
+            let oz = s.chunk_z as f32 * 16.0;
+            let cx = (ox + 8.0 - scene.center[0]) * scene.scale;
+            let cy = (oy + 8.0 - scene.center[1]) * scene.scale;
+            let cz = (oz + 8.0 - scene.center[2]) * scene.scale;
+            let radius = 3f32.sqrt() * 8.0 * scene.scale;
+            meta.push(SectionMeta {
+                origin: [ox, oy, oz, 0.0],
+                center_radius: [cx, cy, cz, radius],
+            });
+        }
+        let meta_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("section meta"),
+            contents: bytemuck::cast_slice(&meta),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("indirect commands"),
+            size: (section_count * std::mem::size_of::<DrawArgs>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let visible_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible section list"),
+            size: (section_count * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu stats"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stats_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu stats staging"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scene_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene uniform"),
+            size: std::mem::size_of::<SceneUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let (query_set, timestamp_resolve, timestamp_staging, timestamp_period_ns) =
+            if caps.timestamp_query {
+                let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("gpu-driven timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 4,
+                });
+                let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timestamp resolve"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timestamp staging"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (
+                    Some(qs),
+                    Some(resolve),
+                    Some(staging),
+                    queue.get_timestamp_period(),
+                )
+            } else {
+                (None, None, None, 0.0)
+            };
+
+        let mesh_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh bind"),
+            layout: &mesh_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: section_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vertex_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: index_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: counter_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let cull_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cull bind"),
+            layout: &cull_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: meta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: counter_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: indirect_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: visible_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: stats_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let render_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("render bind"),
+            layout: &render_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: meta_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let inputs: Vec<SectionInput> = scene
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut input = s.to_input();
+                input.section_id = i as u32;
+                input
+            })
+            .collect();
+        queue.write_buffer(&section_buf, 0, unsafe {
+            std::slice::from_raw_parts(
+                inputs.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(inputs.as_slice()),
+            )
+        });
+        queue.write_buffer(&table_buf, 0, struct_bytes(&scene.table));
+        let terrain = Self {
+            scene,
+            slot_faces,
+            mesh_ms: 0.0,
+            stats: GpuStats::default(),
+            mesh_memory_bytes: (section_count * vertex_slot_words as usize * 4
+                + section_count * index_slot_words as usize * 4
+                + section_count * section_size as usize
+                + section_count * std::mem::size_of::<SectionMeta>()
+                + section_count * std::mem::size_of::<DrawArgs>()
+                + section_count * 4
+                + 16
+                + std::mem::size_of::<ModelTable>()) as u64,
+            draw_mode: if caps.multi_draw {
+                "1 multi-draw indirect (fixed max command count)"
+            } else {
+                "one indirect draw per section slot"
+            },
+            section_buf,
+            table_buf,
+            params_buf,
+            counter_buf,
+            vertex_buf,
+            index_buf,
+            meta_buf,
+            indirect_buf,
+            visible_buf,
+            stats_buf,
+            stats_staging,
+            scene_buf,
+            mesh_pipeline,
+            mesh_bind,
+            cull_pipeline,
+            cull_bind,
+            render_pipeline,
+            render_bind,
+            query_set,
+            timestamp_resolve,
+            timestamp_staging,
+            timestamp_period_ns,
+            vertex_slot_words,
+            index_slot_words,
+            section_count,
+            frame_index: 0,
+            caps,
+        };
+        terrain.write_scene(
+            queue,
+            Mat4::IDENTITY,
+            Vec3::new(7.0, 4.0, 7.0),
+            max_distance,
+        );
+        Ok(terrain)
+    }
+
+    /// One-time GPU meshing. Only called for initial load or changed sections.
+    pub fn mesh_all(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+        let start = Instant::now();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("persistent mesh dispatch"),
+        });
+        encoder.clear_buffer(&self.counter_buf, 0, Some((self.section_count * 16) as u64));
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("persistent mesh pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.mesh_pipeline);
+            pass.set_bind_group(0, &self.mesh_bind, &[]);
+            pass.dispatch_workgroups(
+                ((self.section_count * shared_mesh::BLOCK_COUNT) as u32).div_ceil(64),
+                1,
+                1,
+            );
+        }
+        queue.submit(Some(encoder.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        self.mesh_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    /// Re-upload one changed section. The caller should re-run [`Self::mesh_all`]
+    /// (or a future dirty-list mesh pass) afterwards.
+    pub fn upload_section(&self, queue: &wgpu::Queue, index: usize, input: &SectionInput) {
+        let offset = index * std::mem::size_of::<SectionInput>();
+        queue.write_buffer(&self.section_buf, offset as u64, struct_bytes(input));
+    }
+
+    pub fn write_scene(
+        &self,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+        camera: Vec3,
+        max_distance: f32,
+    ) {
+        let scene = SceneUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            center: [
+                self.scene.center[0],
+                self.scene.center[1],
+                self.scene.center[2],
+                0.0,
+            ],
+            camera: [camera.x, camera.y, camera.z, 1.0],
+            params: [
+                self.scene.scale,
+                max_distance,
+                self.section_count as f32,
+                0.0,
+            ],
+            slots: [
+                self.slot_faces as u32 * 6,
+                self.vertex_slot_words / 4, // vertices per section slot
+                self.index_slot_words,
+                0,
+            ],
+        };
+        queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&scene));
+    }
+
+    /// Records the culling pass and indirect render pass into `encoder`.
+    /// Set `readback` on (roughly) one frame per second to copy the HUD stats
+    /// and timestamp results into staging buffers. Returns nothing; call
+    /// [`Self::collect_stats`] after the queue submission.
+    pub fn render_frame(
+        &mut self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        view_proj: Mat4,
+        camera: Vec3,
+        max_distance: f32,
+        readback: bool,
+    ) {
+        self.write_scene(queue, view_proj, camera, max_distance);
+        encoder.clear_buffer(
+            &self.indirect_buf,
+            0,
+            Some((self.section_count * std::mem::size_of::<DrawArgs>()) as u64),
+        );
+        encoder.clear_buffer(&self.stats_buf, 0, Some(16));
+
+        let cull_ts = self
+            .query_set
+            .as_ref()
+            .map(|qs| wgpu::ComputePassTimestampWrites {
+                query_set: qs,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu-driven cull"),
+                timestamp_writes: cull_ts,
+            });
+            pass.set_pipeline(&self.cull_pipeline);
+            pass.set_bind_group(0, &self.cull_bind, &[]);
+            pass.dispatch_workgroups((self.section_count as u32).div_ceil(64), 1, 1);
+        }
+
+        let render_ts = self
+            .query_set
+            .as_ref()
+            .map(|qs| wgpu::RenderPassTimestampWrites {
+                query_set: qs,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: Some(3),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("indirect terrain pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.035,
+                            g: 0.045,
+                            b: 0.07,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: render_ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.render_pipeline);
+            pass.set_bind_group(0, &self.render_bind, &[]);
+            pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+            pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            if self.caps.multi_draw {
+                pass.multi_draw_indexed_indirect(&self.indirect_buf, 0, self.section_count as u32);
+            } else {
+                for i in 0..self.section_count {
+                    pass.draw_indexed_indirect(
+                        &self.indirect_buf,
+                        (i * std::mem::size_of::<DrawArgs>()) as u64,
+                    );
+                }
+            }
+            let _ = (width, height);
+        }
+
+        if readback {
+            if let (Some(qs), Some(resolve)) = (&self.query_set, &self.timestamp_resolve) {
+                encoder.resolve_query_set(qs, 0..4, resolve, 0);
+                if let Some(staging) = &self.timestamp_staging {
+                    encoder.copy_buffer_to_buffer(resolve, 0, staging, 0, 32);
+                }
+            }
+            encoder.copy_buffer_to_buffer(&self.stats_buf, 0, &self.stats_staging, 0, 16);
+        }
+        self.frame_index += 1;
+    }
+
+    pub fn collect_stats(&mut self, device: &wgpu::Device) {
+        let stats = read_buffer(device, &self.stats_staging, 16);
+        let vals: Vec<u32> = stats
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        self.stats.drawn = vals[0];
+        self.stats.overflow = vals[1];
+        self.stats.empty = vals[2];
+        if let Some(staging) = &self.timestamp_staging {
+            let ts_bytes = read_buffer(device, staging, 32);
+            let ts: Vec<u64> = ts_bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let period = self.timestamp_period_ns as f64;
+            let cull_valid = ts[1] >= ts[0];
+            let render_valid = ts[3] >= ts[2];
+            let cull = if cull_valid {
+                (ts[1] - ts[0]) as f64 * period / 1e6
+            } else {
+                0.0
+            };
+            let render = if render_valid {
+                (ts[3] - ts[2]) as f64 * period / 1e6
+            } else {
+                0.0
+            };
+            self.stats.render_valid = render_valid;
+            self.stats.frame_ms = (cull + render) as f32;
+        }
+        self.stats.readback_age = 0;
+        self.stats.valid = true;
+        {
+            println!(
+                "GPU stats: drawn {}/{} culled {}, overflow {}, cull+draw {:.3} ms",
+                self.stats.drawn,
+                self.section_count,
+                self.section_count.saturating_sub(self.stats.drawn as usize),
+                self.stats.overflow,
+                self.stats.frame_ms
+            );
+        }
+    }
+
+    pub fn section_count(&self) -> usize {
+        self.section_count
+    }
+
+    pub fn mesh_memory_mib(&self) -> f64 {
+        self.mesh_memory_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene loading
+// ---------------------------------------------------------------------------
+
+pub struct SceneData {
+    pub world_name: String,
+    pub data_versions: Vec<i32>,
+    pub sections: Vec<SectionSource>,
+    pub table: ModelTable,
+    pub center: [f32; 3],
+    pub scale: f32,
+}
+
+pub fn load_scene(world: &Path, count: usize) -> Result<SceneData, String> {
+    let candidates = discover_region_dirs(world);
+    let (region_dir, _, files) = candidates
+        .first()
+        .cloned()
+        .ok_or_else(|| format!("no region directories under {}", world.display()))?;
+    println!("region dir {} ({} files)", region_dir.display(), files);
+    let center = (0, 0);
+    let radius: i32 = 12;
+    let mut stems = Vec::new();
+    for rx in (-radius).div_euclid(32)..=radius.div_euclid(32) {
+        for rz in (-radius).div_euclid(32)..=radius.div_euclid(32) {
+            let stem = format!("r.{rx}.{rz}");
+            if region_dir.join(format!("{stem}.mca")).exists() {
+                stems.push(stem);
+            }
+        }
+    }
+    let mut loaded = load_world(&LoadOptions {
+        region_dir: region_dir.clone(),
+        region_filter: if stems.is_empty() { None } else { Some(stems) },
+        max_regions: None,
+        target_sections: 1_000_000,
+        center_chunk: Some(center),
+        chunk_radius: radius,
+    })?;
+    if loaded.sections.is_empty() {
+        loaded = load_world(&LoadOptions {
+            region_dir,
+            region_filter: None,
+            max_regions: None,
+            target_sections: 20_000,
+            center_chunk: None,
+            chunk_radius: 0,
+        })?;
+    }
+    println!(
+        "fastanvil: {}; parse errors {}",
+        loaded.fastanvil_note, loaded.parse_errors
+    );
+    let selected = select_sections(&loaded, count, center);
+    if selected.is_empty() {
+        return Err("no sections selected".into());
+    }
+    let sections: Vec<SectionSource> = selected
+        .iter()
+        .map(|&i| loaded.sections[i].clone())
+        .collect();
+    let table = build_model_table(&loaded.registry)?;
+
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for s in &sections {
+        for (axis, origin) in [
+            (0, s.chunk_x as f32 * 16.0),
+            (1, s.section_y as f32 * 16.0),
+            (2, s.chunk_z as f32 * 16.0),
+        ] {
+            min[axis] = min[axis].min(origin);
+            max[axis] = max[axis].max(origin + 16.0);
+        }
+    }
+    let mut center = [0.0; 3];
+    let mut extent = 1.0f32;
+    for i in 0..3 {
+        center[i] = (min[i] + max[i]) * 0.5;
+        extent = extent.max(max[i] - min[i]);
+    }
+    let scale = 4.0 / extent;
+    Ok(SceneData {
+        world_name: world.display().to_string(),
+        data_versions: loaded.data_versions,
+        sections,
+        table,
+        center,
+        scale,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities
+// ---------------------------------------------------------------------------
+
+pub fn caps_from_adapter(adapter: &wgpu::Adapter) -> Caps {
+    let info = adapter.get_info();
+    let f = adapter.features();
+    let d = adapter.get_downlevel_capabilities();
+    let l = adapter.limits();
+    let mut name = [0u8; 64];
+    let bytes = info.name.as_bytes();
+    let n = bytes.len().min(name.len());
+    name[..n].copy_from_slice(&bytes[..n]);
+    Caps {
+        backend: info.backend,
+        adapter: name,
+        multi_draw_indirect_count: f.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
+        indirect_first_instance: f.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
+        timestamp_query: f.contains(wgpu::Features::TIMESTAMP_QUERY),
+        immediates: f.contains(wgpu::Features::IMMEDIATES),
+        indirect_execution: d.flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
+        max_storage_buffers: l.max_storage_buffers_per_shader_stage,
+        max_storage_binding: l.max_storage_buffer_binding_size,
+        max_buffer_size: l.max_buffer_size,
+        multi_draw: d.flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
+    }
+}
+
+pub fn print_caps(caps: &Caps) {
+    let name_end = caps
+        .adapter
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(caps.adapter.len());
+    let name = String::from_utf8_lossy(&caps.adapter[..name_end]);
+    println!("adapter: {name} ({:?})", caps.backend);
+    println!(
+        "  multi_draw_indirect (core indirect execution): {}",
+        caps.multi_draw
+    );
+    println!(
+        "  MULTI_DRAW_INDIRECT_COUNT: {}",
+        caps.multi_draw_indirect_count
+    );
+    println!(
+        "  INDIRECT_FIRST_INSTANCE: {}",
+        caps.indirect_first_instance
+    );
+    println!("  TIMESTAMP_QUERY: {}", caps.timestamp_query);
+    println!("  IMMEDIATES: {}", caps.immediates);
+    println!(
+        "  downlevel INDIRECT_EXECUTION: {}",
+        caps.indirect_execution
+    );
+    println!(
+        "  max_storage_buffers_per_shader_stage: {}",
+        caps.max_storage_buffers
+    );
+    println!(
+        "  max_storage_buffer_binding_size: {:.1} MiB",
+        caps.max_storage_binding as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  max_buffer_size: {:.1} MiB",
+        caps.max_buffer_size as f64 / (1024.0 * 1024.0)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// HUD
+// ---------------------------------------------------------------------------
+
+struct Hud {
+    total: usize,
+    slot_faces: usize,
+    stats: GpuStats,
+    mesh_ms: f64,
+    memory_mib: f64,
+    draw_mode: &'static str,
+    have_stats: bool,
+}
+
+fn draw_hud(ui: &mut egui::Ui, hud: &Hud) {
+    egui::Frame::NONE
+        .fill(Color32::from_black_alpha(195))
+        .inner_margin(egui::Margin::same(18))
+        .corner_radius(14.0)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("GPU-Driven Terrain")
+                    .size(50.0)
+                    .strong()
+                    .color(Color32::from_rgb(120, 220, 255)),
+            );
+            ui.label(
+                RichText::new(
+                    "persistent meshes | GPU culling | indirect draws | no mesh readback",
+                )
+                .size(19.0)
+                .color(Color32::from_gray(205)),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(330.0);
+                    ui.label(RichText::new("Sections").size(24.0).color(Color32::WHITE));
+                    ui.label(
+                        RichText::new(format!("{} total", hud.total))
+                            .size(28.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    if hud.have_stats {
+                        let culled = hud.total.saturating_sub(hud.stats.drawn as usize);
+                        ui.label(
+                            RichText::new(format!("{} drawn", hud.stats.drawn))
+                                .size(26.0)
+                                .color(Color32::from_rgb(150, 255, 170)),
+                        );
+                        ui.label(
+                            RichText::new(format!("{} culled", culled))
+                                .size(26.0)
+                                .color(Color32::from_rgb(255, 190, 120)),
+                        );
+                        if hud.stats.overflow > 0 {
+                            ui.label(
+                                RichText::new(format!("{} slot overflow", hud.stats.overflow))
+                                    .size(22.0)
+                                    .color(Color32::RED),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("GPU counts pending...")
+                                .size(22.0)
+                                .color(Color32::from_gray(170)),
+                        );
+                    }
+                });
+                ui.add_space(40.0);
+                ui.vertical(|ui| {
+                    ui.set_width(420.0);
+                    ui.label(RichText::new("Timing").size(24.0).color(Color32::WHITE));
+                    ui.label(
+                        RichText::new(format!("mesh {:.2} ms (one-time)", hud.mesh_ms))
+                            .size(26.0)
+                            .color(Color32::from_rgb(255, 205, 110)),
+                    );
+                    if hud.have_stats {
+                        let label = if hud.stats.render_valid {
+                            format!(
+                                "frame {:.3} ms (cull+draw, GPU timestamp)",
+                                hud.stats.frame_ms
+                            )
+                        } else {
+                            format!(
+                                "cull {:.3} ms (render timestamp reordered)",
+                                hud.stats.frame_ms
+                            )
+                        };
+                        ui.label(
+                            RichText::new(label)
+                                .size(26.0)
+                                .color(Color32::from_rgb(120, 220, 255)),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} MiB mesh | {} faces/section",
+                            hud.memory_mib, hud.slot_faces
+                        ))
+                        .size(23.0)
+                        .color(Color32::from_gray(215)),
+                    );
+                    ui.label(
+                        RichText::new(hud.draw_mode)
+                            .size(17.0)
+                            .color(Color32::from_gray(170)),
+                    );
+                });
+            });
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Windowed demo
+// ---------------------------------------------------------------------------
+
+struct App {
+    opts: Options,
+    scene: Option<SceneData>,
+    window: Option<WindowState>,
+}
+
+struct WindowState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    terrain: GpuDrivenTerrain,
+    depth: wgpu::TextureView,
+    angle: f32,
+    last: Instant,
+    opts: Options,
+    render_started: bool,
+    occluded_printed: bool,
+}
+
+impl WindowState {
+    fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.config.width = w;
+        self.config.height = h;
+        self.surface.configure(&self.device, &self.config);
+        self.depth = create_depth(&self.device, w, h);
+    }
+
+    fn render(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.render_started {
+            self.render_started = true;
+            println!("render loop started");
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f32();
+        self.last = now;
+        self.angle += dt * 0.5;
+        let eye = Vec3::new(self.angle.sin() * 7.0, 4.2, self.angle.cos() * 7.0);
+        let view = Mat4::look_at_rh(eye, Vec3::new(0.0, 0.2, 0.0), Vec3::Y);
+        let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
+        let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, 0.05, 100.0);
+        let view_proj = proj * view;
+
+        let raw = self.egui_state.take_egui_input(&self.window);
+        let total = self.terrain.section_count();
+        let readback = self.terrain.frame_index % 30 == 0;
+        let hud = Hud {
+            total,
+            slot_faces: self.terrain.slot_faces,
+            stats: self.terrain.stats,
+            mesh_ms: self.terrain.mesh_ms,
+            memory_mib: self.terrain.mesh_memory_mib(),
+            draw_mode: self.terrain.draw_mode,
+            have_stats: self.terrain.stats.valid,
+        };
+        let full = self.egui_ctx.run_ui(raw, |ui| draw_hud(ui, &hud));
+        self.egui_state
+            .handle_platform_output(&self.window, full.platform_output);
+        let egui::FullOutput {
+            textures_delta,
+            shapes,
+            pixels_per_point,
+            ..
+        } = full;
+        for (id, deltas) in &textures_delta.set {
+            for delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let paint_jobs = self.egui_ctx.tessellate(shapes, pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point,
+        };
+
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                if !self.occluded_printed {
+                    self.occluded_printed = true;
+                    println!("surface timeout/occluded: window is not drawable in this session");
+                }
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Validation => return Err("surface validation".into()),
+        };
+        let view_tex = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu-driven frame"),
+            });
+        let user_cmds = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen,
+        );
+        self.terrain.render_frame(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view_tex,
+            &self.depth,
+            self.config.width,
+            self.config.height,
+            view_proj,
+            eye,
+            self.opts.max_distance,
+            readback,
+        );
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gpu-driven hud pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view_tex,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            self.egui_renderer.render(&mut pass, &paint_jobs, &screen);
+        }
+        self.queue.submit(
+            user_cmds
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
+        if readback {
+            self.terrain.collect_stats(&self.device);
+            self.terrain.stats.readback_age = 0;
+        } else {
+            self.terrain.stats.readback_age = self.terrain.stats.readback_age.saturating_add(1);
+        }
+        self.queue.present(frame);
+        for id in &textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+        self.window.request_redraw();
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("gpu-meshing: GPU-driven terrain")
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("window creation failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        match init_window(self.opts.clone(), self.scene.take().unwrap(), window) {
+            Ok(w) => self.window = Some(w),
+            Err(e) => {
+                eprintln!("demo init failed: {e}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(w) = self.window.as_mut() else {
+            return;
+        };
+        let _ = w.egui_state.on_window_event(&w.window, &event);
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => w.resize(size.width, size.height),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let s = w.window.inner_size();
+                w.resize(s.width, s.height);
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::Escape),
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } => event_loop.exit(),
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = w.render() {
+                    eprintln!("render error: {e}");
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.window.request_redraw();
+        }
+    }
+}
+
+fn init_window(
+    opts: Options,
+    scene: SceneData,
+    window: Arc<Window>,
+) -> Result<WindowState, Box<dyn Error>> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::default(),
+        memory_budget_thresholds: Default::default(),
+        backend_options: Default::default(),
+        display: None,
+    });
+    let surface = instance.create_surface(window.clone())?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: Some(&surface),
+        apply_limit_buckets: false,
+    }))?;
+    let caps = caps_from_adapter(&adapter);
+    print_caps(&caps);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("gpu-driven demo"),
+        required_features: timestamp_features(&caps),
+        required_limits: adapter.limits(),
+        experimental_features: Default::default(),
+        memory_hints: Default::default(),
+        trace: Default::default(),
+    }))?;
+    let size = window.inner_size();
+    let mut config = surface
+        .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+        .ok_or("no surface config")?;
+    config.present_mode = wgpu::PresentMode::Fifo;
+    surface.configure(&device, &config);
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.focus_window();
+    println!(
+        "window: visible={:?} minimized={:?} size={}x{}",
+        window.is_visible(),
+        window.is_minimized(),
+        config.width,
+        config.height
+    );
+    let depth = create_depth(&device, config.width, config.height);
+    let egui_ctx = egui::Context::default();
+    egui_ctx.set_visuals(egui::Visuals::dark());
+    let egui_state = egui_winit::State::new(
+        egui_ctx.clone(),
+        egui::ViewportId::ROOT,
+        &window,
+        Some(window.scale_factor() as f32),
+        None,
+        None,
+    );
+    let egui_renderer = egui_wgpu::Renderer::new(
+        &device,
+        config.format,
+        egui_wgpu::RendererOptions::default(),
+    );
+    let mut terrain = GpuDrivenTerrain::new(
+        &device,
+        &queue,
+        scene,
+        opts.slot_faces,
+        opts.max_distance,
+        caps,
+        config.format,
+    )?;
+    terrain.mesh_all(&device, &queue)?;
+    println!(
+        "GPU mesh: {:.2} ms, {} sections, {:.1} MiB mesh memory, {}",
+        terrain.mesh_ms,
+        terrain.section_count(),
+        terrain.mesh_memory_mib(),
+        terrain.draw_mode
+    );
+    Ok(WindowState {
+        window,
+        surface,
+        config,
+        device,
+        queue,
+        egui_ctx,
+        egui_state,
+        egui_renderer,
+        terrain,
+        depth,
+        angle: 0.0,
+        last: Instant::now(),
+        opts,
+        render_started: false,
+        occluded_printed: false,
+    })
+}
+
+fn timestamp_features(caps: &Caps) -> wgpu::Features {
+    if caps.timestamp_query {
+        wgpu::Features::TIMESTAMP_QUERY
+    } else {
+        wgpu::Features::empty()
+    }
+}
+
+pub fn run(opts: Options) -> Result<(), Box<dyn Error>> {
+    let scene = load_scene(&opts.world, opts.sections)?;
+    println!(
+        "scene: {} sections from {}, data versions {:?}",
+        scene.sections.len(),
+        scene.world_name,
+        scene.data_versions
+    );
+    if let Some(frames) = opts.smoke {
+        return run_smoke(&opts, scene, frames);
+    }
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App {
+        opts,
+        scene: Some(scene),
+        window: None,
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Headless smoke
+// ---------------------------------------------------------------------------
+
+fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<dyn Error>> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::default(),
+        memory_budget_thresholds: Default::default(),
+        backend_options: Default::default(),
+        display: None,
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))?;
+    let caps = caps_from_adapter(&adapter);
+    print_caps(&caps);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("gpu-driven smoke"),
+        required_features: timestamp_features(&caps),
+        required_limits: adapter.limits(),
+        experimental_features: Default::default(),
+        memory_hints: Default::default(),
+        trace: Default::default(),
+    }))?;
+    let width = 1280u32;
+    let height = 720u32;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut terrain = GpuDrivenTerrain::new(
+        &device,
+        &queue,
+        scene,
+        opts.slot_faces,
+        opts.max_distance,
+        caps,
+        format,
+    )?;
+    terrain.mesh_all(&device, &queue)?;
+    println!(
+        "GPU mesh: {:.2} ms, {} sections, {:.1} MiB, {}",
+        terrain.mesh_ms,
+        terrain.section_count(),
+        terrain.mesh_memory_mib(),
+        terrain.draw_mode
+    );
+
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("smoke color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth = create_depth(&device, width, height);
+    let egui_ctx = egui::Context::default();
+    egui_ctx.set_visuals(egui::Visuals::dark());
+    let mut egui_renderer =
+        egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+    let bytes_per_row = ((width * 4 + 255) / 256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("smoke readback"),
+        size: (bytes_per_row * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut angle = 0.0f32;
+    for frame in 0..frames {
+        let eye = Vec3::new(angle.sin() * 7.0, 4.2, angle.cos() * 7.0);
+        let view = Mat4::look_at_rh(eye, Vec3::new(0.0, 0.2, 0.0), Vec3::Y);
+        let view_proj = Mat4::perspective_rh(
+            45f32.to_radians(),
+            width as f32 / height as f32,
+            0.05,
+            100.0,
+        ) * view;
+        let readback_stats = frame == 0 || frame + 1 == frames;
+        let hud = Hud {
+            total: terrain.section_count(),
+            slot_faces: terrain.slot_faces,
+            stats: terrain.stats,
+            mesh_ms: terrain.mesh_ms,
+            memory_mib: terrain.mesh_memory_mib(),
+            draw_mode: terrain.draw_mode,
+            have_stats: terrain.stats.valid,
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width as f32, height as f32),
+            )),
+            ..Default::default()
+        };
+        let full = egui_ctx.run_ui(raw, |ui| draw_hud(ui, &hud));
+        let egui::FullOutput {
+            textures_delta,
+            shapes,
+            pixels_per_point,
+            ..
+        } = full;
+        for (id, deltas) in &textures_delta.set {
+            for delta in deltas {
+                egui_renderer.update_texture(&device, &queue, *id, delta);
+            }
+        }
+        let jobs = egui_ctx.tessellate(shapes, pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point,
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("smoke frame"),
+        });
+        let user_cmds = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+        terrain.render_frame(
+            &device,
+            &queue,
+            &mut encoder,
+            &color_view,
+            &depth,
+            width,
+            height,
+            view_proj,
+            eye,
+            opts.max_distance,
+            readback_stats,
+        );
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("smoke hud"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            egui_renderer.render(&mut pass, &jobs, &screen);
+        }
+        if readback_stats {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        queue.submit(
+            user_cmds
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
+        if readback_stats {
+            terrain.collect_stats(&device);
+        } else {
+            terrain.stats.readback_age = terrain.stats.readback_age.saturating_add(1);
+        }
+        for id in &textures_delta.free {
+            egui_renderer.free_texture(id);
+        }
+        angle += 0.09;
+    }
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()?.expect("map failed");
+    let data = slice.get_mapped_range()?;
+    let bg = [data[0], data[1], data[2]];
+    let mut non_bg = 0usize;
+    let mut bright = 0usize;
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let i = y * bytes_per_row as usize + x * 4;
+            let (r, g, b) = (data[i], data[i + 1], data[i + 2]);
+            if (r as i32 - bg[0] as i32).abs() > 10
+                || (g as i32 - bg[1] as i32).abs() > 10
+                || (b as i32 - bg[2] as i32).abs() > 10
+            {
+                non_bg += 1;
+            }
+            if r > 180 && g > 180 && b > 180 {
+                bright += 1;
+            }
+            ppm.push(r);
+            ppm.push(g);
+            ppm.push(b);
+        }
+    }
+    let _ = std::fs::create_dir_all("target");
+    let _ = std::fs::write("target/gpu_driven_smoke.ppm", &ppm);
+    drop(data);
+    readback.unmap();
+    println!(
+        "smoke render: {frames} frames, drawn {} / {}, overflow {}, frame {:.3} ms, {non_bg} non-bg px, {bright} text px",
+        terrain.stats.drawn,
+        terrain.section_count(),
+        terrain.stats.overflow,
+        terrain.stats.frame_ms
+    );
+    if non_bg < 20_000 || bright < 100 {
+        return Err(format!("smoke render looks empty ({non_bg}, {bright})").into());
+    }
+    if terrain.stats.drawn == 0 {
+        return Err("GPU culling drew zero sections".into());
+    }
+    println!("SMOKE PASS: GPU-driven terrain rendered with indirect draws");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// --verify: sample GPU meshing vs CPU reference
+// ---------------------------------------------------------------------------
+
+pub fn run_verify(world: &Path, sections: usize, verify: usize) -> Result<(), Box<dyn Error>> {
+    let scene = load_scene(world, sections)?;
+    let n = verify.min(scene.sections.len()).max(1);
+    let order = shuffled_indices(scene.sections.len(), 0xA11CE);
+    println!("verify: {n} of {} sections", scene.sections.len());
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::default(),
+        memory_budget_thresholds: Default::default(),
+        backend_options: Default::default(),
+        display: None,
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("gpu-driven verify"),
+        required_features: wgpu::Features::empty(),
+        required_limits: adapter.limits(),
+        experimental_features: Default::default(),
+        memory_hints: Default::default(),
+        trace: Default::default(),
+    }))?;
+    let mesher = BatchMesher::new(&device, n.min(64))?;
+    let mut mismatches = 0usize;
+    let mut checked = 0usize;
+    let mut total_faces = 0u64;
+    for chunk in order[..n].chunks(mesher.capacity) {
+        let inputs: Vec<SectionInput> = chunk
+            .iter()
+            .map(|&i| {
+                let mut input = scene.sections[i].to_input();
+                input.section_id = 0; // correctness path: no render-only packing
+                input
+            })
+            .collect();
+        let gpu = mesher.mesh(&device, &queue, &inputs, &scene.table)?;
+        for (local, &idx) in chunk.iter().enumerate() {
+            let cpu = mesh_cpu(&inputs[local], &scene.table);
+            let checks = cmp::compare(
+                &cpu,
+                &gpu[local].vertices,
+                &gpu[local].indices,
+                gpu[local].overflow,
+            );
+            checked += 1;
+            total_faces += cpu.faces() as u64;
+            if let Err(e) = checks {
+                mismatches += 1;
+                if mismatches <= 5 {
+                    let s = &scene.sections[idx];
+                    println!(
+                        "MISMATCH chunk({}, {}) Y={}: {} | {}",
+                        s.chunk_x, s.chunk_z, s.section_y, e.summary, e.detail
+                    );
+                }
+            }
+        }
+    }
+    println!("verify: {checked} sections, {total_faces} faces, {mismatches} mismatches");
+    if mismatches > 0 {
+        return Err("verify mismatches".into());
+    }
+    println!("VERIFY PASS");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_entry_compute(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    storage_entry(binding, read_only)
+}
+
+fn storage_entry_vertex(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn struct_bytes<T>(value: &T) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
+    }
+}
+
+fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer, len: usize) -> Vec<u8> {
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .expect("map callback dropped")
+        .expect("map failed");
+    let data = slice.get_mapped_range().expect("map failed");
+    let out = data[..len.min(data.len())].to_vec();
+    drop(data);
+    buffer.unmap();
+    out
+}
+
+fn create_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu-driven depth"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn spirv_to_wgsl(spv: &[u8]) -> Result<String, String> {
+    let module = naga::front::spv::parse_u8_slice(spv, &Default::default())
+        .map_err(|e| format!("naga SPIR-V parse failed: {e:?}"))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|e| format!("naga validation failed: {e:?}"))?;
+    naga::back::wgsl::write_string(
+        &module,
+        &info,
+        naga::back::wgsl::WriterFlags::EXPLICIT_TYPES,
+    )
+    .map_err(|e| format!("naga WGSL output failed: {e:?}"))
+}
