@@ -43,6 +43,9 @@ pub struct Options {
     pub center_chunk: Option<(i32, i32)>,
     pub slot_faces: usize,
     pub max_distance: f32,
+    pub orbit_yaw: f32,
+    pub orbit_pitch: f32,
+    pub orbit_zoom: f32,
     pub player_camera: bool,
     pub smoke: Option<usize>,
 }
@@ -2268,14 +2271,17 @@ impl WindowState {
                 12.0,
             )
         } else {
-            let d = self.orbit_zoom;
-            (
-                Vec3::new(self.angle.sin() * d, 4.2, self.angle.cos() * d),
-                Vec3::new(0.0, 0.2, 0.0),
-                0.05,
-                100.0,
-                self.opts.max_distance,
-            )
+            let yaw = (self.opts.orbit_yaw + self.angle).to_radians();
+            let pitch = self.opts.orbit_pitch.to_radians();
+            let target_y = self.terrain.scene.surface_y * 0.5;
+            let target = Vec3::new(0.0, target_y, 0.0);
+            let dir = Vec3::new(
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+                yaw.cos() * pitch.cos(),
+            );
+            let eye = target + dir * self.orbit_zoom;
+            (eye, target, 0.05, 100.0, self.opts.max_distance)
         };
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
@@ -2582,6 +2588,7 @@ fn init_window(
         terrain.draw_mode
     );
     let initial_player_camera = opts.player_camera;
+    let initial_zoom = opts.orbit_zoom;
     Ok(WindowState {
         window,
         surface,
@@ -2598,8 +2605,8 @@ fn init_window(
         opts,
         render_started: false,
         occluded_printed: false,
-        orbit_zoom: 7.0,
-        zoom_target: 7.0,
+        orbit_zoom: initial_zoom,
+        zoom_target: initial_zoom,
         player_camera: initial_player_camera,
         fps: 0.0,
     })
@@ -2752,13 +2759,16 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
             12.0,
         )
     } else {
-        (
-            Vec3::new(0.0, 4.2, 7.0),
-            Vec3::new(0.0, 0.2, 0.0),
-            0.05,
-            100.0,
-            opts.max_distance,
-        )
+        let yaw = opts.orbit_yaw.to_radians();
+        let pitch = opts.orbit_pitch.to_radians();
+        let target = Vec3::new(0.0, terrain.scene.surface_y * 0.5, 0.0);
+        let dir = Vec3::new(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        );
+        let eye = target + dir * opts.orbit_zoom;
+        (eye, target, 0.05, 100.0, opts.max_distance)
     };
     let dir = (target - eye).normalize();
     println!(

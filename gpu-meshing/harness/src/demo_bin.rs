@@ -50,6 +50,9 @@ struct Opts {
     verify: Option<usize>,
     slot_faces: usize,
     max_distance: f32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_zoom: f32,
     camera_player: bool,
 }
 
@@ -57,9 +60,10 @@ fn usage() -> &'static str {
     "demo [--world PATH] [--sections N] [--cpu-seconds S] [--gpu-seconds S] [--smoke N]\n\
      Defaults: GPU-driven mode, --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld\n\
                --assets auto-detect (fabric-loom 26.3 client jar)\n\
-               --grid 40 (full-height columns) --y-min -64 --y-max 319\n\
+               --grid 24 --y-min -64 --y-max 128 (surface range)\n\
                --layers L limits each column to its top L sections (0 = full)\n\
                --slot-faces 8192 --max-distance 50 --camera orbit|player\n\
+               --yaw 45 --pitch 35 --zoom 6 (orbit camera)\n\
                --sections N switches to the old sampled mode\n\
      --smoke N renders N frames offscreen (no window) and exits.\n\
      --verify N compares N sections against the CPU reference.\n\
@@ -71,10 +75,10 @@ fn parse_args() -> Result<Opts, String> {
         world: PathBuf::from(DEFAULT_WORLD),
         assets: None,
         sections: 256,
-        grid: 40,
+        grid: 24,
         layers: 0,
         y_min: -64,
-        y_max: 319,
+        y_max: 128,
         center_chunk: None,
         sections_explicit: false,
         grid_explicit: false,
@@ -85,6 +89,9 @@ fn parse_args() -> Result<Opts, String> {
         verify: None,
         slot_faces: 8192,
         max_distance: 50.0,
+        orbit_yaw: 45.0,
+        orbit_pitch: 35.0,
+        orbit_zoom: 6.0,
         camera_player: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -174,6 +181,17 @@ fn parse_args() -> Result<Opts, String> {
                     .parse()
                     .map_err(|e| format!("--max-distance: {e}"))?
             }
+            "--yaw" => o.orbit_yaw = next("--yaw")?.parse().map_err(|e| format!("--yaw: {e}"))?,
+            "--pitch" => {
+                o.orbit_pitch = next("--pitch")?
+                    .parse()
+                    .map_err(|e| format!("--pitch: {e}"))?
+            }
+            "--zoom" => {
+                o.orbit_zoom = next("--zoom")?
+                    .parse()
+                    .map_err(|e| format!("--zoom: {e}"))?
+            }
             "--camera" => {
                 let c = next("--camera")?;
                 o.camera_player = match c.as_str() {
@@ -225,6 +243,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             center_chunk: opts.center_chunk,
             slot_faces: opts.slot_faces,
             max_distance: opts.max_distance,
+            orbit_yaw: opts.orbit_yaw,
+            orbit_pitch: opts.orbit_pitch,
+            orbit_zoom: opts.orbit_zoom,
             player_camera: opts.camera_player,
             smoke: opts.smoke,
         });
