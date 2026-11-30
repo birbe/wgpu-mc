@@ -153,6 +153,19 @@ pub struct SectionInput {
 }
 
 impl SectionInput {
+    /// Missing-neighbour cell: one air palette entry and full sky light.
+    pub const fn air() -> Self {
+        Self {
+            palette: [0; MAX_PALETTE],
+            indices: [0; BLOCK_COUNT],
+            light: [0xf0; BLOCK_COUNT],
+            palette_len: 1,
+            tint_color: 0xffff_ffff,
+            section_id: 0,
+            _pad: 0,
+        }
+    }
+
     pub const fn empty() -> Self {
         Self {
             palette: [0; MAX_PALETTE],
@@ -379,6 +392,100 @@ fn in_section(p: [i32; 3]) -> bool {
     p[0] >= 0 && p[1] >= 0 && p[2] >= 0 && p[0] < 16 && p[1] < 16 && p[2] < 16
 }
 
+/// A 3x3x3 (or larger) rectangular view of section inputs. Positions are
+/// section-local and may range outside 0..16; missing cells and out-of-grid
+/// samples return air with full sky light, never a solid/dark default.
+#[derive(Clone, Copy)]
+pub struct Neighborhood<'a> {
+    pub center: &'a SectionInput,
+    /// Whole grid. May be empty for isolated/single-section meshing.
+    pub sections: &'a [SectionInput],
+    /// Grid dimensions in sections, X/Y/Z.
+    pub dims: [i32; 3],
+    /// Section coordinate of grid cell (0,0,0).
+    pub origin: [i32; 3],
+    /// Section coordinate of the section being meshed.
+    pub coords: [i32; 3],
+}
+
+impl<'a> Neighborhood<'a> {
+    pub fn single(section: &'a SectionInput) -> Self {
+        Self {
+            center: section,
+            sections: &[],
+            dims: [1, 1, 1],
+            origin: [0, 0, 0],
+            coords: [0, 0, 0],
+        }
+    }
+
+    #[inline]
+    pub fn center(&self) -> &'a SectionInput {
+        self.center
+    }
+
+    #[inline]
+    pub fn state(&self, p: [i32; 3]) -> u32 {
+        let gx = self.coords[0] * 16 + p[0];
+        let gy = self.coords[1] * 16 + p[1];
+        let gz = self.coords[2] * 16 + p[2];
+        let sx = gx.div_euclid(16);
+        let sy = gy.div_euclid(16);
+        let sz = gz.div_euclid(16);
+        let local = [gx - sx * 16, gy - sy * 16, gz - sz * 16];
+        if sx == self.coords[0] && sy == self.coords[1] && sz == self.coords[2] {
+            let local_idx = self.center.indices[block_index(local[0], local[1], local[2])];
+            return if local_idx >= self.center.palette_len {
+                0
+            } else {
+                self.center.palette[local_idx as usize]
+            };
+        }
+        let x = sx - self.origin[0];
+        let y = sy - self.origin[1];
+        let z = sz - self.origin[2];
+        if x < 0 || y < 0 || z < 0 || x >= self.dims[0] || y >= self.dims[1] || z >= self.dims[2] {
+            return 0;
+        }
+        let idx = ((y * self.dims[2] + z) * self.dims[0] + x) as usize;
+        if idx >= self.sections.len() {
+            return 0;
+        }
+        let section = &self.sections[idx];
+        let local_idx = section.indices[block_index(local[0], local[1], local[2])];
+        if local_idx >= section.palette_len {
+            0
+        } else {
+            section.palette[local_idx as usize]
+        }
+    }
+
+    #[inline]
+    pub fn light(&self, p: [i32; 3]) -> u32 {
+        let gx = self.coords[0] * 16 + p[0];
+        let gy = self.coords[1] * 16 + p[1];
+        let gz = self.coords[2] * 16 + p[2];
+        let sx = gx.div_euclid(16);
+        let sy = gy.div_euclid(16);
+        let sz = gz.div_euclid(16);
+        let local = [gx - sx * 16, gy - sy * 16, gz - sz * 16];
+        if sx == self.coords[0] && sy == self.coords[1] && sz == self.coords[2] {
+            return self.center.light[block_index(local[0], local[1], local[2])];
+        }
+        let x = sx - self.origin[0];
+        let y = sy - self.origin[1];
+        let z = sz - self.origin[2];
+        if x < 0 || y < 0 || z < 0 || x >= self.dims[0] || y >= self.dims[1] || z >= self.dims[2] {
+            return 0xf0;
+        }
+        let idx = ((y * self.dims[2] + z) * self.dims[0] + x) as usize;
+        if idx >= self.sections.len() {
+            return 0xf0;
+        }
+        self.sections[idx].light[block_index(local[0], local[1], local[2])]
+    }
+}
+
 /// Returns the block-state key for a section-local position; 0 = air/outside.
 #[inline]
 pub fn block_state(section: &SectionInput, p: [i32; 3]) -> u32 {
@@ -396,9 +503,7 @@ pub fn block_state(section: &SectionInput, p: [i32; 3]) -> u32 {
 #[inline]
 pub fn block_light(section: &SectionInput, p: [i32; 3]) -> u32 {
     if !in_section(p) {
-        // Out-of-section light is not available in this prototype. The real
-        // integration must sample the neighbouring section.
-        return 0;
+        return 0xf0; // missing neighbour: air + full sky
     }
     section.light[block_index(p[0], p[1], p[2])]
 }
@@ -422,14 +527,14 @@ pub fn resolve_model(table: &ModelTable, state: u32) -> i32 {
 /// face toward us (`(neighbour.cull >> opposite(dir)) & 1`).
 #[inline]
 pub fn neighbour_culls(
-    section: &SectionInput,
+    neighborhood: &Neighborhood<'_>,
     table: &ModelTable,
     pos: [i32; 3],
     dir: u32,
 ) -> bool {
     let d = DIR_VECTORS[dir as usize];
     let np = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
-    let neighbour_model = resolve_model(table, block_state(section, np));
+    let neighbour_model = resolve_model(table, neighborhood.state(np));
     if neighbour_model < 0 {
         return false;
     }
@@ -482,13 +587,14 @@ pub fn pack_vertex_words(
 /// important ones are: solid layer only, same-section neighbours only, and
 /// AO/light are only computed for `cull_face < 6` full-cube faces.
 pub fn mesh_block<S: MeshSink>(
-    section: &SectionInput,
+    neighborhood: &Neighborhood<'_>,
     table: &ModelTable,
     block: usize,
     sink: &mut S,
 ) {
+    let section = neighborhood.center();
     let pos = index_to_pos(block);
-    let model_index = resolve_model(table, block_state(section, pos));
+    let model_index = resolve_model(table, neighborhood.state(pos));
     if model_index < 0 {
         return;
     }
@@ -500,7 +606,7 @@ pub fn mesh_block<S: MeshSink>(
         f += 1;
 
         let dir = face.cull_face;
-        if dir < DIR_COUNT as u32 && neighbour_culls(section, table, pos, dir) {
+        if dir < DIR_COUNT as u32 && neighbour_culls(neighborhood, table, pos, dir) {
             continue;
         }
 
@@ -536,10 +642,10 @@ pub fn mesh_block<S: MeshSink>(
             let uv = [face.uv[v * 2], face.uv[v * 2 + 1]];
 
             let (light, ao) = if dir < DIR_COUNT as u32 {
-                light_and_ao(section, pos, lp, dir_vec)
+                light_and_ao(neighborhood, pos, lp, dir_vec)
             } else {
                 // CPU `model_mesh.any` branch: no AO, light sampled at block.
-                (block_light(section, pos) & 0xff, 3)
+                (neighborhood.light(pos) & 0xff, 3)
             };
 
             let words = pack_vertex_words(
@@ -571,7 +677,7 @@ pub fn mesh_block<S: MeshSink>(
 /// light samples at p1/p2/p3 and pos+dir.
 #[inline]
 fn light_and_ao(
-    section: &SectionInput,
+    neighborhood: &Neighborhood<'_>,
     pos: [i32; 3],
     lp: [i32; 3],
     dir_vec: [i32; 3],
@@ -618,14 +724,14 @@ fn light_and_ao(
         pos[2] + dir_vec[2],
     ];
 
-    let b1 = (block_state(section, p1) != 0) as u32;
-    let b2 = (block_state(section, p2) != 0) as u32;
-    let b3 = (block_state(section, p3) != 0) as u32;
+    let b1 = (neighborhood.state(p1) != 0) as u32;
+    let b2 = (neighborhood.state(p2) != 0) as u32;
+    let b3 = (neighborhood.state(p3) != 0) as u32;
 
-    let l1 = block_light(section, p1);
-    let l2 = block_light(section, p2);
-    let l3 = block_light(section, p3);
-    let l4 = block_light(section, p4);
+    let l1 = neighborhood.light(p1);
+    let l2 = neighborhood.light(p2);
+    let l3 = neighborhood.light(p3);
+    let l4 = neighborhood.light(p4);
 
     let sky = ((l1 >> 4) + (l2 >> 4) + (l3 >> 4) + (l4 >> 4)) / 4;
     let block = ((l1 & 15) + (l2 & 15) + (l3 & 15) + (l4 & 15)) / 4;
@@ -637,9 +743,10 @@ fn light_and_ao(
 /// The same traversal a CPU section bake would run. The GPU entry point calls
 /// [`mesh_block`] once per invocation instead.
 pub fn mesh_section<S: MeshSink>(section: &SectionInput, table: &ModelTable, sink: &mut S) {
+    let neighborhood = Neighborhood::single(section);
     let mut i = 0;
     while i < BLOCK_COUNT {
-        mesh_block(section, table, i, sink);
+        mesh_block(&neighborhood, table, i, sink);
         i += 1;
     }
 }
@@ -781,4 +888,35 @@ pub fn dense_stone_section() -> SectionInput {
         i += 1;
     }
     section
+}
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighborhood_samples_across_sections_and_missing_is_sky_lit() {
+        let mut a = SectionInput::air();
+        let mut b = SectionInput::air();
+        // Neighbouring section has a distinctly non-default light value.
+        b.light[block_index(0, 0, 0)] = 0x73;
+        let sections = [a, b];
+        let n = Neighborhood {
+            center: &sections[0],
+            sections: &sections,
+            dims: [2, 1, 1],
+            origin: [0, 0, 0],
+            coords: [0, 0, 0],
+        };
+        assert_eq!(n.light([16, 0, 0]), 0x73);
+        assert_eq!(n.light([15, 0, 0]), 0xf0);
+        // Out-of-grid never becomes a filled/dark default.
+        assert_eq!(n.state([-1, 0, 0]), 0);
+        assert_eq!(n.light([-1, 0, 0]), 0xf0);
+        a.light[block_index(15, 0, 0)] = 0xab;
+        let _ = a;
+    }
 }

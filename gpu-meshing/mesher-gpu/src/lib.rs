@@ -17,8 +17,8 @@
 
 use shared_mesh::{
     BLOCK_COUNT, COUNTER_FACE, COUNTER_INDEX, COUNTER_OVERFLOW, COUNTER_VERTEX, INDICES_PER_FACE,
-    MAX_INDICES, MAX_VERTICES, MeshSink, ModelTable, SectionInput, VERTEX_WORDS, VERTICES_PER_FACE,
-    mesh_block,
+    MAX_INDICES, MAX_VERTICES, MeshSink, ModelTable, Neighborhood, SectionInput, VERTEX_WORDS,
+    VERTICES_PER_FACE, mesh_block,
 };
 use spirv_std::arch::atomic_i_add;
 use spirv_std::glam::UVec3;
@@ -81,16 +81,17 @@ impl MeshSink for GpuSink<'_> {
 #[spirv(compute(threads(64)))]
 pub fn main(
     #[spirv(global_invocation_id)] global_id: UVec3,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] section: &SectionInput,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] sections: &[SectionInput],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] table: &ModelTable,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] out_vertices: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out_indices: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counters: &mut [u32],
 ) {
     let block = global_id.x as usize;
-    if block >= BLOCK_COUNT {
+    if block >= BLOCK_COUNT || sections.len() == 0 {
         return;
     }
+    let section = &sections[0];
 
     let mut sink = GpuSink {
         vertices: out_vertices,
@@ -102,7 +103,14 @@ pub fn main(
         vertex_capacity: MAX_VERTICES as u32,
         index_capacity: MAX_INDICES as u32,
     };
-    mesh_block(section, table, block, &mut sink);
+    let neighborhood = Neighborhood {
+        center: section,
+        sections,
+        dims: [1, 1, 1],
+        origin: [0, 0, 0],
+        coords: [0, 0, 0],
+    };
+    mesh_block(&neighborhood, table, block, &mut sink);
 }
 
 #[spirv(compute(threads(64)))]
@@ -141,7 +149,65 @@ pub fn main_batch(
         vertex_capacity,
         index_capacity,
     };
-    mesh_block(&sections[section_index], table, block, &mut sink);
+    let neighborhood = Neighborhood {
+        center: &sections[section_index],
+        sections,
+        dims: [1, 1, 1],
+        origin: [0, 0, 0],
+        coords: [0, 0, 0],
+    };
+    mesh_block(&neighborhood, table, block, &mut sink);
+}
+
+#[spirv(compute(threads(64)))]
+pub fn main_batch_grid(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] sections: &[SectionInput],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] table: &ModelTable,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] out_vertices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out_indices: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counters: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] params: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] mesh_indices: &[u32],
+) {
+    let mesh_count = params[0] as usize;
+    let vertex_capacity = params[1];
+    let index_capacity = params[2];
+    let vertex_slot_words = params[3] as usize;
+    let index_slot_words = params[4] as usize;
+    let dims = [params[5] as i32, params[6] as i32, params[7] as i32];
+    let origin = [params[8] as i32, params[9] as i32, params[10] as i32];
+
+    let gid = global_id.x as usize;
+    if gid >= mesh_count * BLOCK_COUNT {
+        return;
+    }
+    let mesh_i = gid / BLOCK_COUNT;
+    let block = gid % BLOCK_COUNT;
+    let grid_index = mesh_indices[mesh_i] as usize;
+    let ix = (grid_index % dims[0] as usize) as i32;
+    let iz = ((grid_index / dims[0] as usize) % dims[2] as usize) as i32;
+    let iy = (grid_index / (dims[0] as usize * dims[2] as usize)) as i32;
+    let coords = [origin[0] + ix, origin[1] + iy, origin[2] + iz];
+    let neighborhood = Neighborhood {
+        center: &sections[grid_index],
+        sections,
+        dims,
+        origin,
+        coords,
+    };
+
+    let mut sink = GpuSink {
+        vertices: out_vertices,
+        indices: out_indices,
+        counters,
+        vertex_word_offset: mesh_i * vertex_slot_words,
+        index_offset: mesh_i * index_slot_words,
+        counter_offset: mesh_i * 4,
+        vertex_capacity,
+        index_capacity,
+    };
+    mesh_block(&neighborhood, table, block, &mut sink);
 }
 
 const _: () = {

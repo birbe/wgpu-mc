@@ -6,6 +6,7 @@
 //! second only for the HUD; it is never used to decide draws.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use glam::{Mat4, Vec3};
 use shared_mesh::{ModelTable, SectionInput};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -35,6 +36,11 @@ pub struct Options {
     pub world: PathBuf,
     pub assets: Option<PathBuf>,
     pub sections: usize,
+    pub grid: usize,
+    pub layers: usize,
+    pub y_min: i32,
+    pub y_max: i32,
+    pub center_chunk: Option<(i32, i32)>,
     pub slot_faces: usize,
     pub max_distance: f32,
     pub smoke: Option<usize>,
@@ -272,6 +278,10 @@ pub struct GpuDrivenTerrain {
     pub mesh_ms: f64,
     pub stats: GpuStats,
     pub mesh_memory_bytes: u64,
+    pub mesh_faces: u64,
+    pub mesh_vertices: u64,
+    pub mesh_nonempty: usize,
+    pub mesh_overflow: usize,
     pub draw_mode: &'static str,
 
     section_buf: wgpu::Buffer,
@@ -302,6 +312,8 @@ pub struct GpuDrivenTerrain {
     vertex_slot_words: u32,
     index_slot_words: u32,
     section_count: usize,
+    section_buffer_count: usize,
+    grid_mode: bool,
     frame_index: u64,
     caps: Caps,
 }
@@ -325,7 +337,7 @@ impl GpuDrivenTerrain {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: SceneData,
+        mut scene: SceneData,
         slot_faces: usize,
         max_distance: f32,
         caps: Caps,
@@ -335,7 +347,39 @@ impl GpuDrivenTerrain {
         if section_count == 0 {
             return Err("GPU-driven scene has no sections".into());
         }
-        let slot_faces = slot_faces.max(1);
+        let grid_mode = !scene.grid_sections.is_empty();
+        let section_buffer_count = if grid_mode {
+            scene.grid_sections.len()
+        } else {
+            scene.sections.len()
+        };
+        let mesh_count = if grid_mode {
+            scene.mesh_indices.len()
+        } else {
+            scene.sections.len()
+        };
+        let grid_dims = scene.grid_dims;
+        let grid_origin = scene.grid_origin;
+        let mut slot_faces = slot_faces.max(1);
+        let limits = device.limits();
+        let max_by_vertex = (limits.max_storage_buffer_binding_size / (mesh_count as u64 * 64))
+            .min(limits.max_buffer_size / (mesh_count as u64 * 64));
+        let max_by_index = (limits.max_storage_buffer_binding_size / (mesh_count as u64 * 24))
+            .min(limits.max_buffer_size / (mesh_count as u64 * 24));
+        let max_slot = max_by_vertex.min(max_by_index) as usize;
+        if max_slot == 0 {
+            return Err(format!(
+                "{mesh_count} sections cannot fit any slot at max binding {:.1} MiB",
+                limits.max_storage_buffer_binding_size as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        if slot_faces > max_slot {
+            println!(
+                "slot capacity reduced {slot_faces} -> {max_slot} faces/section to fit {mesh_count} sections in {:.1} MiB bindings",
+                limits.max_storage_buffer_binding_size as f64 / (1024.0 * 1024.0)
+            );
+            slot_faces = max_slot;
+        }
         let vertices_per_slot = (slot_faces * 4) as u32;
         let vertex_slot_words = vertices_per_slot * 4; // 4 u32 words per 16-byte vertex
         let index_slot_words = (slot_faces * 6) as u32;
@@ -359,16 +403,20 @@ impl GpuDrivenTerrain {
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(RENDER_SHADER)),
         });
 
+        let mut mesh_entries = vec![
+            storage_entry(0, true),
+            storage_entry(1, true),
+            storage_entry(2, false),
+            storage_entry(3, false),
+            storage_entry(4, false),
+            storage_entry(5, true),
+        ];
+        if grid_mode {
+            mesh_entries.push(storage_entry(6, true));
+        }
         let mesh_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh layout"),
-            entries: &[
-                storage_entry(0, true),
-                storage_entry(1, true),
-                storage_entry(2, false),
-                storage_entry(3, false),
-                storage_entry(4, false),
-                storage_entry(5, true),
-            ],
+            entries: &mesh_entries,
         });
         let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cull layout"),
@@ -416,7 +464,11 @@ impl GpuDrivenTerrain {
             label: Some("persistent mesh pipeline"),
             layout: Some(&mesh_pl),
             module: &mesh_module,
-            entry_point: Some("main_batch"),
+            entry_point: Some(if grid_mode {
+                "main_batch_grid"
+            } else {
+                "main_batch"
+            }),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -504,7 +556,7 @@ impl GpuDrivenTerrain {
         let section_size = std::mem::size_of::<SectionInput>() as u64;
         let section_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("resident sections"),
-            size: section_size * section_count as u64,
+            size: section_size * section_buffer_count as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -514,25 +566,45 @@ impl GpuDrivenTerrain {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let params = [
-            section_count as u32,
-            vertex_capacity,
-            index_capacity,
-            vertex_slot_words,
-            index_slot_words,
-            0,
-            0,
-            0,
-        ];
+        let mut params = [0u32; 16];
+        params[0] = mesh_count as u32;
+        params[1] = vertex_capacity;
+        params[2] = index_capacity;
+        params[3] = vertex_slot_words;
+        params[4] = index_slot_words;
+        params[5] = grid_dims[0];
+        params[6] = grid_dims[1];
+        params[7] = grid_dims[2];
+        params[8] = grid_origin[0] as u32;
+        params[9] = grid_origin[1] as u32;
+        params[10] = grid_origin[2] as u32;
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mesh params"),
             contents: bytemuck::cast_slice(&params),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let mesh_indices_buf = if grid_mode {
+            let bytes: Vec<u8> = scene
+                .mesh_indices
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh section indices"),
+                    contents: &bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                }),
+            )
+        } else {
+            None
+        };
         let counter_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh counters"),
             size: (section_count * 16) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -662,7 +734,13 @@ impl GpuDrivenTerrain {
                     binding: 5,
                     resource: params_buf.as_entire_binding(),
                 },
-            ],
+            ]
+            .into_iter()
+            .chain(mesh_indices_buf.as_ref().map(|b| wgpu::BindGroupEntry {
+                binding: 6,
+                resource: b.as_entire_binding(),
+            }))
+            .collect::<Vec<_>>(),
         });
         let cull_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cull bind"),
@@ -709,34 +787,48 @@ impl GpuDrivenTerrain {
             ],
         });
 
-        let inputs: Vec<SectionInput> = scene
-            .sections
-            .iter()
-            .enumerate()
-            .map(|(_, s)| {
-                let mut input = s.to_input();
-                input.section_id = 0;
-                input
-            })
-            .collect();
-        queue.write_buffer(&section_buf, 0, unsafe {
-            std::slice::from_raw_parts(
-                inputs.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(inputs.as_slice()),
-            )
-        });
+        if grid_mode {
+            queue.write_buffer(&section_buf, 0, unsafe {
+                std::slice::from_raw_parts(
+                    scene.grid_sections.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(scene.grid_sections.as_slice()),
+                )
+            });
+        } else {
+            let inputs: Vec<SectionInput> = scene
+                .sections
+                .iter()
+                .map(|s| {
+                    let mut input = s.to_input();
+                    input.section_id = 0;
+                    input
+                })
+                .collect();
+            queue.write_buffer(&section_buf, 0, unsafe {
+                std::slice::from_raw_parts(
+                    inputs.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(inputs.as_slice()),
+                )
+            });
+        }
         let table_bytes = scene.table.gpu_bytes();
         queue.write_buffer(&table_buf, 0, &table_bytes);
+        scene.grid_sections = Vec::new();
         let terrain = Self {
             scene,
             slot_faces,
             mesh_ms: 0.0,
             stats: GpuStats::default(),
+            mesh_faces: 0,
+            mesh_vertices: 0,
+            mesh_nonempty: 0,
+            mesh_overflow: 0,
             mesh_memory_bytes: (section_count * vertex_slot_words as usize * 4
                 + section_count * index_slot_words as usize * 4
-                + section_count * section_size as usize
+                + section_buffer_count * section_size as usize
                 + section_count * std::mem::size_of::<SectionMeta>()
                 + section_count * std::mem::size_of::<DrawArgs>()
+                + section_count * 4
                 + section_count * 4
                 + 16
                 + ModelTable::gpu_bytes_len()) as u64,
@@ -769,7 +861,9 @@ impl GpuDrivenTerrain {
             timestamp_period_ns,
             vertex_slot_words,
             index_slot_words,
-            section_count,
+            section_count: mesh_count,
+            section_buffer_count,
+            grid_mode,
             frame_index: 0,
             caps,
         };
@@ -784,27 +878,98 @@ impl GpuDrivenTerrain {
 
     /// One-time GPU meshing. Only called for initial load or changed sections.
     pub fn mesh_all(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
-        let start = Instant::now();
+        let mesh_start = Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("persistent mesh dispatch"),
         });
         encoder.clear_buffer(&self.counter_buf, 0, Some((self.section_count * 16) as u64));
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("persistent mesh pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.mesh_pipeline);
-            pass.set_bind_group(0, &self.mesh_bind, &[]);
-            pass.dispatch_workgroups(
-                ((self.section_count * shared_mesh::BLOCK_COUNT) as u32).div_ceil(64),
-                1,
-                1,
-            );
+        let sections_per_dispatch =
+            ((65535u64 * 64) / shared_mesh::BLOCK_COUNT as u64).max(1) as usize;
+        let mut sect_start = 0usize;
+        while sect_start < self.section_count {
+            let count = (self.section_count - sect_start).min(sections_per_dispatch);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("persistent mesh pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_bind_group(0, &self.mesh_bind, &[]);
+                pass.dispatch_workgroups(
+                    ((count * shared_mesh::BLOCK_COUNT) as u32).div_ceil(64),
+                    1,
+                    1,
+                );
+            }
+            sect_start += count;
         }
         queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        self.mesh_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.mesh_ms = mesh_start.elapsed().as_secs_f64() * 1000.0;
+
+        // One-time diagnostic readback of the per-section counters. This is
+        // not used for rendering or cull decisions; it reports actual output.
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh counter stats staging"),
+            size: (self.section_count * 16) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mesh stats readback"),
+        });
+        enc.copy_buffer_to_buffer(
+            &self.counter_buf,
+            0,
+            &staging,
+            0,
+            (self.section_count * 16) as u64,
+        );
+        queue.submit(Some(enc.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if rx.recv().ok().and_then(|r| r.ok()).is_some() {
+            if let Ok(data) = slice.get_mapped_range() {
+                let mut nonzero = 0usize;
+                let mut total_faces = 0u64;
+                let mut total_vertices = 0u64;
+                let mut total_indices = 0u64;
+                let mut overflow = 0usize;
+                for i in 0..self.section_count {
+                    let base = i * 16;
+                    let vc = u32::from_le_bytes(data[base..base + 4].try_into().unwrap()) as u64;
+                    let ic =
+                        u32::from_le_bytes(data[base + 4..base + 8].try_into().unwrap()) as u64;
+                    let fc =
+                        u32::from_le_bytes(data[base + 8..base + 12].try_into().unwrap()) as u64;
+                    let of = u32::from_le_bytes(data[base + 12..base + 16].try_into().unwrap());
+                    if fc > 0 {
+                        nonzero += 1;
+                    }
+                    if of != 0 {
+                        overflow += 1;
+                    }
+                    total_faces += fc;
+                    total_vertices += vc;
+                    total_indices += ic;
+                }
+                self.mesh_faces = total_faces;
+                self.mesh_vertices = total_vertices;
+                self.mesh_nonempty = nonzero;
+                self.mesh_overflow = overflow;
+                println!(
+                    "GPU mesh stats: {nonzero} non-empty / {} sections, {total_faces} faces, {total_vertices} vertices, {total_indices} indices, {overflow} overflow",
+                    self.section_count
+                );
+                drop(data);
+            }
+            staging.unmap();
+        }
         Ok(())
     }
 
@@ -1022,20 +1187,42 @@ pub struct SceneData {
     pub table: Box<ModelTable>,
     pub center: [f32; 3],
     pub scale: f32,
+    pub surface_y: f32,
+    pub grid_sections: Vec<SectionInput>,
+    pub grid_dims: [u32; 3],
+    pub grid_origin: [i32; 3],
+    pub mesh_indices: Vec<u32>,
+    pub grid_missing_columns: usize,
+    pub total_columns: usize,
+    pub loaded_sections: usize,
+    pub skipped_enclosed: usize,
 }
 
-pub fn load_scene(world: &Path, count: usize, assets: &AssetStore) -> Result<SceneData, String> {
+pub fn load_scene(
+    world: &Path,
+    count: usize,
+    grid: usize,
+    layers: usize,
+    y_min: i32,
+    y_max: i32,
+    center_chunk: Option<(i32, i32)>,
+    assets: &AssetStore,
+) -> Result<SceneData, String> {
     let candidates = discover_region_dirs(world);
     let (region_dir, _, files) = candidates
         .first()
         .cloned()
         .ok_or_else(|| format!("no region directories under {}", world.display()))?;
     println!("region dir {} ({} files)", region_dir.display(), files);
-    let center = (0, 0);
-    let radius: i32 = 12;
+    let center = center_chunk.unwrap_or((0, 0));
+    let radius: i32 = if grid > 0 { (grid as i32 / 2) + 2 } else { 12 };
     let mut stems = Vec::new();
-    for rx in (-radius).div_euclid(32)..=radius.div_euclid(32) {
-        for rz in (-radius).div_euclid(32)..=radius.div_euclid(32) {
+    let region_min_x = (center.0 - radius).div_euclid(32);
+    let region_max_x = (center.0 + radius).div_euclid(32);
+    let region_min_z = (center.1 - radius).div_euclid(32);
+    let region_max_z = (center.1 + radius).div_euclid(32);
+    for rx in region_min_x..=region_max_x {
+        for rz in region_min_z..=region_max_z {
             let stem = format!("r.{rx}.{rz}");
             if region_dir.join(format!("{stem}.mca")).exists() {
                 stems.push(stem);
@@ -1066,9 +1253,25 @@ pub fn load_scene(world: &Path, count: usize, assets: &AssetStore) -> Result<Sce
         "fastanvil: {}; parse errors {}",
         loaded.fastanvil_note, loaded.parse_errors
     );
-    let selected = select_sections(&loaded, count, center);
+    let (selected, missing_columns, skipped_enclosed) = if grid > 0 {
+        select_full_columns(&loaded, grid, layers, y_min, y_max, center)
+    } else {
+        (select_sections(&loaded, count, center), 0, 0)
+    };
     if selected.is_empty() {
         return Err("no sections selected".into());
+    }
+    if grid > 0 {
+        println!(
+            "grid: {grid}x{grid} chunk columns, y={y_min}..={y_max}, layers={}, selected {} meshed sections ({} columns missing)",
+            if layers == 0 {
+                "full".to_string()
+            } else {
+                layers.to_string()
+            },
+            selected.len(),
+            missing_columns
+        );
     }
     let sections: Vec<SectionSource> = selected
         .iter()
@@ -1099,6 +1302,50 @@ pub fn load_scene(world: &Path, count: usize, assets: &AssetStore) -> Result<Sce
         real_stats.gpu_table_bytes as f64 / 1024.0
     );
 
+    let sy_min = y_min.div_euclid(16);
+    let sy_max = y_max.div_euclid(16);
+    let (grid_sections, grid_dims, grid_origin, mesh_indices) = if grid > 0 {
+        let dims = [grid as u32, (sy_max - sy_min + 1) as u32, grid as u32];
+        let origin = [
+            center.0 - grid as i32 / 2,
+            sy_min,
+            center.1 - grid as i32 / 2,
+        ];
+        let total = dims[0] as usize * dims[1] as usize * dims[2] as usize;
+        let mut grid_sections = alloc_vec_air(total);
+        let mut present: HashMap<(i32, i8, i32), usize> = HashMap::new();
+        for (i, s) in loaded.sections.iter().enumerate() {
+            present.insert((s.chunk_x, s.section_y, s.chunk_z), i);
+        }
+        for ly in 0..dims[1] as i32 {
+            for lz in 0..dims[2] as i32 {
+                for lx in 0..dims[0] as i32 {
+                    let gx = origin[0] + lx;
+                    let gy = origin[1] + ly;
+                    let gz = origin[2] + lz;
+                    let gi = ((ly as usize * dims[2] as usize + lz as usize) * dims[0] as usize
+                        + lx as usize) as usize;
+                    if let Some(&li) = present.get(&(gx, gy as i8, gz)) {
+                        grid_sections[gi] = loaded.sections[li].to_input();
+                    }
+                }
+            }
+        }
+        let mut mesh_indices = Vec::with_capacity(selected.len());
+        for &si in &selected {
+            let s = &loaded.sections[si];
+            let lx = s.chunk_x - origin[0];
+            let ly = s.section_y as i32 - origin[1];
+            let lz = s.chunk_z - origin[2];
+            let gi = ((ly as usize * dims[2] as usize + lz as usize) * dims[0] as usize
+                + lx as usize) as u32;
+            mesh_indices.push(gi);
+        }
+        (grid_sections, dims, origin, mesh_indices)
+    } else {
+        (Vec::new(), [0, 0, 0], [0, 0, 0], Vec::new())
+    };
+
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for s in &sections {
@@ -1118,6 +1365,8 @@ pub fn load_scene(world: &Path, count: usize, assets: &AssetStore) -> Result<Sce
         extent = extent.max(max[i] - min[i]);
     }
     let scale = 4.0 / extent;
+    let surface_y = (max[1] - center[1]) * scale;
+    let selected_count = sections.len();
     Ok(SceneData {
         world_name: world.display().to_string(),
         data_versions: loaded.data_versions,
@@ -1125,7 +1374,98 @@ pub fn load_scene(world: &Path, count: usize, assets: &AssetStore) -> Result<Sce
         table,
         center,
         scale,
+        surface_y,
+        grid_sections,
+        grid_dims,
+        grid_origin,
+        mesh_indices,
+        grid_missing_columns: missing_columns,
+        total_columns: if grid > 0 {
+            grid * grid
+        } else {
+            selected_count
+        },
+        loaded_sections: loaded.sections.len(),
+        skipped_enclosed,
     })
+}
+
+fn alloc_vec_air(n: usize) -> Vec<SectionInput> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(SectionInput::air());
+    }
+    v
+}
+
+fn select_full_columns(
+    world: &crate::world::LoadedWorld,
+    grid: usize,
+    layers: usize,
+    y_min: i32,
+    y_max: i32,
+    center: (i32, i32),
+) -> (Vec<usize>, usize, usize) {
+    let sy_min = y_min.div_euclid(16);
+    let sy_max = y_max.div_euclid(16);
+    let mut by_chunk: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut fully_solid: HashMap<(i32, i32, i8), bool> = HashMap::new();
+    for (i, s) in world.sections.iter().enumerate() {
+        by_chunk.entry((s.chunk_x, s.chunk_z)).or_default().push(i);
+        if s.solid_blocks == 4096 {
+            fully_solid.insert((s.chunk_x, s.chunk_z, s.section_y), true);
+        }
+    }
+    let half = grid as i32 / 2;
+    let x0 = center.0 - half;
+    let z0 = center.1 - half;
+    let mut out = Vec::new();
+    let mut missing_columns = 0usize;
+    let mut skipped_enclosed = 0usize;
+    for x in x0..x0 + grid as i32 {
+        for z in z0..z0 + grid as i32 {
+            let Some(indices) = by_chunk.get(&(x, z)) else {
+                missing_columns += 1;
+                continue;
+            };
+            let mut col: Vec<usize> = indices
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let sy = world.sections[i].section_y as i32;
+                    sy >= sy_min && sy <= sy_max
+                })
+                .collect();
+            if col.is_empty() {
+                missing_columns += 1;
+                continue;
+            }
+            col.sort_by_key(|&i| std::cmp::Reverse(world.sections[i].section_y));
+            if layers > 0 {
+                col.truncate(layers);
+            }
+            for idx in col {
+                let s = &world.sections[idx];
+                let enclosed = s.solid_blocks == 4096
+                    && [
+                        (s.chunk_x - 1, s.chunk_z, s.section_y),
+                        (s.chunk_x + 1, s.chunk_z, s.section_y),
+                        (s.chunk_x, s.chunk_z - 1, s.section_y),
+                        (s.chunk_x, s.chunk_z + 1, s.section_y),
+                        (s.chunk_x, s.chunk_z, s.section_y - 1),
+                        (s.chunk_x, s.chunk_z, s.section_y + 1),
+                    ]
+                    .iter()
+                    .all(|key| fully_solid.get(key).copied().unwrap_or(false));
+                if enclosed {
+                    skipped_enclosed += 1;
+                } else {
+                    out.push(idx);
+                }
+            }
+        }
+    }
+    (out, missing_columns, skipped_enclosed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,12 +1542,19 @@ pub fn print_caps(caps: &Caps) {
 
 struct Hud {
     total: usize,
+    total_columns: usize,
+    loaded_sections: usize,
+    mesh_faces: u64,
+    mesh_nonempty: usize,
     slot_faces: usize,
     stats: GpuStats,
     mesh_ms: f64,
     memory_mib: f64,
     draw_mode: &'static str,
     have_stats: bool,
+    camera: &'static str,
+    zoom: f32,
+    fps: Option<f32>,
 }
 
 fn draw_hud(ui: &mut egui::Ui, hud: &Hud) {
@@ -1235,10 +1582,26 @@ fn draw_hud(ui: &mut egui::Ui, hud: &Hud) {
                     ui.set_width(330.0);
                     ui.label(RichText::new("Sections").size(24.0).color(Color32::WHITE));
                     ui.label(
-                        RichText::new(format!("{} total", hud.total))
+                        RichText::new(format!(
+                            "{} columns / {} loaded",
+                            hud.total_columns, hud.loaded_sections
+                        ))
+                        .size(22.0)
+                        .color(Color32::from_gray(215)),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} meshed sections", hud.total))
                             .size(28.0)
                             .strong()
                             .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} non-empty / {} faces",
+                            hud.mesh_nonempty, hud.mesh_faces
+                        ))
+                        .size(20.0)
+                        .color(Color32::from_gray(210)),
                     );
                     if hud.have_stats {
                         let culled = hud.total.saturating_sub(hud.stats.drawn as usize);
@@ -1303,6 +1666,16 @@ fn draw_hud(ui: &mut egui::Ui, hud: &Hud) {
                         .color(Color32::from_gray(215)),
                     );
                     ui.label(
+                        RichText::new(format!(
+                            "camera: {} | zoom {:.1} | {}",
+                            hud.camera,
+                            hud.zoom,
+                            hud.fps.map(|f| format!("{f:.0} fps")).unwrap_or_default()
+                        ))
+                        .size(20.0)
+                        .color(Color32::from_gray(200)),
+                    );
+                    ui.label(
                         RichText::new(hud.draw_mode)
                             .size(17.0)
                             .color(Color32::from_gray(170)),
@@ -1338,6 +1711,10 @@ struct WindowState {
     opts: Options,
     render_started: bool,
     occluded_printed: bool,
+    orbit_zoom: f32,
+    zoom_target: f32,
+    player_camera: bool,
+    fps: f32,
 }
 
 impl WindowState {
@@ -1360,8 +1737,21 @@ impl WindowState {
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
         self.angle += dt * 0.5;
-        let eye = Vec3::new(self.angle.sin() * 7.0, 4.2, self.angle.cos() * 7.0);
-        let view = Mat4::look_at_rh(eye, Vec3::new(0.0, 0.2, 0.0), Vec3::Y);
+        if dt > 0.0 {
+            self.fps = self.fps * 0.9 + (1.0 / dt) * 0.1;
+        }
+        self.orbit_zoom += (self.zoom_target - self.orbit_zoom) * (dt * 12.0).min(1.0);
+        let (eye, target) = if self.player_camera {
+            let y = self.terrain.scene.surface_y + 0.25;
+            (Vec3::new(0.0, y, 0.0), Vec3::new(0.0, y - 0.1, -3.0))
+        } else {
+            let d = self.orbit_zoom;
+            (
+                Vec3::new(self.angle.sin() * d, 4.2, self.angle.cos() * d),
+                Vec3::new(0.0, 0.2, 0.0),
+            )
+        };
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
         let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, 0.05, 100.0);
         let view_proj = proj * view;
@@ -1371,12 +1761,23 @@ impl WindowState {
         let readback = self.terrain.frame_index % 30 == 0;
         let hud = Hud {
             total,
+            total_columns: self.terrain.scene.total_columns,
+            loaded_sections: self.terrain.scene.loaded_sections,
+            mesh_faces: self.terrain.mesh_faces,
+            mesh_nonempty: self.terrain.mesh_nonempty,
             slot_faces: self.terrain.slot_faces,
             stats: self.terrain.stats,
             mesh_ms: self.terrain.mesh_ms,
             memory_mib: self.terrain.mesh_memory_mib(),
             draw_mode: self.terrain.draw_mode,
             have_stats: self.terrain.stats.valid,
+            camera: if self.player_camera {
+                "player"
+            } else {
+                "orbit"
+            },
+            zoom: self.orbit_zoom,
+            fps: Some(self.fps),
         };
         let full = self.egui_ctx.run_ui(raw, |ui| draw_hud(ui, &hud));
         self.egui_state
@@ -1529,6 +1930,28 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => event_loop.exit(),
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::KeyP),
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } => {
+                w.player_camera = !w.player_camera;
+                println!(
+                    "camera mode: {}",
+                    if w.player_camera { "player" } else { "orbit" }
+                );
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                w.zoom_target = (w.zoom_target - dy * 0.8).clamp(3.0, 30.0);
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = w.render() {
                     eprintln!("render error: {e}");
@@ -1567,10 +1990,16 @@ fn init_window(
     }))?;
     let caps = caps_from_adapter(&adapter);
     print_caps(&caps);
+    let limits = adapter.limits();
+    println!(
+        "requested limits: max_buffer_size={:.1} MiB, max_storage_buffer_binding_size={:.1} MiB",
+        limits.max_buffer_size as f64 / (1024.0 * 1024.0),
+        limits.max_storage_buffer_binding_size as f64 / (1024.0 * 1024.0)
+    );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("gpu-driven demo"),
         required_features: device_features(&caps),
-        required_limits: adapter.limits(),
+        required_limits: limits,
         experimental_features: Default::default(),
         memory_hints: Default::default(),
         trace: Default::default(),
@@ -1640,6 +2069,10 @@ fn init_window(
         opts,
         render_started: false,
         occluded_printed: false,
+        orbit_zoom: 7.0,
+        zoom_target: 7.0,
+        player_camera: false,
+        fps: 0.0,
     })
 }
 
@@ -1659,7 +2092,16 @@ pub fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         Some(path) => AssetStore::open(path)?,
         None => AssetStore::auto_detect()?,
     };
-    let scene = load_scene(&opts.world, opts.sections, &assets)?;
+    let scene = load_scene(
+        &opts.world,
+        opts.sections,
+        opts.grid,
+        opts.layers,
+        opts.y_min,
+        opts.y_max,
+        opts.center_chunk,
+        &assets,
+    )?;
     println!(
         "scene: {} sections from {}, data versions {:?}",
         scene.sections.len(),
@@ -1700,10 +2142,16 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
     }))?;
     let caps = caps_from_adapter(&adapter);
     print_caps(&caps);
+    let limits = adapter.limits();
+    println!(
+        "requested limits: max_buffer_size={:.1} MiB, max_storage_buffer_binding_size={:.1} MiB",
+        limits.max_buffer_size as f64 / (1024.0 * 1024.0),
+        limits.max_storage_buffer_binding_size as f64 / (1024.0 * 1024.0)
+    );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("gpu-driven smoke"),
         required_features: device_features(&caps),
-        required_limits: adapter.limits(),
+        required_limits: limits,
         experimental_features: Default::default(),
         memory_hints: Default::default(),
         trace: Default::default(),
@@ -1770,12 +2218,19 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
         let readback_stats = frame == 0 || frame + 1 == frames;
         let hud = Hud {
             total: terrain.section_count(),
+            total_columns: terrain.scene.total_columns,
+            loaded_sections: terrain.scene.loaded_sections,
+            mesh_faces: terrain.mesh_faces,
+            mesh_nonempty: terrain.mesh_nonempty,
             slot_faces: terrain.slot_faces,
             stats: terrain.stats,
             mesh_ms: terrain.mesh_ms,
             memory_mib: terrain.mesh_memory_mib(),
             draw_mode: terrain.draw_mode,
             have_stats: terrain.stats.valid,
+            camera: "orbit",
+            zoom: 7.0,
+            fps: None,
         };
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1936,13 +2391,27 @@ pub fn run_verify(
     world: &Path,
     assets: Option<&Path>,
     sections: usize,
+    grid: usize,
+    layers: usize,
+    y_min: i32,
+    y_max: i32,
+    center_chunk: Option<(i32, i32)>,
     verify: usize,
 ) -> Result<(), Box<dyn Error>> {
     let assets = match assets {
         Some(path) => AssetStore::open(path)?,
         None => AssetStore::auto_detect()?,
     };
-    let scene = load_scene(world, sections, &assets)?;
+    let scene = load_scene(
+        world,
+        sections,
+        grid,
+        layers,
+        y_min,
+        y_max,
+        center_chunk,
+        &assets,
+    )?;
     let n = verify.min(scene.sections.len()).max(1);
     let order = shuffled_indices(scene.sections.len(), 0xA11CE);
     println!("verify: {n} of {} sections", scene.sections.len());

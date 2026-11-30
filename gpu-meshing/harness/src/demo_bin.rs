@@ -36,6 +36,13 @@ struct Opts {
     world: PathBuf,
     assets: Option<PathBuf>,
     sections: usize,
+    grid: usize,
+    layers: usize,
+    y_min: i32,
+    y_max: i32,
+    center_chunk: Option<(i32, i32)>,
+    sections_explicit: bool,
+    grid_explicit: bool,
     cpu_seconds: f64,
     gpu_seconds: f64,
     smoke: Option<usize>,
@@ -49,7 +56,10 @@ fn usage() -> &'static str {
     "demo [--world PATH] [--sections N] [--cpu-seconds S] [--gpu-seconds S] [--smoke N]\n\
      Defaults: GPU-driven mode, --world /Users/river/wgpu-mc/fabric/run/saves/NewWorld\n\
                --assets auto-detect (fabric-loom 26.3 client jar)\n\
-               --sections 256 --slot-faces 8192 --max-distance 9.5\n\
+               --grid 40 (full-height columns) --y-min -64 --y-max 319\n\
+               --layers L limits each column to its top L sections (0 = full)\n\
+               --slot-faces 8192 --max-distance 9.5\n\
+               --sections N switches to the old sampled mode\n\
      --smoke N renders N frames offscreen (no window) and exits.\n\
      --verify N compares N sections against the CPU reference.\n\
      --classic runs the old alternating CPU/GPU demo with --cpu-seconds/--gpu-seconds."
@@ -60,6 +70,13 @@ fn parse_args() -> Result<Opts, String> {
         world: PathBuf::from(DEFAULT_WORLD),
         assets: None,
         sections: 256,
+        grid: 40,
+        layers: 0,
+        y_min: -64,
+        y_max: 319,
+        center_chunk: None,
+        sections_explicit: false,
+        grid_explicit: false,
         cpu_seconds: 5.0,
         gpu_seconds: 5.0,
         smoke: None,
@@ -84,7 +101,39 @@ fn parse_args() -> Result<Opts, String> {
             "--sections" => {
                 o.sections = next("--sections")?
                     .parse()
-                    .map_err(|e| format!("--sections: {e}"))?
+                    .map_err(|e| format!("--sections: {e}"))?;
+                o.sections_explicit = true;
+            }
+            "--grid" => {
+                o.grid = next("--grid")?
+                    .parse()
+                    .map_err(|e| format!("--grid: {e}"))?;
+                o.grid_explicit = true;
+            }
+            "--layers" => {
+                o.layers = next("--layers")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("--layers: {e}"))?;
+            }
+            "--y-min" => {
+                o.y_min = next("--y-min")?
+                    .parse()
+                    .map_err(|e| format!("--y-min: {e}"))?
+            }
+            "--y-max" => {
+                o.y_max = next("--y-max")?
+                    .parse()
+                    .map_err(|e| format!("--y-max: {e}"))?
+            }
+            "--center-chunk" => {
+                let s = next("--center-chunk")?;
+                let (x, z) = s
+                    .split_once(',')
+                    .ok_or_else(|| "--center-chunk expects x,z".to_string())?;
+                o.center_chunk = Some((
+                    x.parse().map_err(|e| format!("--center-chunk x: {e}"))?,
+                    z.parse().map_err(|e| format!("--center-chunk z: {e}"))?,
+                ));
             }
             "--cpu-seconds" => {
                 o.cpu_seconds = next("--cpu-seconds")?
@@ -130,8 +179,11 @@ fn parse_args() -> Result<Opts, String> {
         }
         i += 1;
     }
-    if o.sections == 0 {
-        return Err("--sections must be > 0".into());
+    if o.sections == 0 && o.grid == 0 {
+        return Err("--sections and --grid cannot both be zero".into());
+    }
+    if o.sections_explicit && !o.grid_explicit {
+        o.grid = 0;
     }
     Ok(o)
 }
@@ -139,13 +191,28 @@ fn parse_args() -> Result<Opts, String> {
 fn main() -> Result<(), Box<dyn Error>> {
     let opts = parse_args()?;
     if let Some(n) = opts.verify {
-        return gpu_driven::run_verify(&opts.world, opts.assets.as_deref(), opts.sections, n);
+        return gpu_driven::run_verify(
+            &opts.world,
+            opts.assets.as_deref(),
+            opts.sections,
+            opts.grid,
+            opts.layers,
+            opts.y_min,
+            opts.y_max,
+            opts.center_chunk,
+            n,
+        );
     }
     if !opts.classic {
         return gpu_driven::run(gpu_driven::Options {
             world: opts.world,
             assets: opts.assets,
             sections: opts.sections,
+            grid: opts.grid,
+            layers: opts.layers,
+            y_min: opts.y_min,
+            y_max: opts.y_max,
+            center_chunk: opts.center_chunk,
             slot_faces: opts.slot_faces,
             max_distance: opts.max_distance,
             smoke: opts.smoke,

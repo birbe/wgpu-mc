@@ -358,6 +358,68 @@ rendered stats/indirect frames; no HUD screenshot could be captured from this
 session. The offscreen smoke image (`target/gpu_driven_smoke.ppm`) verifies the
 same renderer/HUD pixels.
 
+### Boundary neighbourhood and full-height grid (current state)
+
+The mesher now takes a `Neighborhood` view instead of a single section:
+
+```rust
+pub struct Neighborhood<'a> {
+    pub center: &'a SectionInput,
+    pub sections: &'a [SectionInput], // dense grid (may be empty for isolated meshing)
+    pub dims: [i32; 3],
+    pub origin: [i32; 3],            // section coord of grid cell 0,0,0
+    pub coords: [i32; 3],            // section being meshed
+}
+```
+
+`state()` and `light()` map section-local positions to neighbour sections.
+Missing cells and out-of-grid samples return **air with sky light 15**
+(`0xf0`), not dark zero light. Face culling, AO and lighting all use the same
+lookup. The CPU reference and rust-gpu kernel both call `mesh_block` with this
+view; a unit test checks cross-section light sampling and the missing-edge
+fallback.
+
+Demo commands:
+
+```sh
+# full-height 40x40 chunk columns (dense generated area of NewWorld)
+cargo run --release -p gpu-meshing-harness --bin demo -- \
+  --grid 40 --center-chunk 6256,6256 --max-distance 50
+
+# old sampled mode
+cargo run --release -p gpu-meshing-harness --bin demo -- --grid 0 --sections 256
+
+# debug y range / top-layer limit
+... --grid 40 --center-chunk 6256,6256 --y-min -64 --y-max 319 --layers 2
+```
+
+Camera controls: mouse wheel zooms the orbit camera (3..30 normalized units,
+smoothed); `P` toggles a player-like camera at the terrain centre, eye height
+above the surface, looking horizontally; `Esc` closes.
+
+Full-height 40x40 at `6256,6256`:
+
+```
+40x40 chunk columns, y=-64..=319, 38,400 potential sections
+17,131 meshed (fully enclosed solid sections skipped)
+973 non-empty after cross-section face culling
+3,470,591 emitted faces
+GPU mesh 1,481-2,096 ms; slot capacity capped 8192 -> 3917 faces/section
+6,872 MiB fixed-slot mesh memory, 819 overflow sections
+culling: 154 drawn / 17,131 at max-distance 50 (973 non-empty; only visible
+surface/cave sections are drawn)
+```
+
+The low draw count is explained by the large selected set including
+underground/cave sections: only 973 emit faces, and 154 of those are in the
+current camera frustum. The small 4x4 full-height smoke drew 142/144.
+
+Compaction is **not implemented yet**; it is the required next step. Fixed
+slots are the blocker: the full grid needs 6.87 GiB and still overflows. The
+measured compact output is 3.47M faces, i.e. roughly **305 MiB** at the current
+88 B/face (222 MiB vertices + 83 MiB indices), so a compact arena fits well
+under the 4 GiB binding cap. Real textures are also still pending.
+
 ### Memory math and limits
 
 Per section (16-byte vertices, 32-bit indices, F = `--slot-faces`):
