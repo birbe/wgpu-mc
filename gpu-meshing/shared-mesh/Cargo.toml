@@ -1,0 +1,13 @@
+[package]
+name = "shared-mesh"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "POD data model and meshing algorithm shared by the CPU reference and the rust-gpu kernel"
+
+# Deliberately dependency-free so the same crate can be compiled for the host
+# and for spirv-unknown-*.
+[dependencies]
+
+[lib]
+crate-type = ["lib"]

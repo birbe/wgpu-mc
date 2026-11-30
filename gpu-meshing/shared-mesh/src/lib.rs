@@ -1,0 +1,721 @@
+//! Data model and meshing algorithm shared by the CPU reference and the
+//! rust-gpu SPIR-V compute kernel.
+//!
+//! The crate is `no_std` and dependency-free on purpose: it is compiled once
+//! for the host (harness) and once for `spirv-unknown-*` (kernel).
+//!
+//! # Layout rules
+//!
+//! Every type placed in a storage buffer is `#[repr(C)]` and contains only
+//! `u32`/`i32` scalars and arrays of them. In particular there are **no**
+//! `u8`/`u16`/`f32` struct fields in buffer types:
+//!
+//! * `u8`/`u16` are not host-shareable in WGSL, which matters because the
+//!   macOS/Metal harness converts the kernel's SPIR-V to WGSL through naga.
+//! * avoiding vectors also avoids std430/WGSL `vec3` alignment surprises.
+//!
+//! The real engine vertex (`Vertex` in `render/pipeline.rs`) is *not* used
+//! directly in the GPU buffer. Instead [`pack_vertex_words`] emits exactly the
+//! same 16 bytes as `Vertex::new(...).bytes()`, as four little-endian `u32`
+//! words. [`Vertex`] is provided for the host side so the harness can decode
+//! and print the same logical vertex the engine sees.
+
+#![no_std]
+#![allow(clippy::needless_range_loop)]
+
+pub const SECTION_DIM: i32 = 16;
+pub const BLOCK_COUNT: usize = 4096;
+pub const DIR_COUNT: usize = 6;
+/// Sentinel used for "no cull face / any face". Matches `ModelMesh::any`.
+pub const ANY_FACE: u32 = 6;
+pub const NO_TINT: i32 = -1;
+
+pub const MAX_PALETTE: usize = 256;
+pub const MAX_MODELS: usize = 32;
+pub const MAX_FACES: usize = 96;
+pub const MAX_STATE_MAPPINGS: usize = 64;
+
+pub const VERTEX_WORDS: usize = 4;
+pub const VERTICES_PER_FACE: u32 = 4;
+pub const INDICES_PER_FACE: u32 = 6;
+pub const MAX_VERTICES: usize = 8192;
+pub const MAX_INDICES: usize = 12288;
+
+/// Counter buffer indices.
+pub const COUNTER_VERTEX: usize = 0;
+pub const COUNTER_INDEX: usize = 1;
+pub const COUNTER_FACE: usize = 2;
+pub const COUNTER_OVERFLOW: usize = 3;
+
+pub const ATOMIC_SCOPE_DEVICE: u32 = 1; // spirv_std::memory::Scope::Device
+pub const ATOMIC_SEMANTICS_UNIFORM: u32 = 0x40; // Semantics::UNIFORM_MEMORY
+
+/// Direction order matches `mc::direction::Direction`.
+pub const DIR_VECTORS: [[i32; 3]; DIR_COUNT] = [
+    [-1, 0, 0], // West
+    [1, 0, 0],  // East
+    [0, -1, 0], // Down
+    [0, 1, 0],  // Up
+    [0, 0, -1], // North
+    [0, 0, 1],  // South
+];
+
+pub const OPPOSITE: [u32; DIR_COUNT] = [1, 0, 3, 2, 5, 4];
+
+/// Normal codes exactly as `Vertex::new` encodes them.
+pub const NORMAL_CODES: [u32; DIR_COUNT] = [
+    1, // West  (-X)
+    2, // East  (+X)
+    4, // Down  (-Y)
+    3, // Up    (+Y)
+    6, // North (-Z)
+    5, // South (+Z)
+];
+
+/// CPU `Vertex` equivalent. Only used on the host; see the module docs.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Vertex {
+    pub position: [u8; 3],
+    pub normal_flags: u8,
+    pub uv: [u16; 2],
+    pub sprite_layer: u16,
+    pub light: u8,
+    pub ao: u8,
+    pub color: [u8; 3],
+    pub padding: u8,
+}
+
+impl Vertex {
+    pub const LEN: usize = 16;
+
+    pub fn from_words(words: [u32; VERTEX_WORDS]) -> Self {
+        let w0 = words[0];
+        let w1 = words[1];
+        let w2 = words[2];
+        let w3 = words[3];
+        Self {
+            position: [w0 as u8, (w0 >> 8) as u8, (w0 >> 16) as u8],
+            normal_flags: (w0 >> 24) as u8,
+            uv: [w1 as u16, (w1 >> 16) as u16],
+            sprite_layer: w2 as u16,
+            light: (w2 >> 16) as u8,
+            ao: (w2 >> 24) as u8,
+            color: [w3 as u8, (w3 >> 8) as u8, (w3 >> 16) as u8],
+            padding: 0,
+        }
+    }
+
+    pub fn to_words(self) -> [u32; VERTEX_WORDS] {
+        [
+            self.position[0] as u32
+                | (self.position[1] as u32) << 8
+                | (self.position[2] as u32) << 16
+                | (self.normal_flags as u32) << 24,
+            self.uv[0] as u32 | (self.uv[1] as u32) << 16,
+            self.sprite_layer as u32 | (self.light as u32) << 16 | (self.ao as u32) << 24,
+            self.color[0] as u32 | (self.color[1] as u32) << 8 | (self.color[2] as u32) << 16,
+        ]
+    }
+}
+
+/// One input block state. `indices` are palette indices, `light` is the
+/// section-feed byte widened to `u32` (sky << 4 | block).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SectionInput {
+    pub palette: [u32; MAX_PALETTE],
+    /// Palette index per block, indexed by `(y << 8) | (z << 4) | x`, the same
+    /// order the JNI section feed uses.
+    pub indices: [u32; BLOCK_COUNT],
+    /// Packed light nibbles, one per block, widened to u32.
+    pub light: [u32; BLOCK_COUNT],
+    pub palette_len: u32,
+    /// ARGB colour returned by the biome tint provider for tinted faces.
+    pub tint_color: u32,
+    pub _pad: [u32; 2],
+}
+
+impl SectionInput {
+    pub const fn empty() -> Self {
+        Self {
+            palette: [0; MAX_PALETTE],
+            indices: [0; BLOCK_COUNT],
+            light: [0; BLOCK_COUNT],
+            palette_len: 0,
+            tint_color: 0xffff_ffff,
+            _pad: [0; 2],
+        }
+    }
+}
+
+/// A full-block face of a model, flattened to scalars.
+///
+/// * `positions`: 4 vertices * xyz, in 1/16 block units (0..=16).
+/// * `uv`: 4 vertices * (u, v), already in sprite pixels.
+/// * `normal_code`: index into [`NORMAL_CODES`] (spirv side stores the code).
+/// * `tint_index`: `-1` = untinted, otherwise use the section tint colour.
+/// * `cull_face`: 0..=5 = cull against that neighbour, 6 = `any` (never cull).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuFace {
+    pub positions: [i32; 12],
+    pub uv: [u32; 8],
+    pub normal_code: u32,
+    pub tint_index: i32,
+    pub sprite_layer: u32,
+    pub cull_face: u32,
+}
+
+impl GpuFace {
+    pub const fn empty() -> Self {
+        Self {
+            positions: [0; 12],
+            uv: [0; 8],
+            normal_code: 0,
+            tint_index: NO_TINT,
+            sprite_layer: 0,
+            cull_face: ANY_FACE,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuModel {
+    pub face_start: u32,
+    pub face_count: u32,
+    /// Bit `d` set: the model has a full face in direction `d`.
+    pub cull_mask: u32,
+    pub _pad: u32,
+}
+
+impl GpuModel {
+    pub const fn empty() -> Self {
+        Self {
+            face_start: 0,
+            face_count: 0,
+            cull_mask: 0,
+            _pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StateMapping {
+    /// Engine block-state key (`BlockstateKey::pack()`); 0 is reserved for air.
+    pub state: u32,
+    /// Index into `ModelTable::models`, or -1 for air/unknown.
+    pub model: i32,
+}
+
+impl StateMapping {
+    pub const fn empty() -> Self {
+        Self {
+            state: 0,
+            model: -1,
+        }
+    }
+}
+
+/// Per-state model table uploaded once (per asset reload in the real engine).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ModelTable {
+    pub models: [GpuModel; MAX_MODELS],
+    pub faces: [GpuFace; MAX_FACES],
+    pub mappings: [StateMapping; MAX_STATE_MAPPINGS],
+    pub model_count: u32,
+    pub face_count: u32,
+    pub mapping_count: u32,
+    pub _pad: u32,
+}
+
+impl ModelTable {
+    pub const fn empty() -> Self {
+        Self {
+            models: [GpuModel::empty(); MAX_MODELS],
+            faces: [GpuFace::empty(); MAX_FACES],
+            mappings: [StateMapping::empty(); MAX_STATE_MAPPINGS],
+            model_count: 0,
+            face_count: 0,
+            mapping_count: 0,
+            _pad: 0,
+        }
+    }
+}
+
+/// Output-side sink. The GPU implementation uses atomics; the CPU reference
+/// appends to `Vec`s. All culling/lighting/encoding decisions live in
+/// [`mesh_block`], so both sides execute the same algorithm.
+pub trait MeshSink {
+    fn reserve_face(&mut self) -> Option<(u32, u32)>;
+    fn write_vertex(&mut self, index: u32, words: [u32; VERTEX_WORDS]);
+    fn write_index(&mut self, index: u32, value: u32);
+}
+
+#[inline]
+pub const fn block_index(x: i32, y: i32, z: i32) -> usize {
+    ((y << 8) | (z << 4) | x) as usize
+}
+
+#[inline]
+pub const fn index_to_pos(index: usize) -> [i32; 3] {
+    let i = index as i32;
+    [i & 15, (i >> 8) & 15, (i >> 4) & 15]
+}
+
+#[inline]
+fn in_section(p: [i32; 3]) -> bool {
+    p[0] >= 0 && p[1] >= 0 && p[2] >= 0 && p[0] < 16 && p[1] < 16 && p[2] < 16
+}
+
+/// Returns the block-state key for a section-local position; 0 = air/outside.
+#[inline]
+pub fn block_state(section: &SectionInput, p: [i32; 3]) -> u32 {
+    if !in_section(p) {
+        return 0;
+    }
+    let local = section.indices[block_index(p[0], p[1], p[2])];
+    if local == 0 || local >= section.palette_len {
+        0
+    } else {
+        section.palette[local as usize]
+    }
+}
+
+#[inline]
+pub fn block_light(section: &SectionInput, p: [i32; 3]) -> u32 {
+    if !in_section(p) {
+        // Out-of-section light is not available in this prototype. The real
+        // integration must sample the neighbouring section.
+        return 0;
+    }
+    section.light[block_index(p[0], p[1], p[2])]
+}
+
+#[inline]
+pub fn resolve_model(table: &ModelTable, state: u32) -> i32 {
+    if state == 0 {
+        return -1;
+    }
+    let mut i = 0;
+    while i < table.mapping_count as usize {
+        if table.mappings[i].state == state {
+            return table.mappings[i].model;
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Same rule as the CPU mesher: cull if the neighbour model advertises a full
+/// face toward us (`(neighbour.cull >> opposite(dir)) & 1`).
+#[inline]
+pub fn neighbour_culls(
+    section: &SectionInput,
+    table: &ModelTable,
+    pos: [i32; 3],
+    dir: u32,
+) -> bool {
+    let d = DIR_VECTORS[dir as usize];
+    let np = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+    let neighbour_model = resolve_model(table, block_state(section, np));
+    if neighbour_model < 0 {
+        return false;
+    }
+    (table.models[neighbour_model as usize].cull_mask & (1 << OPPOSITE[dir as usize])) != 0
+}
+
+/// Produces the 16 engine bytes as four u32 words. `local_pos` is in 1/16
+/// block units; `block_pos` is the section-local block coordinate.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn pack_vertex_words(
+    block_pos: [i32; 3],
+    local_pos: [i32; 3],
+    normal_code: u32,
+    uv: [u32; 2],
+    sprite_layer: u32,
+    light: u32,
+    ao: u32,
+    color: u32,
+) -> [u32; VERTEX_WORDS] {
+    let sx = block_pos[0] * 16 + local_pos[0];
+    let sy = block_pos[1] * 16 + local_pos[1];
+    let sz = block_pos[2] * 16 + local_pos[2];
+
+    let mut flags = 0u32;
+    if sx == 256 {
+        flags |= 1;
+    }
+    if sy == 256 {
+        flags |= 2;
+    }
+    if sz == 256 {
+        flags |= 4;
+    }
+
+    let w0 = (sx & 0xff) as u32
+        | ((sy & 0xff) as u32) << 8
+        | ((sz & 0xff) as u32) << 16
+        | ((flags | (normal_code << 3)) << 24);
+    let w1 = (uv[0] & 0xffff) | ((uv[1] & 0xffff) << 16);
+    let w2 = (sprite_layer & 0xffff) | ((light & 0xff) << 16) | ((ao & 0xff) << 24);
+    let w3 = color & 0x00ff_ffff;
+
+    [w0, w1, w2, w3]
+}
+
+/// Simplified port of the CPU `bake_layers` inner loop for one block.
+///
+/// Differences from the real CPU mesher are documented in the README; the
+/// important ones are: solid layer only, same-section neighbours only, and
+/// AO/light are only computed for `cull_face < 6` full-cube faces.
+pub fn mesh_block<S: MeshSink>(
+    section: &SectionInput,
+    table: &ModelTable,
+    block: usize,
+    sink: &mut S,
+) {
+    let pos = index_to_pos(block);
+    let model_index = resolve_model(table, block_state(section, pos));
+    if model_index < 0 {
+        return;
+    }
+    let model = table.models[model_index as usize];
+
+    let mut f = 0;
+    while f < model.face_count {
+        let face = table.faces[(model.face_start + f) as usize];
+        f += 1;
+
+        let dir = face.cull_face;
+        if dir < DIR_COUNT as u32 && neighbour_culls(section, table, pos, dir) {
+            continue;
+        }
+
+        let Some((vertex_base, index_base)) = sink.reserve_face() else {
+            // Output is full. The GPU sink sets the overflow flag; stop
+            // emitting this section remainder deterministically.
+            return;
+        };
+
+        let dir_vec = if dir < DIR_COUNT as u32 {
+            DIR_VECTORS[dir as usize]
+        } else {
+            [0, 1, 0]
+        };
+        let normal_code = if dir < DIR_COUNT as u32 {
+            NORMAL_CODES[dir as usize]
+        } else {
+            3 // Up, matching the CPU `any` branch's placeholder direction.
+        };
+        let color = if face.tint_index != NO_TINT {
+            section.tint_color
+        } else {
+            0xffff_ffff
+        };
+
+        let mut v = 0;
+        while v < 4 {
+            let lp = [
+                face.positions[v * 3],
+                face.positions[v * 3 + 1],
+                face.positions[v * 3 + 2],
+            ];
+            let uv = [face.uv[v * 2], face.uv[v * 2 + 1]];
+
+            let (light, ao) = if dir < DIR_COUNT as u32 {
+                light_and_ao(section, pos, lp, dir_vec)
+            } else {
+                // CPU `model_mesh.any` branch: no AO, light sampled at block.
+                (block_light(section, pos) & 0xff, 3)
+            };
+
+            let words = pack_vertex_words(
+                pos,
+                lp,
+                normal_code,
+                uv,
+                face.sprite_layer,
+                light,
+                ao,
+                color,
+            );
+            sink.write_vertex(vertex_base + v as u32, words);
+            v += 1;
+        }
+
+        // Same winding as `bake_layers`: [1, 3, 0, 2, 3, 1].
+        const QUAD_INDICES: [u32; 6] = [1, 3, 0, 2, 3, 1];
+        let mut i = 0;
+        while i < 6 {
+            sink.write_index(index_base + i as u32, vertex_base + QUAD_INDICES[i]);
+            i += 1;
+        }
+    }
+}
+
+/// CPU-style AO/light for a full-cube face. Mirrors the `model_mesh.any.is_empty()`
+/// branch of `bake_layers`: three diagonal occlusion samples plus the four
+/// light samples at p1/p2/p3 and pos+dir.
+#[inline]
+fn light_and_ao(
+    section: &SectionInput,
+    pos: [i32; 3],
+    lp: [i32; 3],
+    dir_vec: [i32; 3],
+) -> (u32, u32) {
+    let bias = [
+        if lp[0] == 0 { -1 } else { 1 },
+        if lp[1] == 0 { -1 } else { 1 },
+        if lp[2] == 0 { -1 } else { 1 },
+    ];
+    let axis = [
+        dir_vec[0] - bias[0],
+        dir_vec[1] - bias[1],
+        dir_vec[2] - bias[2],
+    ];
+
+    let mut axes = [[0i32; 3]; 2];
+    let mut axis_count = 0;
+    if axis[0] != 0 {
+        axes[axis_count] = [axis[0], 0, 0];
+        axis_count += 1;
+    }
+    if axis[1] != 0 {
+        axes[axis_count] = [0, axis[1], 0];
+        axis_count += 1;
+    }
+    if axis[2] != 0 {
+        axes[axis_count] = [0, 0, axis[2]];
+        axis_count += 1;
+    }
+    // Defensive fallback; a proper face always yields two axes.
+    if axis_count == 0 {
+        axes[0] = [0, 1, 0];
+        axes[1] = [0, 0, 1];
+    } else if axis_count == 1 {
+        axes[1] = axes[0];
+    }
+
+    let p1 = [pos[0] + bias[0], pos[1] + bias[1], pos[2] + bias[2]];
+    let p2 = [p1[0] + axes[0][0], p1[1] + axes[0][1], p1[2] + axes[0][2]];
+    let p3 = [p1[0] + axes[1][0], p1[1] + axes[1][1], p1[2] + axes[1][2]];
+    let p4 = [
+        pos[0] + dir_vec[0],
+        pos[1] + dir_vec[1],
+        pos[2] + dir_vec[2],
+    ];
+
+    let b1 = (block_state(section, p1) != 0) as u32;
+    let b2 = (block_state(section, p2) != 0) as u32;
+    let b3 = (block_state(section, p3) != 0) as u32;
+
+    let l1 = block_light(section, p1);
+    let l2 = block_light(section, p2);
+    let l3 = block_light(section, p3);
+    let l4 = block_light(section, p4);
+
+    let sky = ((l1 >> 4) + (l2 >> 4) + (l3 >> 4) + (l4 >> 4)) / 4;
+    let block = ((l1 & 15) + (l2 & 15) + (l3 & 15) + (l4 & 15)) / 4;
+    let light = (sky << 4) | (block & 15);
+    let ao = 3 - (b1 + b2 + b3);
+    (light & 0xff, ao)
+}
+
+/// The same traversal a CPU section bake would run. The GPU entry point calls
+/// [`mesh_block`] once per invocation instead.
+pub fn mesh_section<S: MeshSink>(section: &SectionInput, table: &ModelTable, sink: &mut S) {
+    let mut i = 0;
+    while i < BLOCK_COUNT {
+        mesh_block(section, table, i, sink);
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sample data used by the harness (and by the kernel via the same upload).
+// ---------------------------------------------------------------------------
+
+/// Vertex positions for the six faces of a full cube, in 1/16 units, in the
+/// same order as `BlockModelFace` in `mc/block.rs`.
+pub const CUBE_FACE_POSITIONS: [[i32; 12]; DIR_COUNT] = [
+    // West (-X)
+    [0, 0, 16, 0, 16, 16, 0, 16, 0, 0, 0, 0],
+    // East (+X)
+    [16, 0, 0, 16, 16, 0, 16, 16, 16, 16, 0, 16],
+    // Down (-Y)
+    [0, 0, 0, 16, 0, 0, 16, 0, 16, 0, 0, 16],
+    // Up (+Y)
+    [0, 16, 0, 0, 16, 16, 16, 16, 16, 16, 16, 0],
+    // North (-Z)
+    [0, 0, 0, 0, 16, 0, 16, 16, 0, 16, 0, 0],
+    // South (+Z)
+    [16, 0, 16, 16, 16, 16, 0, 16, 16, 0, 0, 16],
+];
+
+pub const CUBE_FACE_UV: [[u32; 8]; DIR_COUNT] = [[0, 0, 0, 16, 16, 16, 16, 0]; DIR_COUNT];
+
+pub fn full_cube_face(dir: u32, sprite_layer: u32, tint_index: i32) -> GpuFace {
+    GpuFace {
+        positions: CUBE_FACE_POSITIONS[dir as usize],
+        uv: CUBE_FACE_UV[dir as usize],
+        normal_code: NORMAL_CODES[dir as usize],
+        tint_index,
+        sprite_layer,
+        cull_face: dir,
+    }
+}
+
+fn set_block(section: &mut SectionInput, x: i32, y: i32, z: i32, local_palette: u32) {
+    section.indices[block_index(x, y, z)] = local_palette;
+}
+
+impl ModelTable {
+    fn push_face(&mut self, face: GpuFace) {
+        let i = self.face_count as usize;
+        self.faces[i] = face;
+        self.face_count += 1;
+    }
+
+    fn push_model(&mut self, model: GpuModel) -> u32 {
+        let i = self.model_count as usize;
+        self.models[i] = model;
+        self.model_count += 1;
+        i as u32
+    }
+
+    fn push_mapping(&mut self, state: u32, model: u32) {
+        let i = self.mapping_count as usize;
+        self.mappings[i] = StateMapping {
+            state,
+            model: model as i32,
+        };
+        self.mapping_count += 1;
+    }
+}
+
+/// Builds three full-cube models: stone, dirt, grass (tinted top).
+pub fn sample_table() -> ModelTable {
+    let mut table = ModelTable::empty();
+
+    // Model 0: stone, all six faces on layer 0.
+    let stone_start = table.face_count;
+    let mut d = 0;
+    while d < DIR_COUNT {
+        table.push_face(full_cube_face(d as u32, 0, NO_TINT));
+        d += 1;
+    }
+    let stone = table.push_model(GpuModel {
+        face_start: stone_start,
+        face_count: 6,
+        cull_mask: 0b11_1111,
+        _pad: 0,
+    });
+
+    // Model 1: dirt, all six faces on layer 1.
+    let dirt_start = table.face_count;
+    d = 0;
+    while d < DIR_COUNT {
+        table.push_face(full_cube_face(d as u32, 1, NO_TINT));
+        d += 1;
+    }
+    let dirt = table.push_model(GpuModel {
+        face_start: dirt_start,
+        face_count: 6,
+        cull_mask: 0b11_1111,
+        _pad: 0,
+    });
+
+    // Model 2: grass. Down = dirt, Up = tinted grass top, sides = grass side.
+    let grass_start = table.face_count;
+    table.push_face(full_cube_face(0, 2, NO_TINT));
+    table.push_face(full_cube_face(1, 2, NO_TINT));
+    table.push_face(full_cube_face(2, 1, NO_TINT));
+    table.push_face(full_cube_face(3, 3, 1));
+    table.push_face(full_cube_face(4, 2, NO_TINT));
+    table.push_face(full_cube_face(5, 2, NO_TINT));
+    let grass = table.push_model(GpuModel {
+        face_start: grass_start,
+        face_count: 6,
+        cull_mask: 0b11_1111,
+        _pad: 0,
+    });
+
+    table.push_mapping(1, stone);
+    table.push_mapping(2, dirt);
+    table.push_mapping(3, grass);
+
+    table
+}
+
+/// Builds a small section:
+/// * a 2x2x2 stone cube at (2..4, 2..4, 2..4) -> 24 emitted faces,
+/// * a 2x1x2 dirt slab at (8..10, 0, 8..10) -> 16 emitted faces,
+/// * one isolated grass block at (8, 8, 8) -> 6 emitted faces,
+/// * one air cell above the grass with a darker light value.
+///
+/// Total: 46 faces / 184 vertices / 276 indices, with interior faces culled.
+pub fn sample_section() -> SectionInput {
+    let mut section = SectionInput::empty();
+    section.palette_len = 4;
+    section.palette[1] = 1; // stone state
+    section.palette[2] = 2; // dirt state
+    section.palette[3] = 3; // grass state
+    section.tint_color = 0x0059_bd91;
+    let mut i = 0;
+    while i < BLOCK_COUNT {
+        section.light[i] = 0xf0;
+        i += 1;
+    }
+
+    let mut x = 2;
+    while x < 4 {
+        let mut y = 2;
+        while y < 4 {
+            let mut z = 2;
+            while z < 4 {
+                set_block(&mut section, x, y, z, 1);
+                z += 1;
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+
+    x = 8;
+    while x < 10 {
+        let mut z = 8;
+        while z < 10 {
+            set_block(&mut section, x, 0, z, 2);
+            z += 1;
+        }
+        x += 1;
+    }
+
+    set_block(&mut section, 8, 8, 8, 3);
+    // Darker sky (7) + block (3) in the air cell that the grass top samples.
+    section.light[block_index(8, 9, 8)] = 0x73;
+
+    section
+}
+
+/// Dense stress case: all 4096 blocks are stone. With same-section culling only
+/// the 16x16x16 shell survives: 6 * 256 = 1536 faces = 6144 vertices, which
+/// exercises the atomic append path far harder than the hand-built sample.
+pub fn dense_stone_section() -> SectionInput {
+    let mut section = SectionInput::empty();
+    section.palette_len = 2;
+    section.palette[1] = 1; // stone state
+    section.tint_color = 0xffff_ffff;
+    let mut i = 0;
+    while i < BLOCK_COUNT {
+        section.indices[i] = 1;
+        section.light[i] = 0xf0;
+        i += 1;
+    }
+    section
+}

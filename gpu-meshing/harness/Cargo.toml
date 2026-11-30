@@ -1,0 +1,15 @@
+[package]
+name = "gpu-meshing-harness"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "CPU reference vs. GPU (rust-gpu SPIR-V) section mesher comparison"
+
+[dependencies]
+shared-mesh = { path = "../shared-mesh" }
+wgpu = { version = "30.0.2", features = ["spirv", "wgsl"] }
+naga = { version = "30.0.2", features = ["spv-in", "wgsl-out"] }
+pollster = "0.4"
+
+[build-dependencies]
+spirv-builder = { version = "0.11.0" }
