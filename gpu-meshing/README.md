@@ -393,9 +393,11 @@ cargo run --release -p gpu-meshing-harness --bin demo -- --grid 0 --sections 256
 ... --grid 40 --center-chunk 6256,6256 --y-min -64 --y-max 319 --layers 2
 ```
 
-Camera controls: mouse wheel zooms the orbit camera (3..30 normalized units,
-smoothed); `P` toggles a player-like camera at the terrain centre, eye height
-above the surface, looking horizontally; `Esc` closes.
+Camera controls: mouse wheel zooms the orbit camera (0.0001..30 normalized
+units, smoothed; near plane = max(distance*1e-4, 1e-6)); the orbit target is
+the scene origin, so minimum zoom flies into the origin. `P` toggles the
+player-like camera at the surface edge looking across; `Esc` closes.
+`--sections N` now means a contiguous ceil(sqrt(N)) x ceil(sqrt(N)) grid.
 
 Full-height 40x40 at `6256,6256`:
 

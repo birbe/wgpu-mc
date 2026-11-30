@@ -64,7 +64,7 @@ fn usage() -> &'static str {
                --layers L limits each column to its top L sections (0 = full)\n\
                --slot-faces 8192 --max-distance 50 --camera orbit|player\n\
                --yaw 45 --pitch 35 --zoom 6 (orbit camera)\n\
-               --sections N switches to the old sampled mode\n\
+               --sections N uses a contiguous ceil(sqrt(N)) grid\n\
      --smoke N renders N frames offscreen (no window) and exits.\n\
      --verify N compares N sections against the CPU reference.\n\
      --classic runs the old alternating CPU/GPU demo with --cpu-seconds/--gpu-seconds."
@@ -210,8 +210,12 @@ fn parse_args() -> Result<Opts, String> {
     if o.sections == 0 && o.grid == 0 {
         return Err("--sections and --grid cannot both be zero".into());
     }
+    // `--sections N` is a contiguous grid alias: use ceil(sqrt(N)) x
+    // ceil(sqrt(N)) columns with neighbours available and the compact arena.
     if o.sections_explicit && !o.grid_explicit {
-        o.grid = 0;
+        let side = (o.sections as f64).sqrt().ceil() as usize;
+        o.grid = side.max(1);
+        o.layers = 0;
     }
     Ok(o)
 }

@@ -2503,7 +2503,7 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                w.zoom_target = (w.zoom_target - dy * 0.8).clamp(3.0, 30.0);
+                w.zoom_target = (w.zoom_target - dy * 0.8).clamp(0.0001, 30.0);
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = w.render() {
@@ -2780,14 +2780,15 @@ fn run_smoke(opts: &Options, scene: SceneData, frames: usize) -> Result<(), Box<
     } else {
         let yaw = opts.orbit_yaw.to_radians();
         let pitch = opts.orbit_pitch.to_radians();
-        let target = Vec3::new(0.0, terrain.scene.surface_y * 0.5, 0.0);
+        let target = Vec3::ZERO;
         let dir = Vec3::new(
             yaw.sin() * pitch.cos(),
             pitch.sin(),
             yaw.cos() * pitch.cos(),
         );
         let eye = target + dir * opts.orbit_zoom;
-        (eye, target, 0.05, 100.0, opts.max_distance)
+        let near = (opts.orbit_zoom * 1e-4).max(1e-6);
+        (eye, target, near, 100.0, opts.max_distance)
     };
     let dir = (target - eye).normalize();
     println!(
