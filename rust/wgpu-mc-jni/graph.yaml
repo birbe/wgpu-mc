@@ -141,3 +141,44 @@ pipelines:
         5: "@texture_lightmap"
         6: "@lightmap_sampler"
       1: "@bg_translucent"
+
+  debug_hiz_0:
+    shader: hiz_blit_0
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_0"
+  debug_hiz_2:
+    shader: hiz_blit_2
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_2"
+  debug_hiz_4:
+    shader: hiz_blit_4
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_4"
+  debug_hiz_6:
+    shader: hiz_blit_6
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_6"

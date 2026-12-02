@@ -17,8 +17,48 @@ pipelines:
       1: "@bg_ssbo_chunks"
     immediates:
       0: "@pc_section_position"
+  debug_hiz_0:
+    shader: hiz_blit_0
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_0"
+  debug_hiz_2:
+    shader: hiz_blit_2
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_2"
+  debug_hiz_4:
+    shader: hiz_blit_4
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_4"
+  debug_hiz_6:
+    shader: hiz_blit_6
+    geometry: "@geo_quad"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@texture_hiz_mip_6"
   terrain_viewer:
-    geometry: "@geo_terrain"
+    geometry: "@geo_terrain_solid"
     depth: "@texture_depth"
     output: [ "@framebuffer_texture" ]
     blending: premultiplied_alpha_blending

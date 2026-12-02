@@ -183,7 +183,14 @@ impl ResourceBacking {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    // R32Float (the Hi-Z chain) is not filterable; the debug
+                    // overlay uses textureLoad, so mark it accordingly.
+                    sample_type: wgpu::TextureSampleType::Float {
+                        filterable: !matches!(
+                            texture.format,
+                            wgpu::TextureFormat::R32Float | wgpu::TextureFormat::Rgba32Float
+                        ),
+                    },
                     view_dimension: texture.view_dimension,
                     multisampled: false,
                 },
@@ -486,7 +493,7 @@ impl RenderGraph {
                             let sky_overlay = matches!(
                                 pipeline_config.geometry.as_str(),
                                 "@geo_sky_scatter" | "@geo_sky_fog" | "@geo_sun_moon"
-                            );
+                            ) || pipeline_name.starts_with("debug_");
                             wgpu::DepthStencilState {
                                 format: self.depth_format,
                                 depth_write_enabled: Some(
@@ -620,6 +627,42 @@ impl RenderGraph {
             ),
         ]);
 
+        // The Hi-Z debug pipelines declare mip textures that only exist once
+        // the occlusion culler is created. Give them 1x1 placeholders so the
+        // pipelines compile; the draw path swaps in the real mip views.
+        let hiz_placeholder = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hiz debug placeholder"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let hiz_placeholder_view = hiz_placeholder.create_view(&Default::default());
+        let hiz_placeholder = Arc::new(TextureAndView {
+            texture: hiz_placeholder,
+            view: hiz_placeholder_view,
+            format: wgpu::TextureFormat::R32Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        });
+        for name in [
+            "@texture_hiz_mip_0",
+            "@texture_hiz_mip_2",
+            "@texture_hiz_mip_4",
+            "@texture_hiz_mip_6",
+        ] {
+            graph.resources.insert(
+                name.into(),
+                ResourceBacking::Texture2D(hiz_placeholder.clone()),
+            );
+        }
+
         graph.create_pipelines(wm, custom_bind_groups, custom_geometry);
 
         graph
@@ -653,6 +696,11 @@ impl RenderGraph {
         self.render_terrain_layer(wm, pass, scene, "terrain_solid", Some(0));
         self.render_terrain_layer(wm, pass, scene, "terrain_cutout", Some(1));
         self.render_terrain_layer(wm, pass, scene, "terrain_translucent", Some(2));
+        if scene.hiz_debug {
+            let width = scene.depth_texture.width();
+            let height = scene.depth_texture.height();
+            self.render_hiz_debug(&wm.gpu.device, pass, width, height);
+        }
     }
 
     pub fn render_terrain_into_pass_named(
@@ -663,6 +711,11 @@ impl RenderGraph {
         pipeline_name: &str,
     ) {
         self.render_terrain_layer(wm, pass, scene, pipeline_name, None);
+        if scene.hiz_debug {
+            let width = scene.depth_texture.width();
+            let height = scene.depth_texture.height();
+            self.render_hiz_debug(&wm.gpu.device, pass, width, height);
+        }
     }
 
     /// Draw the previously-visible solid sections into the Hi-Z prepass depth
@@ -719,6 +772,78 @@ impl RenderGraph {
                 layer.vertex_range.start..layer.vertex_range.start + 1,
             );
         }
+    }
+
+    /// Overlay the Hi-Z mip chain in the top-left corner, one mip per panel,
+    /// all with the same on-screen width. Debug only.
+    pub fn render_hiz_debug(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let guard = self.occlusion.lock();
+        let Some(culler) = guard.as_ref() else {
+            return;
+        };
+        let margin = 8u32;
+        let available = height.saturating_sub(margin * 5);
+        if available < 32 {
+            return;
+        }
+        let max_panel_height = available / 4;
+        let mut panel_width = (width / 4).clamp(64, 480);
+        let mut panel_height =
+            ((panel_width as f32 * height as f32 / width as f32) as u32).max(32);
+        if panel_height > max_panel_height {
+            panel_height = max_panel_height;
+            panel_width = ((panel_height as f32 * width as f32 / height as f32) as u32).max(32);
+        }
+        let debug = [
+            ("debug_hiz_0", 0u32),
+            ("debug_hiz_2", 2),
+            ("debug_hiz_4", 4),
+            ("debug_hiz_6", 6),
+        ];
+        pass.set_vertex_buffer(0, culler.debug_quad().slice(..));
+        for (index, (name, mip)) in debug.iter().enumerate() {
+            let Some(bound) = self.pipelines.get(*name) else {
+                continue;
+            };
+            let Some(view) = culler.mip_view(*mip) else {
+                continue;
+            };
+            let Some(layout) = bound._bind_group_layouts.first() else {
+                continue;
+            };
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hiz debug mip"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }],
+            });
+            let y = margin + index as u32 * (panel_height + margin);
+            pass.set_viewport(
+                margin as f32,
+                y as f32,
+                panel_width as f32,
+                panel_height as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(margin, y, panel_width, panel_height);
+            pass.set_pipeline(&bound.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, width, height);
     }
 
     /// Run the Hi-Z prepass, mip generation and section cull for this frame.

@@ -351,6 +351,10 @@ impl AppState {
 
     /// Offscreen one-shot render, used to check the demo without a surface.
     fn shot(&mut self, path: &std::path::Path) {
+        // The first pass populates the visible list that the next prepass
+        // draws; the second (and third) exercise the real Hi-Z chain.
+        self.prepare();
+        self.prepare();
         self.prepare();
         let width = self.config.width;
         let height = self.config.height;
@@ -586,6 +590,7 @@ impl ApplicationHandler for App {
         );
         scene.section_storage.set_width(self.radius);
         scene.occlusion_enabled = true;
+        scene.hiz_debug = true;
 
         let mut sections = Vec::new();
         for (chunk_pos, chunk) in &world.chunks {

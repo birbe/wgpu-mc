@@ -54,7 +54,11 @@ pub struct OcclusionCuller {
     depth_view: wgpu::TextureView,
     hiz: wgpu::Texture,
     hiz_storage_views: Vec<wgpu::TextureView>,
+    /// One sampled view per level, used by the Hi-Z debug overlay.
+    hiz_debug_views: Vec<wgpu::TextureView>,
     hiz_sampled_view: wgpu::TextureView,
+    /// Fullscreen clip-space quad used by the debug overlay pipelines.
+    debug_quad: wgpu::Buffer,
 
     sections: wgpu::Buffer,
     visible: wgpu::Buffer,
@@ -106,6 +110,7 @@ impl OcclusionCuller {
         wgpu::TextureView,
         wgpu::Texture,
         Vec<wgpu::TextureView>,
+        Vec<wgpu::TextureView>,
         wgpu::TextureView,
     ) {
         let depth = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -148,12 +153,30 @@ impl OcclusionCuller {
                 })
             })
             .collect();
+        let debug_views = (0..mip_count)
+            .map(|mip| {
+                hiz.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("hiz debug mip"),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+                    ..Default::default()
+                })
+            })
+            .collect();
         let sampled_view = hiz.create_view(&wgpu::TextureViewDescriptor {
             label: Some("hiz sampled"),
             usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
             ..Default::default()
         });
-        (depth, depth_view, hiz, storage_views, sampled_view)
+        (
+            depth,
+            depth_view,
+            hiz,
+            storage_views,
+            debug_views,
+            sampled_view,
+        )
     }
 
     pub fn new(gpu: &Gpu, width: u32, height: u32) -> Self {
@@ -228,8 +251,23 @@ impl OcclusionCuller {
         let width = width.max(1);
         let height = height.max(1);
         let mip_count = 32 - width.max(height).leading_zeros();
-        let (depth, depth_view, hiz, hiz_storage_views, hiz_sampled_view) =
+        let (depth, depth_view, hiz, hiz_storage_views, hiz_debug_views, hiz_sampled_view) =
             Self::create_targets(gpu, width, height, mip_count);
+        let quad_vertices: [[f32; 2]; 6] = [
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [-1.0, 1.0],
+            [-1.0, 1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+        ];
+        let debug_quad = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hiz debug quad"),
+                contents: bytemuck::cast_slice(&quad_vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
         Self {
             copy_pipeline: pipeline(&copy_layout, "hiz_copy_depth", 16),
             copy_layout,
@@ -243,7 +281,9 @@ impl OcclusionCuller {
             depth_view,
             hiz,
             hiz_storage_views,
+            hiz_debug_views,
             hiz_sampled_view,
+            debug_quad,
             sections: gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("occlusion sections"),
                 size: 16,
@@ -282,12 +322,13 @@ impl OcclusionCuller {
         }
         self.size = (width, height);
         self.mip_count = 32 - width.max(height).leading_zeros();
-        let (depth, depth_view, hiz, storage_views, sampled_view) =
+        let (depth, depth_view, hiz, storage_views, debug_views, sampled_view) =
             Self::create_targets(gpu, width, height, self.mip_count);
         self.depth = depth;
         self.depth_view = depth_view;
         self.hiz = hiz;
         self.hiz_storage_views = storage_views;
+        self.hiz_debug_views = debug_views;
         self.hiz_sampled_view = sampled_view;
     }
 
@@ -316,6 +357,18 @@ impl OcclusionCuller {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+    }
+
+    pub fn mip_view(&self, mip: u32) -> Option<&wgpu::TextureView> {
+        self.hiz_debug_views.get(mip as usize)
+    }
+
+    pub fn mip_count(&self) -> u32 {
+        self.mip_count
+    }
+
+    pub fn debug_quad(&self) -> &wgpu::Buffer {
+        &self.debug_quad
     }
 
     /// Record the prepass, build the Hi-Z chain, cull `candidates`, and return

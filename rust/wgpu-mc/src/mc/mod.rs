@@ -298,6 +298,8 @@ pub struct Scene {
     pub occlusion_prepass_list: Vec<IVec3>,
     /// Sections whose mesh changed since the previous prepass.
     pub dirty_sections: HashSet<IVec3>,
+    /// Draws the Hi-Z mip chain as a debug overlay.
+    pub hiz_debug: bool,
 
     pub depth_texture: wgpu::Texture,
 }
@@ -349,6 +351,7 @@ impl Scene {
             occlusion_visible: None,
             occlusion_prepass_list: Vec::new(),
             dirty_sections: HashSet::new(),
+            hiz_debug: std::env::var_os("WGPU_MC_HIZ_DEBUG").is_some(),
             depth_texture: wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: framebuffer_size,

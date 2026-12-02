@@ -307,10 +307,19 @@ pub fn occlusion_cull(
         emit_visible!();
     }
 
-    // Projected rect in pixels. NDC [-1, 1] maps to the full attachment.
+    // Projected rect in pixels. NDC [-1, 1] maps to the full attachment, but
+    // framebuffer Y grows downward while NDC Y grows upward, so the Y extents
+    // swap when remapping. Getting this wrong makes the lower half of the
+    // screen test against the upper half of the Hi-Z chain.
     let screen = Vec2::new(params.screen_size.x as f32, params.screen_size.y as f32);
-    let uv_min = Vec2::new(ndc_min[0], ndc_min[1]) * 0.5 + Vec2::splat(0.5);
-    let uv_max = Vec2::new(ndc_max[0], ndc_max[1]) * 0.5 + Vec2::splat(0.5);
+    let uv_min = Vec2::new(
+        ndc_min[0] * 0.5 + 0.5,
+        0.5 - ndc_max[1] * 0.5,
+    );
+    let uv_max = Vec2::new(
+        ndc_max[0] * 0.5 + 0.5,
+        0.5 - ndc_min[1] * 0.5,
+    );
     let px_min = uv_min * screen;
     let px_max = uv_max * screen;
     if px_max.x < 0.0
@@ -322,20 +331,22 @@ pub fn occlusion_cull(
         // decides occlusion, so keep the section.
         emit_visible!();
     }
+    // Conservatively round the rect out and pad it: `lo` must be floored,
+    // `hi` must be ceiled, otherwise an AABB touching the occluder's edge can
+    // lose its last partially-covered pixel/tile and be culled one frame too
+    // early.
     let last = screen - Vec2::splat(1.0);
-    let lo = Vec2::new(px_min.x.max(0.0), px_min.y.max(0.0))
-        .min(last)
-        .as_uvec2();
-    let hi = Vec2::new(px_max.x.max(0.0), px_max.y.max(0.0))
-        .min(last)
-        .as_uvec2();
+    let pad = Vec2::splat(2.0);
+    let lo = (px_min - pad).max(Vec2::ZERO).min(last).floor().as_uvec2();
+    let hi = (px_max + pad).max(Vec2::ZERO).min(last).ceil().as_uvec2();
+    let hi = UVec2::new(hi.x.max(lo.x), hi.y.max(lo.y));
 
-    // Pick the coarsest mip whose texels still cover the rect with at most a
-    // 2x2 footprint. Ceil(log2(extent)) is conservative: a coarser tile stores
-    // the farthest depth over a larger area, which can only make the test less
-    // likely to cull.
+    // Pick the mip at which the rect fits into a 2x2 texel footprint, matching
+    // the usual Hi-Z rule: LOD = ceil(log2(max_extent / 2)). Rounding to a
+    // coarser level is still conservative but loses culling effectiveness.
     let extent = (hi.x - lo.x).max(hi.y - lo.y) + 1;
-    let mut lod = 32 - (extent - 1).leading_zeros();
+    let half = (extent >> 1) + (extent & 1);
+    let mut lod = 32 - (half - 1).leading_zeros();
     let last_mip = params.mip_count - 1;
     if lod > last_mip {
         lod = last_mip;
@@ -363,9 +374,10 @@ pub fn occlusion_cull(
     let d01: f32 = hiz.fetch_with_lod(UVec2::new(tx0, ty1), lod);
     let d11: f32 = hiz.fetch_with_lod(UVec2::new(tx1, ty1), lod);
     let farthest_solid = d00.min(d10).min(d01).min(d11);
-    if ndc_max[2] < farthest_solid {
+    if ndc_max[2] + 1.0e-5 < farthest_solid {
         // Even the nearest corner is behind the solid surface in every covered
-        // texel, so the whole box is occluded.
+        // texel, so the whole box is occluded. The epsilon avoids culling on
+        // coplanar/silhouette depths.
         return;
     }
     emit_visible!();
@@ -441,8 +453,36 @@ pub fn hiz_next_mip(
     let c01: f32 = bigger.read(UVec2::new(x0, y1));
     let c11: f32 = bigger.read(UVec2::new(x1, y1));
 
-    // Reversed-Z: the farthest surface is the smallest depth.
-    let farthest = c00.min(c10).min(c01).min(c11);
+    // Reversed-Z: the farthest surface is the smallest depth. A mip's size is
+    // floor(source / 2), so when the source dimension is odd the leftover
+    // column/row is not part of any normal 2x2 footprint. The last destination
+    // texel must include it or the edge of the Hi-Z under-covers and sections
+    // at the screen edge get culled incorrectly.
+    let mut farthest = c00.min(c10).min(c01).min(c11);
+    let last_x = (size.x & 1) != 0
+        && size.x >= 2
+        && id.x == (size.x / 2) - 1
+        && x0 + 2 < size.x;
+    let last_y = (size.y & 1) != 0
+        && size.y >= 2
+        && id.y == (size.y / 2) - 1
+        && y0 + 2 < size.y;
+    if last_x {
+        let x2 = x0 + 2;
+        let e0: f32 = bigger.read(UVec2::new(x2, y0));
+        let e1: f32 = bigger.read(UVec2::new(x2, y1));
+        farthest = farthest.min(e0).min(e1);
+    }
+    if last_y {
+        let y2 = y0 + 2;
+        let e0: f32 = bigger.read(UVec2::new(x0, y2));
+        let e1: f32 = bigger.read(UVec2::new(x1, y2));
+        farthest = farthest.min(e0).min(e1);
+    }
+    if last_x && last_y {
+        let e: f32 = bigger.read(UVec2::new(x0 + 2, y0 + 2));
+        farthest = farthest.min(e);
+    }
     unsafe {
         smaller.write(UVec2::new(id.x, id.y), farthest);
     }
