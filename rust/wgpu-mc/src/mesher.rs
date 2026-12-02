@@ -1154,7 +1154,7 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
             let uv = uvs[v];
 
             let (light, ao) = if dir < DIR_COUNT as u32 && !skip_ao {
-                light_and_ao(neighborhood, pos, lp, dir_vec)
+                light_and_ao(neighborhood, table, pos, lp, dir_vec)
             } else {
                 // Cross/cutout planes use flat light at the block and full AO.
                 (neighborhood.light(pos) & 0xff, 3)
@@ -1183,8 +1183,9 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
 /// branch of `bake_layers`: three diagonal occlusion samples plus the four
 /// light samples at p1/p2/p3 and pos+dir.
 #[inline]
-fn light_and_ao<N: NeighborhoodView>(
+fn light_and_ao<N: NeighborhoodView, T: ModelSource>(
     neighborhood: &N,
+    table: &T,
     pos: [i32; 3],
     lp: [i32; 3],
     dir_vec: [i32; 3],
@@ -1231,9 +1232,17 @@ fn light_and_ao<N: NeighborhoodView>(
         pos[2] + dir_vec[2],
     ];
 
-    let b1 = (neighborhood.occlusion_state(p1) != 0) as u32;
-    let b2 = (neighborhood.occlusion_state(p2) != 0) as u32;
-    let b3 = (neighborhood.occlusion_state(p3) != 0) as u32;
+    // Only full, solid cubes cast ambient occlusion. Treating every non-air
+    // block as an occluder darkened grass under plants/leaves and put AO on
+    // faces that vanilla leaves lit.
+    let occludes = |state: u32| -> u32 {
+        table
+            .model(state)
+            .is_some_and(|model| (model.cull_mask & 0x3f) == 0x3f) as u32
+    };
+    let b1 = occludes(neighborhood.occlusion_state(p1));
+    let b2 = occludes(neighborhood.occlusion_state(p2));
+    let b3 = occludes(neighborhood.occlusion_state(p3));
 
     let l1 = neighborhood.light(p1);
     let l2 = neighborhood.light(p2);

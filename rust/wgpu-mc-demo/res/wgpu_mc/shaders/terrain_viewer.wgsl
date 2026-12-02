@@ -175,7 +175,7 @@ fn frag(
 
     var light = max(lc.x, lc.y) * 0.7 + 0.3;
 
-    let col = in.color * vec4(light, light, light, 1.0) * vec4(ao, ao, ao, 1.0) * textureSample(t_texture, t_sampler, in.tex_coords, in.sprite_layer);
+    let col = in.color * vec4(light, light, light, 1.0) * vec4(ao, ao, ao, 1.0) * textureSampleBias(t_texture, t_sampler, in.tex_coords, in.sprite_layer, -0.5);
 
 //    let light = textureSample(lightmap_texture, lightmap_sampler, vec2(max(in.light_coords.x, in.light_coords.y), 0.0));
 

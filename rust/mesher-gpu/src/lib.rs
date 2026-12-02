@@ -215,6 +215,30 @@ pub struct HizParams {
 
 const _: () = assert!(core::mem::size_of::<HizParams>() == 80);
 
+#[inline]
+fn plane_contains(plane: Vec4, min: [f32; 3], max: [f32; 3]) -> bool {
+    let x = if plane.x >= 0.0 { max[0] } else { min[0] };
+    let y = if plane.y >= 0.0 { max[1] } else { min[1] };
+    let z = if plane.z >= 0.0 { max[2] } else { min[2] };
+    plane.x * x + plane.y * y + plane.z * z + plane.w >= 0.0
+}
+
+/// Cull an AABB against the six clip planes derived from a column-major
+/// world -> clip matrix. Positions are camera-section-relative.
+#[inline]
+fn aabb_in_frustum(mvp: Mat4, min: [f32; 3], max: [f32; 3]) -> bool {
+    let r0 = mvp.row(0);
+    let r1 = mvp.row(1);
+    let r2 = mvp.row(2);
+    let r3 = mvp.row(3);
+    plane_contains(r3 + r0, min, max)
+        && plane_contains(r3 - r0, min, max)
+        && plane_contains(r3 + r1, min, max)
+        && plane_contains(r3 - r1, min, max)
+        && plane_contains(r2, min, max)
+        && plane_contains(r3 - r2, min, max)
+}
+
 /// Test section AABBs against a Hi-Z chain and append every section that is
 /// not conservatively occluded.
 ///
@@ -268,6 +292,14 @@ pub fn occlusion_cull(
         (coord.z * 16) as f32,
     ];
     let mvp = params.view_projection;
+
+    // Frustum early-out: skip sections that cannot appear on screen at all.
+    // The main draw still applies its CPU frustum test, but this keeps the
+    // occlusion list (and the translucent records) bounded.
+    let max = [base[0] + 16.0, base[1] + 16.0, base[2] + 16.0];
+    if !aabb_in_frustum(mvp, base, max) {
+        return;
+    }
 
     // NDC bounds of the projected box. `ndc_min`/`ndc_max` are min/max over all
     // eight corners for x, y and z.

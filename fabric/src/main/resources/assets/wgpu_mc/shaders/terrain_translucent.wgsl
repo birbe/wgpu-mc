@@ -200,7 +200,7 @@ fn frag(
     // darkness and the brightness slider.
     let lightmap = textureSample(t_lightmap, t_lightmap_sampler, in.light_coords).rgb;
 
-    let col = in.color * vec4<f32>(lightmap, 1.0) * vec4(in.shade, in.shade, in.shade, 1.0) * vec4(ao, ao, ao, 1.0) * textureSample(t_texture, t_sampler, in.tex_coords, in.sprite_layer);
+    let col = in.color * vec4<f32>(lightmap, 1.0) * vec4(in.shade, in.shade, in.shade, 1.0) * vec4(ao, ao, ao, 1.0) * textureSampleBias(t_texture, t_sampler, in.tex_coords, in.sprite_layer, -0.5);
 
 //    let light = textureSample(lightmap_texture, lightmap_sampler, vec2(max(in.light_coords.x, in.light_coords.y), 0.0));
 

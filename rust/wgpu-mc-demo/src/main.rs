@@ -351,6 +351,11 @@ impl AppState {
 
     /// Offscreen one-shot render, used to check the demo without a surface.
     fn shot(&mut self, path: &std::path::Path) {
+        if let Ok(back) = std::env::var("WGPU_MC_SHOT_BACK") {
+            let back: f32 = back.parse().unwrap_or(0.0);
+            self.camera.pos.z -= back;
+            self.camera.pos.y += back * 0.2;
+        }
         // The first pass populates the visible list that the next prepass
         // draws; the second (and third) exercise the real Hi-Z chain.
         self.prepare();

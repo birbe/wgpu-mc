@@ -143,14 +143,21 @@ impl TextureArray {
     pub fn upload(&self, wm: &WmRenderer) {
         let mut builder = self.builder.lock();
         for (layer, image) in builder.pending.drain(..) {
+            // Edge-extend the sprite across the whole 64x64 layer. Leaving the
+            // rest transparent-black made bilinear filtering and mip generation
+            // average the block texture with black, producing dark fringes.
             let mut padded = vec![0u8; (LAYER_SIZE * LAYER_SIZE * 4) as usize];
-            let width = image.width() as usize;
-            let height = image.height() as usize;
-            for y in 0..height {
-                let src = &image.as_raw()[y * width * 4..(y + 1) * width * 4];
-                let dst = &mut padded
-                    [y * LAYER_SIZE as usize * 4..y * LAYER_SIZE as usize * 4 + width * 4];
-                dst.copy_from_slice(src);
+            let width = image.width();
+            let height = image.height();
+            let source = image.as_raw();
+            for y in 0..LAYER_SIZE {
+                let sy = y.min(height.saturating_sub(1));
+                for x in 0..LAYER_SIZE {
+                    let sx = x.min(width.saturating_sub(1));
+                    let src = ((sy * width + sx) * 4) as usize;
+                    let dst = ((y * LAYER_SIZE + x) * 4) as usize;
+                    padded[dst..dst + 4].copy_from_slice(&source[src..src + 4]);
+                }
             }
 
             let mip_levels = self.texture.texture.mip_level_count();
@@ -182,21 +189,48 @@ impl TextureArray {
                 );
 
                 if mip_level + 1 < mip_levels {
-                    let image = RgbaImage::from_raw(mip_size, mip_size, mip_data)
-                        .expect("mip data must match its dimensions");
                     let next_size = (mip_size / 2).max(1);
-                    let next = image::imageops::resize(
-                        &image,
-                        next_size,
-                        next_size,
-                        image::imageops::FilterType::Triangle,
-                    );
+                    mip_data = mip_downsample(&mip_data, mip_size, next_size);
                     mip_size = next_size;
-                    mip_data = next.into_raw();
                 }
             }
         }
     }
+}
+
+/// Alpha-weighted 2x2 box reduction. Averaging RGBA components independently
+/// makes cutout/translucent textures darker at every mip because transparent
+/// black pixels contribute RGB=0.
+fn mip_downsample(source: &[u8], src_size: u32, dst_size: u32) -> Vec<u8> {
+    let mut output = vec![0u8; (dst_size * dst_size * 4) as usize];
+    for y in 0..dst_size {
+        for x in 0..dst_size {
+            let mut red = 0u32;
+            let mut green = 0u32;
+            let mut blue = 0u32;
+            let mut alpha_sum = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = (x * 2 + dx).min(src_size - 1);
+                    let sy = (y * 2 + dy).min(src_size - 1);
+                    let index = ((sy * src_size + sx) * 4) as usize;
+                    let alpha = source[index + 3] as u32;
+                    alpha_sum += alpha;
+                    red += source[index] as u32 * alpha;
+                    green += source[index + 1] as u32 * alpha;
+                    blue += source[index + 2] as u32 * alpha;
+                }
+            }
+            let out = ((y * dst_size + x) * 4) as usize;
+            if alpha_sum > 0 {
+                output[out] = ((red + alpha_sum / 2) / alpha_sum).min(255) as u8;
+                output[out + 1] = ((green + alpha_sum / 2) / alpha_sum).min(255) as u8;
+                output[out + 2] = ((blue + alpha_sum / 2) / alpha_sum).min(255) as u8;
+            }
+            output[out + 3] = ((alpha_sum + 2) / 4).min(255) as u8;
+        }
+    }
+    output
 }
 
 impl std::fmt::Debug for TextureArray {
@@ -220,9 +254,13 @@ impl TextureManager {
             address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Linear,
+            // Keep the pixel-art look: mip levels still kick in, but never
+            // blur individual texels with linear minification.
+            min_filter: wgpu::FilterMode::Nearest,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            lod_max_clamp: 32.0,
+            // 4 levels is the vanilla default; beyond that the 16px sprite is
+            // already a few texels and the layer padding dominates.
+            lod_max_clamp: 4.0,
             ..Default::default()
         });
 

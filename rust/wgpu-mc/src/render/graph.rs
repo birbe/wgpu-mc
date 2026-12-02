@@ -692,7 +692,11 @@ impl RenderGraph {
                 self.has_pipeline("terrain_translucent"),
             );
         }
-        self.render_sky_into_pass(wm, pass, scene);
+        // Let Minecraft own the sky for now. The engine sky shaders are kept
+        // behind an opt-in so they can be debugged separately.
+        if std::env::var_os("WGPU_MC_ENGINE_SKY").is_some() {
+            self.render_sky_into_pass(wm, pass, scene);
+        }
         self.render_terrain_layer(wm, pass, scene, "terrain_solid", Some(0));
         self.render_terrain_layer(wm, pass, scene, "terrain_cutout", Some(1));
         self.render_terrain_layer(wm, pass, scene, "terrain_translucent", Some(2));
