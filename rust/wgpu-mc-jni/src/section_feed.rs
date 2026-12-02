@@ -25,12 +25,17 @@ static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 
 const HALO: i32 = 18;
 const HALO_CELLS: usize = (HALO * HALO * HALO) as usize;
+/// block id, fluid kind, light, padding, fluid tint.
+const CELL_BYTES: usize = 12;
 const PAYLOAD_MAGIC: u32 = 0x4F4C4148; // "HALO"
-const PAYLOAD_VERSION: u32 = 2;
+const PAYLOAD_VERSION: u32 = 3;
 
 struct HaloSectionProvider {
     states: Vec<ChunkBlockState>,
+    fluids: Vec<u8>,
     light: Vec<u8>,
+    /// Per-cell water tint, used only for fluid geometry.
+    fluid_tints: Vec<u32>,
     /// `(local_block_index * 7) + tint_index` -> RGB.
     tints: HashMap<u32, u32>,
     empty: bool,
@@ -60,6 +65,20 @@ impl BlockStateProvider for HaloSectionProvider {
         };
         let packed = self.light.get(index).copied().unwrap_or(0xf0);
         LightLevel::from_sky_and_block(packed >> 4, packed & 0xf)
+    }
+
+    fn get_fluid(&self, pos: IVec3) -> u8 {
+        Self::halo_index(pos)
+            .and_then(|index| self.fluids.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn get_fluid_tint(&self, pos: IVec3) -> u32 {
+        Self::halo_index(pos)
+            .and_then(|index| self.fluid_tints.get(index))
+            .copied()
+            .unwrap_or(0x00ff_ffff)
     }
 
     fn is_section_empty(&self, _rel_pos: IVec3) -> bool {
@@ -120,7 +139,7 @@ pub fn bakeSectionSimple(
     }
 
     let halo_start = 12;
-    let halo_end = halo_start + cells * 5;
+    let halo_end = halo_start + cells * CELL_BYTES;
     let tint_count_offset = halo_end;
     let tint_start = tint_count_offset + 4;
     if tint_start > bytes.len() {
@@ -133,8 +152,10 @@ pub fn bakeSectionSimple(
 
     let keys = crate::registry::state_keys();
     let mut states = Vec::with_capacity(cells);
+    let mut fluids = Vec::with_capacity(cells);
     let mut light = Vec::with_capacity(cells);
-    for chunk in bytes[halo_start..halo_end].chunks_exact(5) {
+    let mut fluid_tints = Vec::with_capacity(cells);
+    for chunk in bytes[halo_start..halo_end].chunks_exact(CELL_BYTES) {
         let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
         let state = keys
             .get(id as usize)
@@ -142,7 +163,9 @@ pub fn bakeSectionSimple(
             .flatten()
             .map_or(ChunkBlockState::Air, ChunkBlockState::State);
         states.push(state);
-        light.push(chunk[4]);
+        fluids.push(chunk[4]);
+        light.push(chunk[5]);
+        fluid_tints.push(u32::from_le_bytes(chunk[8..12].try_into().unwrap()) & 0x00ff_ffff);
     }
     drop(keys);
 
@@ -158,7 +181,8 @@ pub fn bakeSectionSimple(
     for cy in 0..16usize {
         for cz in 0..16usize {
             for cx in 0..16usize {
-                if states[(cy << 8) | (cz << 4) | cx] != ChunkBlockState::Air {
+                let index = (cy << 8) | (cz << 4) | cx;
+                if states[index] != ChunkBlockState::Air || fluids[index] != 0 {
                     empty = false;
                 }
             }
@@ -167,7 +191,9 @@ pub fn bakeSectionSimple(
 
     let provider = HaloSectionProvider {
         states,
+        fluids,
         light,
+        fluid_tints,
         tints,
         empty,
     };

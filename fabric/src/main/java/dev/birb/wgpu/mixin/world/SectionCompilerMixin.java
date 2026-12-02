@@ -5,6 +5,7 @@ import dev.birb.wgpu.rust.WgpuNative;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.color.block.BlockTintSource;
+import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.renderer.chunk.SectionCompiler;
 import net.minecraft.client.renderer.chunk.VisibilitySet;
@@ -13,6 +14,9 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.lighting.LayerLightEventListener;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -33,7 +37,7 @@ import java.util.List;
 public class SectionCompilerMixin {
 
     /** Bumped when the payload layout changes. */
-    private static final int PAYLOAD_VERSION = 2;
+    private static final int PAYLOAD_VERSION = 3;
     private static final int HALO = 18;
     private static final int HALO_CELLS = HALO * HALO * HALO;
     private static final int MAX_TINTS = 7;
@@ -59,8 +63,9 @@ public class SectionCompilerMixin {
         int minY = sectionPos.minBlockY();
         int minZ = sectionPos.minBlockZ();
 
-        // Upper bound: header + halo cells + tint count + every block/tint.
-        int capacity = 16 + HALO_CELLS * 5 + 4 + 4096 * MAX_TINTS * 8;
+        // Upper bound: header + halo cells (block, fluid, light, tint) + tint
+        // count + every block/tint.
+        int capacity = 16 + HALO_CELLS * 12 + 4 + 4096 * MAX_TINTS * 8;
         ByteBuffer payload = ByteBuffer.allocate(capacity).order(ByteOrder.LITTLE_ENDIAN);
         payload.putInt(0x4F4C4148); // "HALO"
         payload.putInt(PAYLOAD_VERSION);
@@ -73,12 +78,21 @@ public class SectionCompilerMixin {
                     pos.set(minX + x, minY + y, minZ + z);
                     BlockState state = region.getBlockState(pos);
                     int globalId = net.minecraft.world.level.block.Block.getId(state);
+                    FluidState fluid = region.getFluidState(pos);
+                    int fluidKind = wgpu$fluidKind(fluid);
+                    boolean inside = x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16;
+                    int fluidTint = 0xFFFFFF;
+                    if (fluidKind == 1 && inside) {
+                        fluidTint = BiomeColors.getAverageWaterColor(region, pos) & 0xFFFFFF;
+                    }
                     int skyLevel = sky.getLightValue(pos);
                     int blockLevel = block.getLightValue(pos);
                     payload.putInt(globalId);
+                    payload.put((byte) fluidKind);
                     payload.put((byte) ((skyLevel << 4) | blockLevel));
-                    if (x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16
-                            && !state.isAir()) {
+                    payload.putShort((short) 0);
+                    payload.putInt(fluidTint);
+                    if (inside && (!state.isAir() || fluidKind != 0)) {
                         empty = false;
                     }
                 }
@@ -145,5 +159,20 @@ public class SectionCompilerMixin {
         }
         cir.setReturnValue(results);
         cir.cancel();
+    }
+
+    /** Small fluid-kind code shared with the Rust halo parser. */
+    private static int wgpu$fluidKind(FluidState fluid) {
+        if (fluid.isEmpty()) {
+            return 0;
+        }
+        Fluid type = fluid.getType();
+        if (type == Fluids.WATER || type == Fluids.FLOWING_WATER) {
+            return 1;
+        }
+        if (type == Fluids.LAVA || type == Fluids.FLOWING_LAVA) {
+            return 2;
+        }
+        return 0;
     }
 }

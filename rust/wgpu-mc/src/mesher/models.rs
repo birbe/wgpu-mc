@@ -1,11 +1,17 @@
 //! Immutable resource tables and owned provider snapshots.
 use super::{BLOCK_COUNT, GpuFace, GpuModel, SectionInput};
 use crate::mc::block::{ChunkBlockState, ModelMesh};
-use crate::mc::chunk::BlockStateProvider;
+use crate::mc::chunk::{BlockStateProvider, FLUID_LAVA, FLUID_WATER, RenderLayer};
 use crate::mc::{Block, BlockManager};
+use crate::render::texture_array::Sprite;
 use glam::{IVec3, ivec3};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Fluids use the same packed face format as blocks. A static 14/16-height
+/// surface is enough for the first pass; it gives water a visible top surface
+/// without needing vanilla's flow-height calculation in the mesher.
+const FLUID_HEIGHT: i32 = 14;
 
 /// Immutable, dense model data built once per resource generation. String and
 /// multipart lookups belong to registration, never to the meshing hot path.
@@ -14,6 +20,9 @@ pub struct BlockModels {
     pub faces: Box<[GpuFace]>,
     states: Box<[Box<[u32]>]>,
     tint_masks: Box<[u8]>,
+    /// Indexed by [`crate::mc::chunk::FLUID_*`]; value is a model index + 1,
+    /// the same encoding block palette entries use in the section halo.
+    fluid_models: [u32; 3],
 }
 
 impl BlockModels {
@@ -103,6 +112,7 @@ impl BlockModels {
             states.push(keys.into_boxed_slice());
         }
         Self {
+            fluid_models: build_fluid_models(manager, &mut models, &mut faces),
             models: models.into_boxed_slice(),
             faces: faces.into_boxed_slice(),
             states: states.into_boxed_slice(),
@@ -121,6 +131,11 @@ impl BlockModels {
                 .unwrap_or(0),
         }
     }
+
+    /// Model ID (plus one) for a fluid halo word. Zero means no fluid.
+    pub(super) fn fluid(&self, kind: u8) -> u32 {
+        self.fluid_models.get(kind as usize).copied().unwrap_or(0)
+    }
 }
 
 fn mesh_faces(mesh: &ModelMesh) -> [&[crate::mc::block::BlockModelFace]; 7] {
@@ -135,6 +150,99 @@ fn mesh_faces(mesh: &ModelMesh) -> [&[crate::mc::block::BlockModelFace]; 7] {
     ]
 }
 
+/// Append procedural fluid models to the shared model/face tables. Returns the
+/// model index + 1 for each [`crate::mc::chunk::FLUID_*`] kind.
+fn build_fluid_models(
+    manager: &BlockManager,
+    models: &mut Vec<GpuModel>,
+    faces: &mut Vec<GpuFace>,
+) -> [u32; 3] {
+    let fallback = Sprite {
+        layer: 0,
+        width: 16,
+        height: 16,
+        render_layer: RenderLayer::Solid,
+    };
+    let water = manager.fluid_sprites[0].unwrap_or(fallback);
+    let lava = manager.fluid_sprites[1].unwrap_or(fallback);
+    // Water is translucent in vanilla, lava is opaque.
+    let water_layer = RenderLayer::Transparent as u32;
+    let lava_layer = RenderLayer::Solid as u32;
+    let mut fluid_models = [0u32; 3];
+    fluid_models[FLUID_WATER as usize] =
+        push_fluid_model(models, faces, water, water_layer, 0);
+    fluid_models[FLUID_LAVA as usize] = push_fluid_model(models, faces, lava, lava_layer, -1);
+    fluid_models
+}
+
+fn push_fluid_model(
+    models: &mut Vec<GpuModel>,
+    faces: &mut Vec<GpuFace>,
+    sprite: Sprite,
+    render_layer: u32,
+    tint_index: i32,
+) -> u32 {
+    let h = FLUID_HEIGHT;
+    let p000 = [0, 0, 0];
+    let p001 = [0, 0, 16];
+    let p010 = [0, h, 0];
+    let p011 = [0, h, 16];
+    let p100 = [16, 0, 0];
+    let p101 = [16, 0, 16];
+    let p110 = [16, h, 0];
+    let p111 = [16, h, 16];
+
+    let u0 = 0u32;
+    let v0 = 0u32;
+    let u1 = sprite.width as u32;
+    let v1 = sprite.height as u32;
+    // Same corner order as `ModelMesh::bake`; GpuFace::pack recovers the UV
+    // rotation from these four corners.
+    let uv = [u1, v0, u1, v1, u0, v1, u0, v0];
+
+    let start = faces.len() as u32;
+    let mut add = |positions: [[i32; 3]; 4], normal: u32, cull: u32| {
+        let mut flat = [0i32; 12];
+        for (i, position) in positions.iter().enumerate() {
+            flat[i * 3..i * 3 + 3].copy_from_slice(position);
+        }
+        faces.push(
+            GpuFace::pack(
+                flat,
+                uv,
+                normal,
+                tint_index,
+                sprite.layer as u32,
+                cull,
+                render_layer,
+                [0; 4],
+                [3; 4],
+                false,
+            )
+            .expect("invalid fluid face"),
+        );
+    };
+
+    // Direction order matches DIR_VECTORS/NORMAL_CODES: W, E, D, U, N, S.
+    add([p001, p011, p010, p000], 1, 0); // west
+    add([p100, p110, p111, p101], 2, 1); // east
+    add([p000, p100, p101, p001], 4, 2); // down
+    add([p010, p011, p111, p110], 3, 3); // up
+    add([p000, p010, p110, p100], 6, 4); // north
+    add([p101, p111, p011, p001], 5, 5); // south
+
+    let face_count = faces.len() as u32 - start;
+    models.push(GpuModel {
+        face_start: start,
+        face_count,
+        // Fluid faces are full sides of the same fluid; mark every direction
+        // so adjacent fluid cells cull against each other.
+        cull_mask: 0x3f << (render_layer * 6),
+        _pad: 0,
+    });
+    models.len() as u32
+}
+
 /// Owned snapshot: the provider (including borrowed JNI memory) is released as
 /// soon as this is captured. Only the one-block halo is sampled, not 27 chunks.
 pub struct ChunkMeshInput {
@@ -142,7 +250,8 @@ pub struct ChunkMeshInput {
     pub manager: Arc<BlockManager>,
     pub models: Arc<BlockModels>,
     pub(super) generation: u64,
-    pub(super) samples: Box<[[u32; 2]]>,
+    /// `[block model, fluid model, light, fluid tint]` per halo cell.
+    pub(super) samples: Box<[[u32; 4]]>,
     pub(super) tints: Box<[u32]>,
 }
 
@@ -153,7 +262,7 @@ impl ChunkMeshInput {
         provider: &impl BlockStateProvider,
     ) -> Self {
         let models = manager.mesh_models();
-        let mut samples = vec![[0, 0xf0]; 18 * 18 * 18];
+        let mut samples = vec![[0, 0, 0xf0, 0x00ff_ffff]; 18 * 18 * 18];
         let mut tints = vec![0xffff_ffff; BLOCK_COUNT * 7];
         if !provider.is_section_empty(IVec3::ZERO) {
             for y in -1..=16 {
@@ -161,8 +270,10 @@ impl ChunkMeshInput {
                     for x in -1..=16 {
                         let local = ivec3(x, y, z);
                         let state = models.state(provider.get_state(local));
-                        samples[halo_index(local)] =
-                            [state, provider.get_light_level(local).byte as u32];
+                        let fluid = models.fluid(provider.get_fluid(local));
+                        let light = provider.get_light_level(local).byte as u32;
+                        let fluid_tint = provider.get_fluid_tint(local) & 0x00ff_ffff;
+                        samples[halo_index(local)] = [state, fluid, light, fluid_tint];
                         if (0..16).contains(&x)
                             && (0..16).contains(&y)
                             && (0..16).contains(&z)
@@ -214,7 +325,7 @@ impl ChunkMeshInput {
                         super::block_index(x.rem_euclid(16), y.rem_euclid(16), z.rem_euclid(16));
                     let sample = self.samples[halo_index(ivec3(x, y, z))];
                     sections[section_index].indices[block] = sample[0];
-                    sections[section_index].light[block] = sample[1];
+                    sections[section_index].light[block] = sample[2];
                 }
             }
         }

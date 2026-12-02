@@ -21,10 +21,10 @@
 mod shared_mesh;
 
 use shared_mesh::{
-    BLOCK_COUNT, COUNTER_FACE, COUNTER_INDEX, COUNTER_OVERFLOW, COUNTER_VERTEX, HALO_WORDS,
-    HaloNeighborhood, INDICES_PER_FACE, LayerCounter, MAX_INDICES, MAX_VERTICES, MeshSink,
-    ModelTable, Neighborhood, PARAMS_PER_JOB, RENDER_LAYER_COUNT, SectionInput, VERTEX_WORDS,
-    VERTICES_PER_FACE, mesh_block,
+    BLOCK_COUNT, COUNTER_FACE, COUNTER_INDEX, COUNTER_OVERFLOW, COUNTER_VERTEX, FluidNeighborhood,
+    HALO_WORDS, HaloNeighborhood, INDICES_PER_FACE, LayerCounter, MAX_INDICES, MAX_VERTICES,
+    MeshSink, ModelTable, Neighborhood, PARAMS_PER_JOB, RENDER_LAYER_COUNT, SectionInput,
+    VERTEX_WORDS, VERTICES_PER_FACE, mesh_block,
 };
 use spirv_std::arch::atomic_i_add;
 use spirv_std::glam::UVec3;
@@ -213,6 +213,19 @@ pub fn engine_count(
         &shared_mesh::FlatTint,
         id.y,
     );
+    // Fluids reuse the same model/face tables through a fluid-only neighbourhood.
+    let fluid_neighborhood = FluidNeighborhood::new(halo, job * HALO_WORDS);
+    shared_mesh::mesh_block_tinted(
+        &fluid_neighborhood,
+        &table,
+        id.x as usize,
+        &mut sink,
+        &HaloFluidTint {
+            cells: halo,
+            base: job * HALO_WORDS,
+        },
+        id.y,
+    );
     if sink.faces != 0 {
         let counter = &mut layer_counters[job * RENDER_LAYER_COUNT + id.y as usize];
         unsafe {
@@ -267,6 +280,30 @@ pub fn engine_mesh(
         },
         id.y,
     );
+    let fluid_neighborhood = FluidNeighborhood::new(halo, job * HALO_WORDS);
+    shared_mesh::mesh_block_tinted(
+        &fluid_neighborhood,
+        &table,
+        id.x as usize,
+        &mut sink,
+        &HaloFluidTint {
+            cells: halo,
+            base: job * HALO_WORDS,
+        },
+        id.y,
+    );
+}
+
+/// Per-cell fluid colour stored in the halo's fourth word.
+struct HaloFluidTint<'a> {
+    cells: &'a [u32],
+    base: usize,
+}
+
+impl shared_mesh::TintSource for HaloFluidTint<'_> {
+    fn color(&self, block: usize, _tint: usize, _default: u32) -> u32 {
+        self.cells[self.base + block * 4 + 3] & 0x00ff_ffff
+    }
 }
 
 /// Per-section window into the batched tint table.
