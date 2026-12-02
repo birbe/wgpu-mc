@@ -883,6 +883,7 @@ pub extern "C" fn present_surface(wm: &WmRenderer, surface_texture: Box<SurfaceT
         }
     }
     dump_surface_texture(wm, &surface_texture);
+    maybe_log_surface_pixel(wm, &surface_texture);
     wm.gpu.queue.present(*surface_texture);
 }
 
@@ -910,6 +911,88 @@ fn dump_surface_texture(wm: &WmRenderer, surface_texture: &SurfaceTexture) {
         return;
     }
     dump_surface_texture_to(wm, surface_texture, &path);
+}
+
+/// Read one pixel from the presented surface and log it. Used by the automated
+/// sky check: sample a point above the horizon, away from the HUD crosshair.
+fn maybe_log_surface_pixel(wm: &WmRenderer, surface_texture: &SurfaceTexture) {
+    let Ok(target) = std::env::var("WGPU_MC_SKY_PIXEL_FRAME") else {
+        return;
+    };
+    let target: u32 = target.parse().unwrap_or(120);
+    static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let frame = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if frame != target {
+        return;
+    }
+    let texture = &surface_texture.texture;
+    if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        log::warn!("sky pixel check skipped: surface has no COPY_SRC");
+        return;
+    }
+    let width = texture.width();
+    let height = texture.height();
+    let x = width / 2;
+    let y = height / 8;
+    let bpp = texture.format().block_copy_size(None).unwrap_or(4);
+    let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wgpu-mc sky pixel readback"),
+        size: 256,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = wm
+        .gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgpu-mc sky pixel"),
+        });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(1),
+            },
+        },
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    wm.gpu.queue.submit([encoder.finish()]);
+    let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    let _ = wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    if receiver.recv().ok().and_then(Result::ok).is_none() {
+        return;
+    }
+    if let Ok(view) = slice.get_mapped_range() {
+        let bgra = matches!(
+            texture.format(),
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let (r, g, b) = if bgra {
+            (view[2], view[1], view[0])
+        } else {
+            (view[0], view[1], view[2])
+        };
+        log::info!(
+            "sky pixel at frame {frame}: rgb({r}, {g}, {b}) at ({x}, {y}) bpp={bpp}"
+        );
+    }
 }
 
 fn dump_surface_texture_to(wm: &WmRenderer, surface_texture: &SurfaceTexture, path: &str) {
