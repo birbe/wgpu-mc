@@ -42,6 +42,12 @@ impl LightLevel {
     }
 }
 
+/// Fluid kind stored in the section halo. Kept as a small integer so the JNI
+/// feed and GPU buffers never need to carry a fluid registry table.
+pub const FLUID_NONE: u8 = 0;
+pub const FLUID_WATER: u8 = 1;
+pub const FLUID_LAVA: u8 = 2;
+
 /// Return a [ChunkBlockState] within the provided world coordinates.
 pub trait BlockStateProvider {
     fn get_state(&self, pos: IVec3) -> ChunkBlockState;
@@ -51,6 +57,17 @@ pub trait BlockStateProvider {
     fn is_section_empty(&self, rel_pos: IVec3) -> bool;
 
     fn get_block_color(&self, pos: IVec3, tint_index: i32) -> u32;
+
+    /// Fluid occupying this cell, independent of the block state. Waterlogged
+    /// blocks therefore report both a block state and [FLUID_WATER].
+    fn get_fluid(&self, _pos: IVec3) -> u8 {
+        FLUID_NONE
+    }
+
+    /// Biome water tint for this cell. Only consulted for fluid cells.
+    fn get_fluid_tint(&self, _pos: IVec3) -> u32 {
+        0x00ff_ffff
+    }
 }
 
 #[derive(Debug, Copy, Clone, Hash, Eq, PartialEq)]

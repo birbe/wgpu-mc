@@ -78,16 +78,26 @@ impl TextureArray {
             };
             let rgba = image.to_rgba8();
             let (width, height) = rgba.dimensions();
-            if width > LAYER_SIZE || height > LAYER_SIZE {
-                log::warn!(
-                    "texture {} is {}x{}, larger than the {}px layer size",
-                    path.0,
-                    width,
-                    height,
-                    LAYER_SIZE
-                );
-                continue;
-            }
+            // Animated textures are vertical frame strips (for example
+            // water_still is 16x512). The array stores one layer per sprite,
+            // so keep the first frame instead of rejecting the texture.
+            let rgba = if width > LAYER_SIZE || height > LAYER_SIZE {
+                if width > 0 && width <= LAYER_SIZE && height > width && height % width == 0 {
+                    image::imageops::crop_imm(&rgba, 0, 0, width, width).to_image()
+                } else {
+                    log::warn!(
+                        "texture {} is {}x{}, larger than the {}px layer size",
+                        path.0,
+                        width,
+                        height,
+                        LAYER_SIZE
+                    );
+                    continue;
+                }
+            } else {
+                rgba
+            };
+            let (width, height) = rgba.dimensions();
 
             let mut builder = self.builder.lock();
             if builder.sprites.contains_key(&path.0) {

@@ -12,7 +12,7 @@ use minecraft_assets::schemas::blockstates::multipart::StateValue;
 use crate::mc::entity::BundledEntityInstances;
 use crate::mc::resource::ResourceProvider;
 use crate::render::pipeline::BLOCK_TEXTURES;
-use crate::render::texture_array::{TextureArray, TextureManager};
+use crate::render::texture_array::{Sprite, TextureArray, TextureManager};
 use crate::util::BindableBuffer;
 use crate::{Gpu, WmRenderer};
 
@@ -33,6 +33,10 @@ pub struct BlockManager {
     pub blocks: Vec<Block>,
     /// Parallel to `blocks`, retained for resource registration.
     pub names: Vec<String>,
+    /// Fluid sprite lookup: index 0 is water, index 1 is lava. Fluids use
+    /// their own renderer instead of block models, so the sprites are resolved
+    /// here while the block texture array is available.
+    pub fluid_sprites: [Option<Sprite>; 2],
     pub(crate) mesh_models: std::sync::OnceLock<Arc<crate::mesher::BlockModels>>,
 }
 
@@ -483,9 +487,17 @@ impl MinecraftState {
             });
 
         block_textures.upload(wm);
+        // Resolve fluid sprites after all block models have been baked; the
+        // water/lava block models only reference their particle textures, so
+        // this is where `water_still` and `lava_still` first enter the atlas.
+        let fluid_sprites = [
+            block_textures.get_sprite("minecraft:block/water_still"),
+            block_textures.get_sprite("minecraft:block/lava_still"),
+        ];
         BlockManager {
             blocks,
             names,
+            fluid_sprites,
             mesh_models: Default::default(),
         }
     }

@@ -35,8 +35,8 @@ pub const BLOCK_COUNT: usize = 4096;
 /// Section plus a one-block border on every side (18^3 cells).
 pub const HALO_DIM: i32 = SECTION_DIM + 2;
 pub const HALO_CELLS: usize = (HALO_DIM * HALO_DIM * HALO_DIM) as usize;
-/// Interleaved `(state, light)` words per halo cell.
-pub const HALO_WORDS: usize = HALO_CELLS * 2;
+/// Interleaved `(block, fluid, light, fluid tint)` words per halo cell.
+pub const HALO_WORDS: usize = HALO_CELLS * 4;
 pub const DIR_COUNT: usize = 6;
 /// Sentinel used for "no cull face / any face". Matches `ModelMesh::any`.
 pub const ANY_FACE: u32 = 6;
@@ -45,8 +45,8 @@ pub const NO_TINT: i32 = -1;
 pub const MAX_PALETTE: usize = 256;
 /// Render layers are addressed by a `u8`, so the hard limit is 256.
 pub const MAX_RENDER_LAYERS: usize = 256;
-/// Hardcoded while the renderer has no named layer list yet. The kernel and
-/// host code are written against this count and a per-model layer index.
+/// Hardcoded while the renderer has no named layer list yet. Matches
+/// [`crate::mc::chunk::RenderLayer`]: solid, cutout and translucent.
 pub const RENDER_LAYER_COUNT: usize = 3;
 /// Four u32 words of range data per job and render layer.
 pub const PARAMS_PER_JOB: usize = RENDER_LAYER_COUNT * 4;
@@ -737,7 +737,13 @@ impl<'a> Neighborhood<'a> {
 /// single section actually needs.
 pub trait NeighborhoodView {
     fn state(&self, p: [i32; 3]) -> u32;
+    /// Fluid model at `p` (0 = none). Separate from the block state so
+    /// waterlogged cells can carry both.
+    fn fluid_state(&self, p: [i32; 3]) -> u32;
     fn light(&self, p: [i32; 3]) -> u32;
+    /// State used for AO/occlusion sampling. Fluid meshing overrides this to
+    /// keep AO based on blocks rather than the fluid itself.
+    fn occlusion_state(&self, p: [i32; 3]) -> u32;
     fn tint_color(&self) -> u32;
 }
 
@@ -748,8 +754,18 @@ impl NeighborhoodView for Neighborhood<'_> {
     }
 
     #[inline]
+    fn fluid_state(&self, _p: [i32; 3]) -> u32 {
+        0
+    }
+
+    #[inline]
     fn light(&self, p: [i32; 3]) -> u32 {
         Neighborhood::light(self, p)
+    }
+
+    #[inline]
+    fn occlusion_state(&self, p: [i32; 3]) -> u32 {
+        Neighborhood::state(self, p)
     }
 
     #[inline]
@@ -772,8 +788,8 @@ pub const fn halo_index(p: [i32; 3]) -> Option<usize> {
 }
 
 /// Compact renderer input: one section and its one-block border, as
-/// interleaved `(state, light)` words. This is 18^3 * 8 = 46 KiB per section
-/// instead of a 3x3x3 grid of 33 KiB `SectionInput`s.
+/// interleaved `(block, fluid, light, fluid tint)` words. This is 18^3 * 16 =
+/// 93 KiB per section instead of a 3x3x3 grid of 33 KiB `SectionInput`s.
 #[derive(Clone, Copy)]
 pub struct HaloNeighborhood<'a> {
     /// `HALO_WORDS` words per section, starting at `base`.
@@ -794,7 +810,7 @@ impl<'a> HaloNeighborhood<'a> {
 
     #[inline]
     fn cell(&self, p: [i32; 3]) -> Option<usize> {
-        halo_index(p).map(|index| self.base + index * 2)
+        halo_index(p).map(|index| self.base + index * 4)
     }
 }
 
@@ -808,16 +824,85 @@ impl NeighborhoodView for HaloNeighborhood<'_> {
     }
 
     #[inline]
-    fn light(&self, p: [i32; 3]) -> u32 {
+    fn fluid_state(&self, p: [i32; 3]) -> u32 {
         match self.cell(p) {
             Some(index) => self.cells[index + 1],
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn light(&self, p: [i32; 3]) -> u32 {
+        match self.cell(p) {
+            Some(index) => self.cells[index + 2],
             None => 0xf0,
         }
     }
 
     #[inline]
+    fn occlusion_state(&self, p: [i32; 3]) -> u32 {
+        self.state(p)
+    }
+
+    #[inline]
     fn tint_color(&self) -> u32 {
         self.tint_color
+    }
+}
+
+/// Fluid view of the halo: `state` reads the fluid model so face culling is
+/// fluid-to-fluid, while AO still samples the block words.
+#[derive(Clone, Copy)]
+pub struct FluidNeighborhood<'a> {
+    pub cells: &'a [u32],
+    pub base: usize,
+}
+
+impl<'a> FluidNeighborhood<'a> {
+    #[inline]
+    pub fn new(cells: &'a [u32], base: usize) -> Self {
+        Self { cells, base }
+    }
+
+    #[inline]
+    fn cell(&self, p: [i32; 3]) -> Option<usize> {
+        halo_index(p).map(|index| self.base + index * 4)
+    }
+}
+
+impl NeighborhoodView for FluidNeighborhood<'_> {
+    #[inline]
+    fn state(&self, p: [i32; 3]) -> u32 {
+        self.fluid_state(p)
+    }
+
+    #[inline]
+    fn fluid_state(&self, p: [i32; 3]) -> u32 {
+        match self.cell(p) {
+            Some(index) => self.cells[index + 1],
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn light(&self, p: [i32; 3]) -> u32 {
+        match self.cell(p) {
+            Some(index) => self.cells[index + 2],
+            None => 0xf0,
+        }
+    }
+
+    #[inline]
+    fn occlusion_state(&self, p: [i32; 3]) -> u32 {
+        match self.cell(p) {
+            Some(index) => self.cells[index],
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn tint_color(&self) -> u32 {
+        0xffff_ffff
     }
 }
 
@@ -1127,9 +1212,9 @@ fn light_and_ao<N: NeighborhoodView>(
         pos[2] + dir_vec[2],
     ];
 
-    let b1 = (neighborhood.state(p1) != 0) as u32;
-    let b2 = (neighborhood.state(p2) != 0) as u32;
-    let b3 = (neighborhood.state(p3) != 0) as u32;
+    let b1 = (neighborhood.occlusion_state(p1) != 0) as u32;
+    let b2 = (neighborhood.occlusion_state(p2) != 0) as u32;
+    let b3 = (neighborhood.occlusion_state(p3) != 0) as u32;
 
     let l1 = neighborhood.light(p1);
     let l2 = neighborhood.light(p2);
