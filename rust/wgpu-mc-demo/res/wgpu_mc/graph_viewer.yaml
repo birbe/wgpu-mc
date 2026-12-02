@@ -2,6 +2,21 @@ version: "0.0.1"
 support: wgsl
 resources:
 pipelines:
+  terrain_depth:
+    shader: terrain_viewer
+    geometry: "@geo_terrain_solid"
+    depth: "@texture_depth"
+    depth_write: true
+    bind_groups:
+      0:
+        0: "@mat4_model"
+        1: "@mat4_view"
+        2: "@mat4_perspective"
+        3: "@texture_block_array"
+        4: "@sampler"
+      1: "@bg_ssbo_chunks"
+    immediates:
+      0: "@pc_section_position"
   terrain_viewer:
     geometry: "@geo_terrain"
     depth: "@texture_depth"

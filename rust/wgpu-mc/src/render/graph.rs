@@ -1,4 +1,4 @@
-use glam::ivec3;
+use glam::{IVec3, Mat4, ivec3};
 use linked_hash_map::LinkedHashMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +47,14 @@ pub fn camera_world_position() -> Option<[f32; 3]> {
     let inverse = glam::Mat4::from_cols_array(&view).inverse();
     let position = inverse.w_axis;
     Some([position.x, position.y, position.z])
+}
+
+/// Camera projection * view, in the same reversed-Z clip convention the
+/// terrain pipelines use.
+pub fn camera_view_projection() -> Option<Mat4> {
+    let projection = *CAMERA_PROJECTION.lock();
+    let view = *CAMERA_VIEW.lock();
+    Some(Mat4::from_cols_array(&projection?) * Mat4::from_cols_array(&view?))
 }
 
 struct CameraPlanes {
@@ -244,6 +252,9 @@ pub struct RenderGraph {
     /// pass is reversed-Z (clear 0.0, compare GREATER_EQUAL); a conventional
     /// pass is LESS_EQUAL against a 1.0 clear.
     pub depth_compare: wgpu::CompareFunction,
+    /// Lazily-created Hi-Z occlusion culler. `None` until the first frame that
+    /// asks for occlusion culling.
+    pub occlusion: parking_lot::Mutex<Option<crate::render::occlusion::OcclusionCuller>>,
 }
 
 impl RenderGraph {
@@ -398,6 +409,49 @@ impl RenderGraph {
 
             let label = pipeline_name.to_string();
 
+            // A pipeline with no outputs is a depth-only prepass: it keeps the
+            // vertex stage (and its immediates) but has no fragment stage and no
+            // color attachments.
+            let fragment = if pipeline_config.output.is_empty() {
+                None
+            } else {
+                Some(wgpu::FragmentState {
+                    module: &shader.module,
+                    entry_point: Some("frag"),
+                    compilation_options: Default::default(),
+                    targets: &pipeline_config
+                        .output
+                        .iter()
+                        .map(|_| {
+                            Some(wgpu::ColorTargetState {
+                                format: self.color_format,
+                                blend: Some(match &pipeline_config.blending[..] {
+                                    "alpha_blending" => wgpu::BlendState::ALPHA_BLENDING,
+                                    "premultiplied_alpha_blending" => {
+                                        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+                                    }
+                                    "replace" => wgpu::BlendState::REPLACE,
+                                    "color_add_alpha_blending" => wgpu::BlendState {
+                                        color: wgpu::BlendComponent {
+                                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                                            dst_factor: wgpu::BlendFactor::One,
+                                            operation: wgpu::BlendOperation::Add,
+                                        },
+                                        alpha: wgpu::BlendComponent {
+                                            src_factor: wgpu::BlendFactor::One,
+                                            dst_factor: wgpu::BlendFactor::Zero,
+                                            operation: wgpu::BlendOperation::Add,
+                                        },
+                                    },
+                                    _ => unimplemented!("Unknown blend state"),
+                                }),
+                                write_mask: Default::default(),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                })
+            };
+
             let render_pipeline =
                 wm.gpu
                     .device
@@ -453,41 +507,7 @@ impl RenderGraph {
                             }
                         }),
                         multisample: Default::default(),
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader.module,
-                            entry_point: Some("frag"),
-                            compilation_options: Default::default(),
-                            targets: &pipeline_config
-                                .output
-                                .iter()
-                                .map(|_| {
-                                    Some(wgpu::ColorTargetState {
-                                        format: self.color_format,
-                                        blend: Some(match &pipeline_config.blending[..] {
-                                            "alpha_blending" => wgpu::BlendState::ALPHA_BLENDING,
-                                            "premultiplied_alpha_blending" => {
-                                                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
-                                            }
-                                            "replace" => wgpu::BlendState::REPLACE,
-                                            "color_add_alpha_blending" => wgpu::BlendState {
-                                                color: wgpu::BlendComponent {
-                                                    src_factor: wgpu::BlendFactor::SrcAlpha,
-                                                    dst_factor: wgpu::BlendFactor::One,
-                                                    operation: wgpu::BlendOperation::Add,
-                                                },
-                                                alpha: wgpu::BlendComponent {
-                                                    src_factor: wgpu::BlendFactor::One,
-                                                    dst_factor: wgpu::BlendFactor::Zero,
-                                                    operation: wgpu::BlendOperation::Add,
-                                                },
-                                            },
-                                            _ => unimplemented!("Unknown blend state"),
-                                        }),
-                                        write_mask: Default::default(),
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        }),
+                        fragment,
                         cache: None,
                         multiview_mask: None,
                     });
@@ -577,6 +597,7 @@ impl RenderGraph {
             depth_format,
             depth_compare,
             front_face,
+            occlusion: parking_lot::Mutex::new(None),
         };
 
         let textures = wm
@@ -642,6 +663,124 @@ impl RenderGraph {
         pipeline_name: &str,
     ) {
         self.render_terrain_layer(wm, pass, scene, pipeline_name, None);
+    }
+
+    /// Draw the previously-visible solid sections into the Hi-Z prepass depth
+    /// attachment. Called by [`OcclusionCuller::prepare`] inside its own render
+    /// pass, before the main terrain pass.
+    pub fn render_occlusion_prepass(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        scene: &Scene,
+        sections: &[IVec3],
+    ) {
+        let Some(bound_pipeline) = self.pipelines.get("terrain_depth") else {
+            return;
+        };
+        let Some(pipeline_config) = self.config.pipelines.pipelines.get("terrain_depth") else {
+            return;
+        };
+        if sections.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&bound_pipeline.pipeline);
+        for (index, bind_group) in &bound_pipeline.bind_groups {
+            match bind_group {
+                WmBindGroup::Resource(name) => match &name[..] {
+                    "@bg_ssbo_chunks" => {
+                        pass.set_bind_group(*index, &scene.chunk_buffer.bind_group, &[]);
+                    }
+                    _ => {}
+                },
+                WmBindGroup::Custom(bind_group) => {
+                    pass.set_bind_group(*index, bind_group, &[]);
+                }
+            }
+        }
+        pass.set_index_buffer(scene.chunk_buffer.buffer.slice(..), IndexFormat::Uint32);
+        let camera = scene.camera_section_pos;
+        let section_offset = pipeline_config.immediates.iter().find_map(|(offset, resource)| {
+            (resource == "@pc_section_position").then_some(*offset as u32)
+        });
+        for pos in sections {
+            let Some(section) = scene.section_storage.get(pos) else {
+                continue;
+            };
+            let Some(layer) = section.layers.first().and_then(Option::as_ref) else {
+                continue;
+            };
+            let rel = ivec3(pos.x - camera.x, pos.y, pos.z - camera.y);
+            if let Some(offset) = section_offset {
+                pass.set_immediates(offset, bytemuck::cast_slice(&rel.to_array()));
+            }
+            pass.draw_indexed(
+                layer.index_range.clone(),
+                0,
+                layer.vertex_range.start..layer.vertex_range.start + 1,
+            );
+        }
+    }
+
+    /// Run the Hi-Z prepass, mip generation and section cull for this frame.
+    /// The result is stored on the scene for the draw pass to consume.
+    pub fn prepare_occlusion(&self, wm: &WmRenderer, scene: &mut Scene) {
+        if !scene.occlusion_enabled || !self.has_pipeline("terrain_depth") {
+            return;
+        }
+        let Some(view_projection) = camera_view_projection() else {
+            return;
+        };
+        if !crate::render::occlusion::OcclusionCuller::supported(&wm.gpu.device) {
+            log::warn!(
+                "occlusion culling disabled: device lacks TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES"
+            );
+            scene.occlusion_enabled = false;
+            return;
+        }
+        let camera_section = scene.camera_section_pos;
+        let width = scene.depth_texture.width().max(1);
+        let height = scene.depth_texture.height().max(1);
+
+        let mut guard = self.occlusion.lock();
+        let culler = guard.get_or_insert_with(|| {
+            crate::render::occlusion::OcclusionCuller::new(&wm.gpu, width, height)
+        });
+        culler.resize(&wm.gpu, width, height);
+
+        let mut candidates = Vec::new();
+        for (pos, section) in scene.section_storage.iter() {
+            if section.layers.iter().any(Option::is_some) {
+                candidates.push(*pos);
+            }
+        }
+        let prepass = scene
+            .occlusion_prepass_list
+            .iter()
+            .filter(|pos| !scene.dirty_sections.contains(*pos))
+            .copied()
+            .collect::<Vec<_>>();
+
+        if let Some(visible) = culler.prepare(
+            &wm.gpu,
+            self,
+            scene,
+            &prepass,
+            &candidates,
+            camera_section,
+            view_projection,
+        ) {
+            if std::env::var_os("WGPU_MC_OCCLUSION_LOG").is_some() {
+                log::info!(
+                    "occlusion: {} candidates, {} visible, {} prepass sections",
+                    candidates.len(),
+                    visible.len(),
+                    prepass.len()
+                );
+            }
+            scene.occlusion_prepass_list = visible.clone();
+            scene.occlusion_visible = Some(visible);
+        }
+        scene.dirty_sections.clear();
     }
 
     fn render_terrain_layer(
@@ -737,7 +876,22 @@ impl RenderGraph {
                 (resource == "@pc_section_position").then_some(*offset as u32)
             });
 
-        for (pos, section) in sections.iter() {
+        let draw_sections: Vec<(&IVec3, &crate::mc::chunk::Section)> =
+            if layer_filter != Some(2) {
+                match scene.occlusion_visible.as_ref() {
+                    Some(visible) => visible
+                        .iter()
+                        .filter_map(|pos| {
+                            scene.section_storage.get(pos).map(|section| (pos, section))
+                        })
+                        .collect(),
+                    None => sections.iter().collect(),
+                }
+            } else {
+                sections.iter().collect()
+            };
+
+        for (pos, section) in draw_sections {
             if section.layers.iter().all(Option::is_none) {
                 continue;
             }

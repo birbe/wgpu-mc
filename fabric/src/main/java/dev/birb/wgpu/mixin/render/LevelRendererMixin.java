@@ -99,6 +99,12 @@ public class LevelRendererMixin {
         new Matrix4f().get(identity);
         WgpuNative.setMatrix(3, identity);
 
+        // Matrices are uploaded; build the Hi-Z depth prepass while no render
+        // pass is open yet. The cull results are consumed in `executeSolid`.
+        if (wgpu$matricesValid) {
+            EngineTerrain.prepareOcclusion();
+        }
+
         if (!wgpu$loggedMatrices && cameraState.projectionMatrix != null) {
             wgpu$loggedMatrices = true;
             Matrix4f p = cameraState.projectionMatrix;

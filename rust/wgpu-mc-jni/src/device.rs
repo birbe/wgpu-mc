@@ -139,11 +139,21 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
     }))
     .unwrap();
 
+    // Read-write storage textures (used by the Hi-Z mip chain) are a native
+    // wgpu extension; enable it when the adapter supports it.
+    let adapter_features = adapter.features();
+    let mut features = wgpu::Features::DEPTH_CLIP_CONTROL
+        | wgpu::Features::IMMEDIATES
+        | wgpu::Features::CLEAR_TEXTURE;
+    if adapter_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+        features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    } else {
+        log::warn!("adapter does not support TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES; Hi-Z occlusion disabled");
+    }
+
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
-        required_features: wgpu::Features::DEPTH_CLIP_CONTROL
-            | wgpu::Features::IMMEDIATES
-            | wgpu::Features::CLEAR_TEXTURE,
+        required_features: features,
         required_limits: Limits {
             max_bind_groups: adapter.limits().max_bind_groups,
             ..adapter.limits()
@@ -1931,6 +1941,20 @@ pub extern "C" fn render_engine_into_pass(
     wm.prepare_translucent(scene);
     if let Some(graph) = crate::RENDER_GRAPH.get() {
         graph.lock().render_terrain_into_pass(wm, pass, scene);
+    }
+}
+
+/// Build the Hi-Z chain and cull sections for the frame that is about to be
+/// recorded. Called before Minecraft opens its main render pass.
+#[unsafe(no_mangle)]
+pub extern "C" fn prepare_occlusion(wm: &WmRenderer, scene: *mut std::ffi::c_void) {
+    if scene.is_null() {
+        return;
+    }
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    wm.submit_chunk_updates(scene);
+    if let Some(graph) = crate::RENDER_GRAPH.get() {
+        graph.lock().prepare_occlusion(wm, scene);
     }
 }
 

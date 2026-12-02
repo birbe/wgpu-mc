@@ -7,14 +7,16 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-futures = "0.3"
 wgpu-mc = { path = "../wgpu-mc", features = ["tracing"] }
 bytemuck = { version = "1.13", features = ["derive"] }
-image = "0.25"
 env_logger = "0.11"
 log = "0.4.17"
 serde_yaml = "0.9.13"
-indexmap = "2"
+fastanvil = "0.32"
+fastnbt = "2.6"
+winit = "0.30"
+pollster = "0.4"
+flate2 = "1"
 glam = "0.29"
 parking_lot = "0.12.1"
 

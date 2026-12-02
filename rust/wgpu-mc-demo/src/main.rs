@@ -1,30 +1,39 @@
-//! Minimal standalone terrain viewer.
+//! Interactive occlusion test viewer.
 //!
-//! This is intentionally a viewer, not a Minecraft client. It builds a synthetic
-//! 16x16 heightmap, bakes it with the GPU section mesher, uploads it through
-//! the engine's texture arrays and chunk buffer, and renders one offscreen frame.
-//! The resulting image is written to `terrain_viewer.png`.
-//!
-//! Run with:
-//! `cargo run -p wgpu-mc-demo`
+//! Loads the `occlusion` world save (a large quartz wall), meshes the sections
+//! around the player, and lets you fly around. Press `P` to pin the camera used
+//! by the Hi-Z occlusion pass: you can then keep flying with the live camera
+//! while the prepass / cull keeps using the pinned viewpoint, which makes it
+//! easy to see what the occlusion pass is removing.
 
-use std::collections::HashMap;
+mod world;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
-use futures::executor::block_on;
-use glam::{Mat4, Vec3, ivec2, ivec3};
+use glam::{IVec2, IVec3, Mat4, Vec3, ivec3};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use winit::window::{Window, WindowId};
+
 use wgpu_mc::mc::Scene;
 use wgpu_mc::mc::block::{BlockstateKey, ChunkBlockState};
 use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, bake_section};
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
-use wgpu_mc::render::graph::{RenderGraph, ResourceBacking};
+use wgpu_mc::render::graph::{RenderGraph, ResourceBacking, set_camera_matrix};
 use wgpu_mc::render::shaderpack::ShaderPackConfig;
 use wgpu_mc::wgpu::{self, BufferBindingType};
 use wgpu_mc::{Gpu, WmRenderer};
 
-const TARGET_SIZE: u32 = 512;
+use world::{Spawn, World};
+
+const DEFAULT_SAVE: &str = "../../fabric/run/saves/occlusion";
 
 struct DemoResources;
 
@@ -47,329 +56,608 @@ impl ResourceProvider for DemoResources {
     }
 }
 
-struct Terrain {
-    grass: u16,
-    dirt: u16,
-    stone: u16,
+/// Meshes one section of the loaded world. `local` coordinates are relative to
+/// the section, matching `ChunkMeshInput::capture`.
+struct SectionProvider<'a> {
+    world: &'a World,
+    keys: &'a [Option<u16>],
+    section: IVec3,
 }
 
-impl BlockStateProvider for Terrain {
-    fn get_state(&self, pos: glam::IVec3) -> ChunkBlockState {
-        if !(0..16).contains(&pos.x) || !(0..16).contains(&pos.z) || !(0..16).contains(&pos.y) {
-            return ChunkBlockState::Air;
-        }
-
-        let height = height_at(pos.x, pos.z);
-        if pos.y >= height {
-            return ChunkBlockState::Air;
-        }
-
-        let block = if pos.y == height - 1 {
-            self.grass
-        } else if pos.y >= height - 4 {
-            self.dirt
-        } else {
-            self.stone
-        };
-        ChunkBlockState::State(BlockstateKey { block, augment: 0 })
+impl SectionProvider<'_> {
+    fn key(&self, local: IVec3) -> Option<u16> {
+        let pos = self.section * 16 + local;
+        let index = self.world.block_index_at(pos)? as usize;
+        self.keys.get(index).copied().flatten()
     }
 
-    fn get_light_level(&self, _pos: glam::IVec3) -> LightLevel {
+    fn non_empty(&self) -> bool {
+        let Some(section) = self.world.section(self.section) else {
+            return false;
+        };
+        section
+            .blocks
+            .iter()
+            .any(|index| self.keys.get(*index as usize).copied().flatten().is_some())
+    }
+}
+
+impl BlockStateProvider for SectionProvider<'_> {
+    fn get_state(&self, local: IVec3) -> ChunkBlockState {
+        match self.key(local) {
+            Some(block) => ChunkBlockState::State(BlockstateKey { block, augment: 0 }),
+            None => ChunkBlockState::Air,
+        }
+    }
+
+    fn get_light_level(&self, _pos: IVec3) -> LightLevel {
         LightLevel::from_sky_and_block(15, 0)
     }
 
-    fn is_section_empty(&self, _rel_pos: glam::IVec3) -> bool {
-        false
+    fn is_section_empty(&self, _rel_pos: IVec3) -> bool {
+        !self.non_empty()
     }
 
-    fn get_block_color(&self, _pos: glam::IVec3, tint_index: i32) -> u32 {
-        // Grass tint (packed as 0x00BBGGRR, matching Vertex::new).
-        if tint_index != -1 {
-            0x0059bd91
-        } else {
-            0xffffffff
+    fn get_block_color(&self, _pos: IVec3, _tint_index: i32) -> u32 {
+        0xffff_ffff
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Camera {
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+}
+
+impl Camera {
+    fn from_spawn(spawn: &Spawn) -> Self {
+        Self {
+            pos: spawn.pos,
+            yaw: spawn.yaw.to_radians(),
+            pitch: spawn.pitch.to_radians(),
         }
     }
+
+    fn section(&self) -> IVec2 {
+        IVec2::new(
+            (self.pos.x.floor() as i32).div_euclid(16),
+            (self.pos.z.floor() as i32).div_euclid(16),
+        )
+    }
+
+    fn forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        Vec3::new(-sy * cp, -sp, cy * cp).normalize()
+    }
+
+    /// View is built in the camera-section frame, matching the shader.
+    fn matrices(&self, aspect: f32) -> (Mat4, Mat4) {
+        let section = self.section();
+        let eye = Vec3::new(
+            self.pos.x - (section.x * 16) as f32,
+            self.pos.y,
+            self.pos.z - (section.y * 16) as f32,
+        );
+        let view = Mat4::look_to_rh(eye, self.forward(), Vec3::Y);
+        (view, reversed_perspective(70f32.to_radians(), aspect, 0.05, 512.0))
+    }
 }
 
-fn height_at(x: i32, z: i32) -> i32 {
-    let h = 7.0
-        + (x as f32 * 0.35).sin() * 2.5
-        + (z as f32 * 0.28).cos() * 2.0
-        + (x as f32 + z as f32).sin() * 0.8;
-    h.clamp(1.0, 15.0) as i32
+/// Near = 1, far = 0 (matching the engine's reversed-Z terrain pass).
+fn reversed_perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let projection = Mat4::perspective_rh(fov_y, aspect, near, far);
+    let flip = Mat4::from_cols_array(&[
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+    ]);
+    flip * projection
 }
 
-fn write_matrix(graph: &RenderGraph, wm: &WmRenderer, name: &str, matrix: Mat4) {
+fn matrix_bytes(matrix: &Mat4) -> [u8; 64] {
+    let mut bytes = [0u8; 64];
+    bytes.copy_from_slice(cast_slice(&matrix.to_cols_array()));
+    bytes
+}
+
+fn write_matrix(graph: &RenderGraph, wm: &WmRenderer, name: &str, matrix: &Mat4) {
     if let Some(ResourceBacking::Buffer(buffer, _)) = graph.resources.get(name) {
-        let columns = matrix.to_cols_array_2d();
-        wm.gpu.queue.write_buffer(buffer, 0, cast_slice(&columns));
+        wm.gpu.queue.write_buffer(buffer, 0, &matrix_bytes(matrix));
+    }
+}
+
+struct AppState {
+    wm: Arc<WmRenderer>,
+    window: Arc<Window>,
+    graph: RenderGraph,
+    scene: Scene,
+    surface: Arc<wgpu::Surface<'static>>,
+    config: wgpu::SurfaceConfiguration,
+    camera: Camera,
+    saved_camera: Option<Camera>,
+    keys: HashSet<KeyCode>,
+    last_frame: Instant,
+    frame: u64,
+}
+
+impl AppState {
+    fn caption(&self) -> String {
+        let mode = if self.saved_camera.is_some() {
+            "occlusion camera PINNED (P to update)"
+        } else {
+            "occlusion camera = live (P to pin)"
+        };
+        format!(
+            "wgpu-mc occlusion test — {mode} — WASD move, arrows look, Space/Ctrl up/down"
+        )
+    }
+
+    fn update_camera(&mut self, dt: f32) {
+        let look_speed = 1.6 * dt;
+        if self.keys.contains(&KeyCode::ArrowLeft) {
+            self.camera.yaw += look_speed;
+        }
+        if self.keys.contains(&KeyCode::ArrowRight) {
+            self.camera.yaw -= look_speed;
+        }
+        if self.keys.contains(&KeyCode::ArrowUp) {
+            self.camera.pitch = (self.camera.pitch - look_speed).clamp(-1.55, 1.55);
+        }
+        if self.keys.contains(&KeyCode::ArrowDown) {
+            self.camera.pitch = (self.camera.pitch + look_speed).clamp(-1.55, 1.55);
+        }
+
+        let fast = self.keys.contains(&KeyCode::ShiftLeft);
+        let speed = if fast { 48.0 } else { 14.0 } * dt;
+        let (sy, cy) = self.camera.yaw.sin_cos();
+        let forward = Vec3::new(-sy, 0.0, cy);
+        let right = Vec3::new(cy, 0.0, sy);
+        if self.keys.contains(&KeyCode::KeyW) {
+            self.camera.pos += forward * speed;
+        }
+        if self.keys.contains(&KeyCode::KeyS) {
+            self.camera.pos -= forward * speed;
+        }
+        if self.keys.contains(&KeyCode::KeyD) {
+            self.camera.pos += right * speed;
+        }
+        if self.keys.contains(&KeyCode::KeyA) {
+            self.camera.pos -= right * speed;
+        }
+        if self.keys.contains(&KeyCode::Space) {
+            self.camera.pos.y += speed;
+        }
+        if self.keys.contains(&KeyCode::ControlLeft) {
+            self.camera.pos.y -= speed;
+        }
+    }
+
+    fn render(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        self.update_camera(dt);
+
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let (live_view, live_projection) = self.camera.matrices(aspect);
+        let live_section = self.camera.section();
+
+        // The occlusion pass can use a pinned camera. Both the global culling
+        // matrices and the graph's uniform matrices must describe that camera,
+        // because the prepass rasterises with the graph pipeline.
+        let occlusion_camera = self.saved_camera.unwrap_or(self.camera);
+        let (occ_view, occ_projection) = match self.saved_camera {
+            Some(camera) => camera.matrices(aspect),
+            None => (live_view, live_projection),
+        };
+        let occ_section = occlusion_camera.section();
+        self.scene.camera_section_pos = occ_section;
+        write_matrix(&self.graph, &self.wm, "@mat4_view", &occ_view);
+        write_matrix(&self.graph, &self.wm, "@mat4_perspective", &occ_projection);
+        set_camera_matrix(2, occ_view.to_cols_array());
+        set_camera_matrix(0, occ_projection.to_cols_array());
+        self.graph.prepare_occlusion(&self.wm, &mut self.scene);
+        self.frame += 1;
+        if self.frame % 60 == 0 {
+            let visible = self
+                .scene
+                .occlusion_visible
+                .as_ref()
+                .map(|v| v.len())
+                .unwrap_or(0);
+            eprintln!(
+                "frame {}: {:?} eyes, {} visible / {} sections, pinned={}",
+                self.frame,
+                self.camera.pos,
+                visible,
+                self.scene.section_storage.iter().count(),
+                self.saved_camera.is_some()
+            );
+        }
+
+        // Restore the live camera for the actual draw.
+        self.scene.camera_section_pos = live_section;
+        write_matrix(&self.graph, &self.wm, "@mat4_view", &live_view);
+        write_matrix(&self.graph, &self.wm, "@mat4_perspective", &live_projection);
+        write_matrix(&self.graph, &self.wm, "@mat4_model", &Mat4::IDENTITY);
+        set_camera_matrix(2, live_view.to_cols_array());
+        set_camera_matrix(0, live_projection.to_cols_array());
+
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.wm.gpu.device, &self.config);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = self
+            .scene
+            .depth_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .wm
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("occlusion demo"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("occlusion demo"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.55,
+                            g: 0.72,
+                            b: 0.92,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.graph
+                .render_terrain_into_pass_named(&self.wm, &mut pass, &self.scene, "terrain_viewer");
+        }
+        self.wm.gpu.queue.submit([encoder.finish()]);
+        self.wm.gpu.queue.present(frame);
+
+    }
+}
+
+struct App {
+    state: Option<AppState>,
+    save: PathBuf,
+    radius: i32,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let window = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("wgpu-mc occlusion test")
+                        .with_inner_size(winit::dpi::LogicalSize::new(1280, 720)),
+                )
+                .expect("window"),
+        );
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: Default::default(),
+            backend_options: Default::default(),
+            display: None,
+        });
+        // `window` is stored in AppState for the lifetime of the surface, so the
+        // raw handles stay valid.
+        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(
+                window
+                    .display_handle()
+                    .expect("display handle")
+                    .as_raw(),
+            ),
+            raw_window_handle: window.window_handle().expect("window handle").as_raw(),
+        };
+        let surface: Arc<wgpu::Surface<'static>> = Arc::new(
+            unsafe { instance.create_surface_unsafe(target) }.expect("surface"),
+        );
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: Default::default(),
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .expect("adapter");
+        let mut features = wgpu::Features::IMMEDIATES;
+        if adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        {
+            features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        } else {
+            eprintln!("warning: adapter lacks read-write storage textures; occlusion will be disabled");
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("wgpu-mc occlusion demo"),
+            required_features: features,
+            required_limits: adapter.limits(),
+            experimental_features: Default::default(),
+            memory_hints: Default::default(),
+            trace: Default::default(),
+        }))
+        .expect("device");
+        device.on_uncaptured_error(Arc::new(|error| eprintln!("wgpu error: {error}")));
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|format| *format == wgpu::TextureFormat::Bgra8Unorm)
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let gpu = Arc::new(Gpu {
+            instance,
+            adapter,
+            surface: parking_lot::Mutex::new(Some(Arc::clone(&surface))),
+            device,
+            queue,
+        });
+        let wm = Arc::new(WmRenderer::new(gpu, Arc::new(DemoResources)));
+        wm.init();
+
+        eprintln!("loading world from {}", self.save.display());
+        let (world, spawn) = world::load_world(&self.save, self.radius).expect("world load");
+        let mut names = Vec::new();
+        for name in &world.palette {
+            if name != "minecraft:air" && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = name.strip_prefix("minecraft:").unwrap_or(name);
+                ResourcePath(format!("minecraft:blockstates/{path}.json"))
+            })
+            .collect::<Vec<_>>();
+        let manager = wm.mc.build_blocks(
+            &wm,
+            names
+                .iter()
+                .map(|name| name.as_str())
+                .zip(paths.iter()),
+        );
+        let keys = world
+            .palette
+            .iter()
+            .map(|name| match name.as_str() {
+                "minecraft:air"
+                | "minecraft:cave_air"
+                | "minecraft:void_air"
+                | "minecraft:structure_void" => None,
+                _ => manager.block_index(name),
+            })
+            .collect::<Vec<_>>();
+        wm.mc.set_block_manager(manager);
+
+        let mut scene = Scene::new(
+            &wm,
+            wgpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        scene.section_storage.set_width(self.radius);
+        scene.occlusion_enabled = true;
+
+        let mut sections = Vec::new();
+        for (chunk_pos, chunk) in &world.chunks {
+            for &section_y in chunk.sections.keys() {
+                let pos = ivec3(chunk_pos.x, section_y, chunk_pos.y);
+                let provider = SectionProvider {
+                    world: &world,
+                    keys: &keys,
+                    section: pos,
+                };
+                if provider.non_empty() {
+                    sections.push(pos);
+                }
+            }
+        }
+        eprintln!("meshing {} sections", sections.len());
+        let bake_start = Instant::now();
+        for pos in &sections {
+            let provider = SectionProvider {
+                world: &world,
+                keys: &keys,
+                section: *pos,
+            };
+            bake_section(*pos, &wm, &provider);
+        }
+        wm.finish_chunk_updates(&mut scene);
+        eprintln!(
+            "meshed {} sections in {:?}",
+            sections.len(),
+            bake_start.elapsed()
+        );
+
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("res/wgpu_mc/graph_viewer.yaml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|_| panic!("{} is missing", manifest_path.display()));
+        let shader_pack: ShaderPackConfig =
+            serde_yaml::from_str(&manifest).expect("graph_viewer.yaml");
+        let mut resources = HashMap::new();
+        for name in ["@mat4_model", "@mat4_view", "@mat4_perspective"] {
+            let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(name),
+                size: 64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            resources.insert(
+                name.to_string(),
+                ResourceBacking::Buffer(Arc::new(buffer), BufferBindingType::Uniform),
+            );
+        }
+        let graph = RenderGraph::new(
+            &wm,
+            shader_pack,
+            resources,
+            None,
+            None,
+            config.format,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::CompareFunction::GreaterEqual,
+            wgpu::FrontFace::Ccw,
+        );
+
+        eprintln!(
+            "terrain_depth pipeline: {}",
+            graph.has_pipeline("terrain_depth")
+        );
+        let camera = Camera::from_spawn(&spawn);
+        eprintln!(
+            "spawn at {:?} yaw={} pitch={} (world: {})",
+            camera.pos,
+            camera.yaw.to_degrees(),
+            camera.pitch.to_degrees(),
+            self.save.display()
+        );
+        eprintln!("controls: WASD move, arrows look, Space/Ctrl up/down, P pin occlusion camera");
+
+        self.state = Some(AppState {
+            wm,
+            window: window.clone(),
+            graph,
+            scene,
+            surface,
+            config,
+            camera,
+            saved_camera: None,
+            keys: HashSet::new(),
+            last_frame: Instant::now(),
+            frame: 0,
+        });
+        if let Some(state) = &self.state {
+            state.window.set_title(&state.caption());
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    state.config.width = size.width;
+                    state.config.height = size.height;
+                    state.surface.configure(&state.wm.gpu.device, &state.config);
+                    state
+                        .scene
+                        .resize_depth_texture(&state.wm, size.width, size.height);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: element,
+                        ..
+                    },
+                ..
+            } => match element {
+                ElementState::Pressed => {
+                    if code == KeyCode::Escape {
+                        event_loop.exit();
+                    }
+                    if code == KeyCode::KeyP {
+                        state.saved_camera = Some(state.camera);
+                        eprintln!(
+                            "pinned occlusion camera at {:?} (yaw {} pitch {})",
+                            state.camera.pos,
+                            state.camera.yaw.to_degrees(),
+                            state.camera.pitch.to_degrees()
+                        );
+                        state.window.set_title(&state.caption());
+                    }
+                    state.keys.insert(code);
+                }
+                ElementState::Released => {
+                    state.keys.remove(&code);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = &mut self.state {
+            state.render();
+        }
     }
 }
 
 fn main() {
     env_logger::init();
-
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all()),
-        flags: wgpu::InstanceFlags::default(),
-        memory_budget_thresholds: Default::default(),
-        backend_options: Default::default(),
-        display: None,
-    });
-
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: Default::default(),
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    }))
-    .expect("no wgpu adapter");
-
-    let info = adapter.get_info();
-    println!("adapter: {} ({:?})", info.name, info.backend);
-
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("wgpu-mc terrain viewer"),
-        required_features: adapter.features() & wgpu::Features::IMMEDIATES,
-        required_limits: adapter.limits(),
-        experimental_features: Default::default(),
-        memory_hints: Default::default(),
-        trace: Default::default(),
-    }))
-    .expect("failed to create device");
-
-    let gpu = Arc::new(Gpu {
-        instance,
-        adapter,
-        surface: parking_lot::Mutex::new(None),
-        device,
-        queue,
-    });
-    let wm = WmRenderer::new(gpu, Arc::new(DemoResources));
-    wm.init();
-
-    // Use the real Minecraft blockstates/models/textures unpacked by build.rs.
-    let blockstates = [
-        (
-            "minecraft:grass_block",
-            ResourcePath::from("minecraft:blockstates/grass_block.json"),
-        ),
-        (
-            "minecraft:dirt",
-            ResourcePath::from("minecraft:blockstates/dirt.json"),
-        ),
-        (
-            "minecraft:stone",
-            ResourcePath::from("minecraft:blockstates/stone.json"),
-        ),
-    ];
-    let manager = wm
-        .mc
-        .build_blocks(&wm, blockstates.iter().map(|(name, path)| (*name, path)));
-    let index_of = |name: &str| -> u16 { manager.block_index(name).unwrap() };
-    let terrain = Terrain {
-        grass: index_of("minecraft:grass_block"),
-        dirt: index_of("minecraft:dirt"),
-        stone: index_of("minecraft:stone"),
+    let save = std::env::var_os("WGPU_MC_WORLD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_SAVE)
+        });
+    let radius = std::env::var("WGPU_MC_VIEW_DISTANCE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8);
+    let event_loop = EventLoop::new().expect("event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App {
+        state: None,
+        save,
+        radius,
     };
-    wm.mc.set_block_manager(manager);
-
-    let mut scene = Scene::new(
-        &wm,
-        wgpu::Extent3d {
-            width: TARGET_SIZE,
-            height: TARGET_SIZE,
-            depth_or_array_layers: 1,
-        },
-    );
-    scene.camera_section_pos = ivec2(0, 0);
-
-    let bake_start = Instant::now();
-    bake_section(ivec3(0, 0, 0), &wm, &terrain);
-    wm.finish_chunk_updates(&mut scene);
-    let quads = scene
-        .section_storage
-        .iter()
-        .flat_map(|(_, section)| section.layers.iter())
-        .filter_map(|layer| layer.as_ref())
-        .map(|range| (range.index_range.len() / 6) as u32)
-        .sum::<u32>();
-    println!(
-        "baked {} section(s), {quads} quads in {:?}",
-        scene.section_storage.iter().count(),
-        bake_start.elapsed()
-    );
-
-    let manifest_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("res/wgpu_mc/graph_viewer.yaml");
-    let manifest = std::fs::read_to_string(&manifest_path)
-        .unwrap_or_else(|_| panic!("{} is missing", manifest_path.display()));
-    let config: ShaderPackConfig =
-        serde_yaml::from_str(&manifest).expect("failed to parse graph_viewer.yaml");
-
-    let mut resources = HashMap::new();
-    for name in ["@mat4_model", "@mat4_view", "@mat4_perspective"] {
-        let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(name),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        resources.insert(
-            name.to_string(),
-            ResourceBacking::Buffer(Arc::new(buffer), BufferBindingType::Uniform),
-        );
-    }
-
-    let graph = RenderGraph::new(
-        &wm,
-        config,
-        resources,
-        None,
-        None,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Depth32Float,
-        wgpu::CompareFunction::LessEqual,
-        wgpu::FrontFace::Ccw,
-    );
-
-    let view = Mat4::look_at_rh(
-        Vec3::new(28.0, 32.0, 34.0),
-        Vec3::new(8.0, 4.0, 8.0),
-        Vec3::Y,
-    );
-    let projection = Mat4::perspective_rh(45f32.to_radians(), 1.0, 0.1, 300.0);
-    write_matrix(&graph, &wm, "@mat4_model", Mat4::IDENTITY);
-    write_matrix(&graph, &wm, "@mat4_view", view);
-    write_matrix(&graph, &wm, "@mat4_perspective", projection);
-
-    let target = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("terrain viewer target"),
-        size: wgpu::Extent3d {
-            width: TARGET_SIZE,
-            height: TARGET_SIZE,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let depth_view = scene
-        .depth_texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-
-    let bytes_per_row = TARGET_SIZE * 4;
-    let readback = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("terrain viewer readback"),
-        size: (bytes_per_row * TARGET_SIZE) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
-    let mut encoder = wm
-        .gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("terrain viewer encoder"),
-        });
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("terrain viewer"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.55,
-                        g: 0.72,
-                        b: 0.92,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        graph.render_terrain_into_pass_named(&wm, &mut pass, &scene, "terrain_viewer");
-    }
-
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &target,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(TARGET_SIZE),
-            },
-        },
-        wgpu::Extent3d {
-            width: TARGET_SIZE,
-            height: TARGET_SIZE,
-            depth_or_array_layers: 1,
-        },
-    );
-
-    wm.gpu.queue.submit([encoder.finish()]);
-
-    let slice = readback.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    wm.gpu
-        .device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("device poll failed");
-    receiver.recv().expect("map callback vanished").unwrap();
-
-    let mapped = slice
-        .get_mapped_range()
-        .expect("readback buffer was not mapped");
-    let pixels = mapped.to_vec();
-    drop(mapped);
-    readback.unmap();
-
-    // The readback is BGRA; the clear color is RGB(140,184,235).
-    let lit = pixels
-        .chunks_exact(4)
-        .filter(|p| !(p[0] == 235 && p[1] == 184 && p[2] == 140))
-        .count();
-
-    let rgba: Vec<u8> = pixels
-        .chunks_exact(4)
-        .flat_map(|p| [p[2], p[1], p[0], p[3]])
-        .collect();
-    image::save_buffer(
-        "terrain_viewer.png",
-        &rgba,
-        TARGET_SIZE,
-        TARGET_SIZE,
-        image::ColorType::Rgba8,
-    )
-    .expect("failed to save terrain_viewer.png");
-
-    println!("wrote terrain_viewer.png ({lit} lit pixels)");
-    assert!(lit > 1000, "terrain viewer rendered an almost empty image");
+    event_loop.run_app(&mut app).expect("event loop run");
 }

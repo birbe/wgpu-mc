@@ -1430,6 +1430,9 @@ impl Mesher {
             let Some(section) = scene.section_storage.replace_sizes(mesh.pos, &mesh.layers) else {
                 continue;
             };
+            // The next depth prepass must not reuse the old geometry of a
+            // section whose mesh just changed.
+            scene.dirty_sections.insert(mesh.pos);
             match mesh.geometry {
                 MeshGeometry::Cpu(layers) => {
                     for (layer, ranges) in layers.iter().zip(&section.layers) {

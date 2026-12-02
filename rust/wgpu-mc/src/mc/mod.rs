@@ -1,11 +1,11 @@
 //! Rust implementations of minecraft concepts that are important to us.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use chunk::SectionStorage;
-use glam::{IVec2, ivec2};
+use glam::{IVec2, IVec3, ivec2};
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::multipart::StateValue;
 
@@ -287,6 +287,18 @@ pub struct Scene {
     pub translucent_frame_eye: [f32; 3],
     pub translucent_frame_revision: u64,
 
+    /// Enables the Hi-Z occlusion pass. The demo sets this; the game leaves it
+    /// opt-in via `WGPU_MC_OCCLUSION`.
+    pub occlusion_enabled: bool,
+    /// Sections that survived the last Hi-Z test. `None` means no occlusion
+    /// result is available and the CPU path should be used.
+    pub occlusion_visible: Option<Vec<IVec3>>,
+    /// Sections drawn last frame; they are re-drawn into the depth prepass with
+    /// the new camera. Dirty sections are skipped.
+    pub occlusion_prepass_list: Vec<IVec3>,
+    /// Sections whose mesh changed since the previous prepass.
+    pub dirty_sections: HashSet<IVec3>,
+
     pub depth_texture: wgpu::Texture,
 }
 
@@ -333,6 +345,10 @@ impl Scene {
             translucent_frame_camera: ivec2(i32::MIN, i32::MIN),
             translucent_frame_eye: [f32::MAX; 3],
             translucent_frame_revision: u64::MAX,
+            occlusion_enabled: std::env::var_os("WGPU_MC_OCCLUSION").is_some(),
+            occlusion_visible: None,
+            occlusion_prepass_list: Vec::new(),
+            dirty_sections: HashSet::new(),
             depth_texture: wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: framebuffer_size,

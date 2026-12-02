@@ -1,5 +1,6 @@
 pub mod entity;
 pub mod graph;
+pub mod occlusion;
 pub mod pipeline;
 pub mod shader;
 pub mod shaderpack;

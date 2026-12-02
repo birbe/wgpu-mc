@@ -39,7 +39,7 @@ See the [render::entity] module for an example of rendering an example entity.
  */
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::mesher::{ChunkMeshInput, Mesher};
@@ -148,6 +148,10 @@ impl WmRenderer {
             return;
         }
         let radius = scene.section_storage.width() + 2;
+        let occlusion_visible = scene
+            .occlusion_visible
+            .as_ref()
+            .map(|visible| visible.iter().copied().collect::<HashSet<_>>());
 
         let mut records = Vec::new();
         let mut total_vertex_words = 0u32;
@@ -156,6 +160,12 @@ impl WmRenderer {
             let Some(layer) = section.layers.get(2).and_then(Option::as_ref) else {
                 continue;
             };
+            if occlusion_visible
+                .as_ref()
+                .is_some_and(|visible| !visible.contains(pos))
+            {
+                continue;
+            }
             let rel_x = pos.x - camera_section.x;
             let rel_z = pos.z - camera_section.y;
             if rel_x.abs() > radius || rel_z.abs() > radius {

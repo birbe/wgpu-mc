@@ -34,6 +34,23 @@ public final class EngineTerrain {
         haveCameraSection = true;
     }
 
+    /**
+     * Run the Hi-Z depth prepass and section cull for the frame that is about
+     * to be recorded. Must be called before Minecraft opens its main render
+     * pass; {@code executeSolid} is too late.
+     */
+    public static void prepareOcclusion() {
+        WgpuDevice device = WgpuDevice.getInstance();
+        if (device == null) {
+            return;
+        }
+        var scene = device.getScene();
+        if (scene == null || scene.address() == 0L) {
+            return;
+        }
+        dev.birb.wm.WM.prepare_occlusion(device.getWm(), scene);
+    }
+
     public static void renderIfEnabled() {
         Minecraft minecraft = Minecraft.getInstance();
         WgpuDevice device = WgpuDevice.getInstance();
