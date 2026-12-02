@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use std::sync::OnceLock;
 use wgpu::Extent3d;
 
+use crate::mc::chunk::RenderLayer;
 use crate::mc::resource::ResourcePath;
 use crate::texture::TextureAndView;
 use crate::{Gpu, WmRenderer};
@@ -25,10 +26,11 @@ pub struct Sprite {
     pub layer: u16,
     pub width: u16,
     pub height: u16,
+    pub render_layer: RenderLayer,
 }
 
 struct Builder {
-    sprites: HashMap<ResourcePath, Sprite>,
+    sprites: HashMap<String, Sprite>,
     pending: Vec<(u16, RgbaImage)>,
     next_layer: u16,
 }
@@ -60,7 +62,7 @@ impl TextureArray {
         }
     }
 
-    pub fn get_sprite(&self, path: &ResourcePath) -> Option<Sprite> {
+    pub fn get_sprite(&self, path: &str) -> Option<Sprite> {
         self.builder.lock().sprites.get(path).copied()
     }
 
@@ -88,7 +90,7 @@ impl TextureArray {
             }
 
             let mut builder = self.builder.lock();
-            if builder.sprites.contains_key(path) {
+            if builder.sprites.contains_key(&path.0) {
                 continue;
             }
             if builder.next_layer >= MAX_LAYERS as u16 {
@@ -97,12 +99,30 @@ impl TextureArray {
             }
             let layer = builder.next_layer;
             builder.next_layer += 1;
+            let mut has_transparent = false;
+            let mut has_translucent = false;
+            for pixel in rgba.pixels() {
+                let alpha = pixel.0[3];
+                has_transparent |= alpha == 0;
+                has_translucent |= alpha != 0 && alpha != u8::MAX;
+                if has_transparent && has_translucent {
+                    break;
+                }
+            }
+            let render_layer = if has_translucent {
+                RenderLayer::Transparent
+            } else if has_transparent {
+                RenderLayer::Cutout
+            } else {
+                RenderLayer::Solid
+            };
             builder.sprites.insert(
-                path.clone(),
+                path.0.clone(),
                 Sprite {
                     layer,
                     width: width as u16,
                     height: height as u16,
+                    render_layer,
                 },
             );
             builder.pending.push((layer, rgba));

@@ -37,6 +37,7 @@ public final class EngineReloadListener implements IdentifiableResourceReloadLis
         return barrier.wait(sharedState).thenRunAsync(() -> {
             try {
                 boolean available = WgpuNative.reloadEngine();
+                WgpuMcMod.requestGeometryInvalidation();
                 WgpuMcMod.LOGGER.info("wgpu-mc engine reloaded; terrain pipeline available: {}", available);
             } catch (Throwable throwable) {
                 WgpuMcMod.LOGGER.error("wgpu-mc engine reload failed", throwable);

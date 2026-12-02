@@ -71,6 +71,7 @@ pub struct SectionStorage {
     storage: HashMap<IVec3, Section>,
     allocator: RangeAllocator<u32>,
     width: i32,
+    capacity_words: u32,
 }
 impl SectionStorage {
     pub fn new(range: u32) -> Self {
@@ -78,6 +79,7 @@ impl SectionStorage {
             storage: HashMap::new(),
             width: 0,
             allocator: RangeAllocator::new(0..range),
+            capacity_words: range,
         }
     }
     pub fn clear(&mut self) {
@@ -91,11 +93,35 @@ impl SectionStorage {
     pub fn width(&self) -> i32 {
         self.width
     }
+
+    /// Words currently reserved in the shared section buffer.
+    pub fn allocated_words(&self) -> u64 {
+        self.storage
+            .values()
+            .flat_map(|section| section.layers.iter().flatten())
+            .map(|range| {
+                (range.vertex_range.end - range.vertex_range.start) as u64
+                    + (range.index_range.end - range.index_range.start) as u64
+            })
+            .sum()
+    }
+
+    pub fn capacity_words(&self) -> u64 {
+        self.capacity_words as u64
+    }
+
     pub fn trim(&mut self, pos: IVec2) {
         let mut to_remove = vec![];
+        // Keep sections well beyond the visible radius. Minecraft does not
+        // recompile a section merely because it re-enters the engine's draw
+        // range; trimming exactly at the render radius made chunks disappear
+        // until the player left the area entirely. Only fall back to the tight
+        // radius when the shared buffer is nearly full.
+        let allocated = self.allocated_words();
+        let nearly_full = allocated * 10 >= self.capacity_words() * 9;
+        let radius = self.width + if nearly_full { 2 } else { 8 };
         for (k, section) in &self.storage {
             let dist = (k.xz() - pos).abs();
-            let radius = self.width + 2; //temp fix until proper sync
             if dist.x > radius || dist.y > radius {
                 to_remove.push(*k);
                 for layer in &section.layers {

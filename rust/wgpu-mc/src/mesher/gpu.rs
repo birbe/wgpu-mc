@@ -1,5 +1,7 @@
 //! rust-gpu host backend. Read back counts, then emit/copy device geometry.
-use super::{BlockMesher, BlockModels, ChunkMeshInput, MeshGeometry, MeshedSection};
+use super::{
+    BlockMesher, BlockModels, ChunkMeshInput, GpuLayerGeometry, MeshGeometry, MeshedSection,
+};
 use crate::Gpu;
 use crate::mc::BlockManager;
 use crate::mc::chunk::LayerSizes;
@@ -13,24 +15,44 @@ struct GpuModels {
     models: wgpu::Buffer,
     faces: wgpu::Buffer,
 }
-struct PendingMesh {
+
+/// One section inside a batch.
+struct BatchJob {
     pos: IVec3,
     request: u64,
     manager: Arc<BlockManager>,
+}
+
+/// A whole batch of sections uploaded and dispatched together. Counts for all
+/// jobs are read back once; emission and copies are then a single submit.
+struct PendingBatch {
+    jobs: Vec<BatchJob>,
     tables: Arc<GpuModels>,
     sections: wgpu::Buffer,
     tints: wgpu::Buffer,
-    counters: wgpu::Buffer,
+    layer_counters: wgpu::Buffer,
     staging: wgpu::Buffer,
     ready: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
+
+const BATCH_SIZE: usize = 16;
+const MAX_IN_FLIGHT: usize = 8;
+const LAYER_COUNTER_BYTES: usize = std::mem::size_of::<super::LayerCounter>();
+const TINTS_PER_SECTION: usize = super::BLOCK_COUNT * 7;
 
 pub struct GpuBlockMesher {
     layout: wgpu::BindGroupLayout,
     count_pipeline: wgpu::ComputePipeline,
     mesh_pipeline: wgpu::ComputePipeline,
     tables: Option<Arc<GpuModels>>,
-    pending: Vec<PendingMesh>,
+    queue: std::collections::VecDeque<(u64, ChunkMeshInput)>,
+    pending: Vec<PendingBatch>,
+    layer_count: u32,
+    /// The count bind group only touches bindings 0..3 and 6; these keep the
+    /// unused storage slots valid without allocating them for every batch.
+    dummy_vertex: wgpu::Buffer,
+    dummy_index: wgpu::Buffer,
+    dummy_params: wgpu::Buffer,
 }
 
 impl GpuBlockMesher {
@@ -78,7 +100,12 @@ impl GpuBlockMesher {
             mesh_pipeline: pipeline("engine_mesh"),
             layout,
             tables: None,
+            queue: Default::default(),
             pending: Vec::new(),
+            layer_count: super::RENDER_LAYER_COUNT as u32,
+            dummy_vertex: storage(device, "unused vertices", &[0; 16]),
+            dummy_index: storage(device, "unused indices", &[0; 16]),
+            dummy_params: storage(device, "unused params", &[0; 48]),
         }
     }
 
@@ -97,73 +124,70 @@ impl GpuBlockMesher {
             entries: &entries,
         })
     }
-}
 
-impl BlockMesher for GpuBlockMesher {
-    fn pending(&self) -> usize {
-        self.pending.len()
-    }
-
-    fn clear(&mut self) {
-        self.pending.clear();
-    }
-
-    fn mesh_section(&mut self, gpu: &Gpu, request: u64, input: ChunkMeshInput) {
-        let device = &gpu.device;
+    fn tables_for(&mut self, device: &wgpu::Device, models: &Arc<BlockModels>) -> Arc<GpuModels> {
         if self
             .tables
             .as_ref()
-            .is_none_or(|tables| !Arc::ptr_eq(&tables.source, &input.models))
+            .is_none_or(|tables| !Arc::ptr_eq(&tables.source, models))
         {
-            let models = input
-                .models
+            let model_data = models
                 .models
                 .iter()
                 .map(|m| [m.face_start, m.face_count, m.cull_mask, m._pad])
                 .collect::<Vec<_>>();
-            let faces = input
-                .models
+            let face_data = models
                 .faces
                 .iter()
                 .map(|f| [f.w0, f.w1, f.w2, f.w3])
                 .collect::<Vec<_>>();
             self.tables = Some(Arc::new(GpuModels {
-                source: input.models.clone(),
-                models: storage(device, "block models", bytemuck::cast_slice(&models)),
-                faces: storage(device, "block faces", bytemuck::cast_slice(&faces)),
+                source: models.clone(),
+                models: storage(device, "block models", bytemuck::cast_slice(&model_data)),
+                faces: storage(device, "block faces", bytemuck::cast_slice(&face_data)),
             }));
         }
-        let tables = self.tables.as_ref().unwrap().clone();
-        let sections = input.sections();
-        // SectionInput is repr(C), contains only initialized u32 scalars and
-        // arrays, and has no padding. Its layout is the rust-gpu storage ABI.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                sections.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(sections.as_slice()),
-            )
-        };
-        let sections = storage(device, "chunk neighbourhood", bytes);
-        let tints = storage(device, "block tints", bytemuck::cast_slice(&input.tints));
-        let counters = buffer(
+        self.tables.as_ref().unwrap().clone()
+    }
+
+    fn submit_batch(&mut self, gpu: &Gpu, jobs: Vec<(u64, ChunkMeshInput)>) {
+        let device = &gpu.device;
+        let tables = self.tables_for(device, &jobs[0].1.models);
+
+        let mut halo = Vec::with_capacity(jobs.len() * super::HALO_WORDS);
+        let mut tints = Vec::with_capacity(jobs.len() * TINTS_PER_SECTION);
+        let mut batch_jobs = Vec::with_capacity(jobs.len());
+        for (request, input) in jobs {
+            halo.extend_from_slice(input.halo_words());
+            tints.extend_from_slice(input.tints());
+            batch_jobs.push(BatchJob {
+                pos: input.pos,
+                request,
+                manager: input.manager,
+            });
+        }
+        // Interleaved (state, light) u32 words, exactly the rust-gpu storage
+        // layout. One halo per section replaces the old 3x3x3 section grid.
+        let sections = storage(device, "section halo batch", bytemuck::cast_slice(&halo));
+        let tints = storage(device, "block tints batch", bytemuck::cast_slice(&tints));
+
+        let layer_count = self.layer_count as usize;
+        let counter_bytes = (batch_jobs.len() * layer_count * LAYER_COUNTER_BYTES) as u64;
+        let layer_counters = buffer(
             device,
-            "mesh counts",
-            48,
+            "mesh layer counters",
+            counter_bytes,
             wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         );
         let staging = buffer(
             device,
-            "mesh count readback",
-            48,
+            "mesh counter readback",
+            counter_bytes,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
-        // All bindings are present in the explicit layout, even for the count
-        // entry point where geometry and tint buffers are unused.
-        let dummy_vertex = storage(device, "unused vertices", &[0; 16]);
-        let dummy_index = storage(device, "unused indices", &[0; 16]);
-        let params = storage(device, "unused params", &[0; 48]);
+
         let bind = self.bind(
             device,
             [
@@ -171,21 +195,22 @@ impl BlockMesher for GpuBlockMesher {
                 &tables.models,
                 &tables.faces,
                 &tints,
-                &dummy_vertex,
-                &dummy_index,
-                &counters,
-                &params,
+                &self.dummy_vertex,
+                &self.dummy_index,
+                &layer_counters,
+                &self.dummy_params,
             ],
         );
+        let job_count = batch_jobs.len() as u32;
         let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.clear_buffer(&counters, 0, None);
+        encoder.clear_buffer(&layer_counters, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.count_pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(64, 3, 1);
+            pass.dispatch_workgroups(64, layer_count as u32, job_count);
         }
-        encoder.copy_buffer_to_buffer(&counters, 0, &staging, 0, 48);
+        encoder.copy_buffer_to_buffer(&layer_counters, 0, &staging, 0, counter_bytes);
         gpu.queue.submit(Some(encoder.finish()));
         let (sender, ready) = mpsc::channel();
         staging
@@ -193,17 +218,38 @@ impl BlockMesher for GpuBlockMesher {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
-        self.pending.push(PendingMesh {
-            pos: input.pos,
-            request,
-            manager: input.manager,
+        self.pending.push(PendingBatch {
+            jobs: batch_jobs,
             tables,
             sections,
             tints,
-            counters,
+            layer_counters,
             staging,
             ready,
         });
+    }
+}
+
+impl BlockMesher for GpuBlockMesher {
+    fn pending(&self) -> usize {
+        self.pending.len() + self.queue.len().div_ceil(BATCH_SIZE)
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.queue.clear();
+    }
+
+    fn mesh_section(&mut self, _gpu: &Gpu, request: u64, input: ChunkMeshInput) {
+        self.queue.push_back((request, input));
+    }
+
+    fn flush(&mut self, gpu: &Gpu) {
+        while self.pending.len() < MAX_IN_FLIGHT && !self.queue.is_empty() {
+            let take = self.queue.len().min(BATCH_SIZE);
+            let jobs = self.queue.drain(..take).collect::<Vec<_>>();
+            self.submit_batch(gpu, jobs);
+        }
     }
 
     fn collect(&mut self, gpu: &Gpu) -> Vec<MeshedSection> {
@@ -218,84 +264,120 @@ impl BlockMesher for GpuBlockMesher {
                 Err(mpsc::TryRecvError::Disconnected) => panic!("mesh count callback dropped"),
                 Ok(result) => result.expect("failed to map mesh counts"),
             }
-            let job = self.pending.swap_remove(index);
-            let data = job
+            let batch = self.pending.swap_remove(index);
+            let jobs = batch.jobs.len();
+            let layer_count = self.layer_count as usize;
+            let data = batch
                 .staging
                 .slice(..)
                 .get_mapped_range()
-                .expect("mesh counts not mapped");
-            let mut params = [0u32; 12];
-            let mut layers = [LayerSizes::default(); 3];
-            let (mut vertex_words, mut indices) = (0u32, 0u32);
-            for layer in 0..3 {
-                let offset = (layer * 4 + shared_mesh::COUNTER_FACE) * 4;
-                let faces = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-                params[layer * 4..layer * 4 + 4].copy_from_slice(&[
-                    vertex_words,
-                    indices,
-                    faces * 4,
-                    faces * 6,
-                ]);
-                layers[layer] = LayerSizes {
-                    vertex_bytes: faces * 64,
-                    index_bytes: faces * 24,
-                };
-                vertex_words += faces * 16;
-                indices += faces * 6;
+                .expect("mesh counters not mapped");
+
+            let mut job_faces = vec![vec![0u32; layer_count]; jobs];
+            let mut job_layers = vec![[LayerSizes::default(); 3]; jobs];
+            for job in 0..jobs {
+                for layer in 0..layer_count {
+                    let offset = (job * layer_count + layer) * LAYER_COUNTER_BYTES;
+                    let counter = super::LayerCounter::from_words([
+                        u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()),
+                        u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap()),
+                        u32::from_le_bytes(data[offset + 8..offset + 12].try_into().unwrap()),
+                        u32::from_le_bytes(data[offset + 12..offset + 16].try_into().unwrap()),
+                    ]);
+                    let faces = counter.face;
+                    job_faces[job][layer] = faces;
+                    if layer < job_layers[job].len() {
+                        job_layers[job][layer] = LayerSizes {
+                            vertex_bytes: faces * 64,
+                            index_bytes: faces * 24,
+                        };
+                    }
+                }
             }
             drop(data);
-            job.staging.unmap();
+            batch.staging.unmap();
+
+            let mut vertex_words = 0u32;
+            let mut index_count = 0u32;
+            let mut params = vec![0u32; jobs * layer_count * 4];
+            for job in 0..jobs {
+                for layer in 0..layer_count {
+                    let faces = job_faces[job][layer];
+                    let param = (job * layer_count + layer) * 4;
+                    params[param..param + 4].copy_from_slice(&[
+                        vertex_words,
+                        index_count,
+                        faces * 4,
+                        faces * 6,
+                    ]);
+                    vertex_words += faces * 16;
+                    index_count += faces * 6;
+                }
+            }
+
             let vertices = buffer(
                 &gpu.device,
-                "meshed vertices",
-                vertex_words as u64 * 4,
+                "meshed vertices batch",
+                (vertex_words as u64 * 4).max(4),
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             );
-            let index_buffer = buffer(
+            let indices = buffer(
                 &gpu.device,
-                "meshed indices",
-                indices as u64 * 4,
+                "meshed indices batch",
+                (index_count as u64 * 4).max(4),
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             );
-            if indices != 0 {
-                let params = storage(
+
+            if index_count != 0 {
+                let params_buffer = storage(
                     &gpu.device,
-                    "mesh layer ranges",
+                    "mesh layer ranges batch",
                     bytemuck::cast_slice(&params),
                 );
                 let bind = self.bind(
                     &gpu.device,
                     [
-                        &job.sections,
-                        &job.tables.models,
-                        &job.tables.faces,
-                        &job.tints,
+                        &batch.sections,
+                        &batch.tables.models,
+                        &batch.tables.faces,
+                        &batch.tints,
                         &vertices,
-                        &index_buffer,
-                        &job.counters,
-                        &params,
+                        &indices,
+                        &batch.layer_counters,
+                        &params_buffer,
                     ],
                 );
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                encoder.clear_buffer(&job.counters, 0, None);
+                encoder.clear_buffer(&batch.layer_counters, 0, None);
                 {
                     let mut pass = encoder.begin_compute_pass(&Default::default());
                     pass.set_pipeline(&self.mesh_pipeline);
                     pass.set_bind_group(0, &bind, &[]);
-                    pass.dispatch_workgroups(64, 3, 1);
+                    pass.dispatch_workgroups(64, layer_count as u32, jobs as u32);
                 }
                 gpu.queue.submit(Some(encoder.finish()));
             }
-            completed.push(MeshedSection {
-                pos: job.pos,
-                request: job.request,
-                manager: job.manager,
-                layers,
-                geometry: MeshGeometry::Gpu {
-                    vertices,
-                    indices: index_buffer,
-                },
-            });
+
+            for (job_index, job) in batch.jobs.into_iter().enumerate() {
+                let layers = (0..layer_count)
+                    .map(|layer| {
+                        let param = (job_index * layer_count + layer) * 4;
+                        GpuLayerGeometry {
+                            vertices: vertices.clone(),
+                            indices: indices.clone(),
+                            vertex_offset: params[param] as u64 * 4,
+                            index_offset: params[param + 1] as u64 * 4,
+                        }
+                    })
+                    .collect();
+                completed.push(MeshedSection {
+                    pos: job.pos,
+                    request: job.request,
+                    manager: job.manager,
+                    layers: job_layers[job_index],
+                    geometry: MeshGeometry::Gpu { layers },
+                });
+            }
         }
         completed
     }

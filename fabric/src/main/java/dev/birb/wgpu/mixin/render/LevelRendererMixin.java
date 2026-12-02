@@ -121,14 +121,15 @@ public class LevelRendererMixin {
             RenderPass renderPass,
             CallbackInfo ci
     ) {
-        if (!EngineTerrain.enabled() || !wgpu$matricesValid) {
-            // Fall through to vanilla when we have no usable matrices.
+        if (!wgpu$matricesValid) {
+            // Matrices are degenerate during the load transition.
             return;
         }
 
+        // The engine draws all terrain layers here. Do not cancel the method:
+        // `ChunkSectionsToRenderMixin` skips only the vanilla terrain group,
+        // while `featureFrame.executeSolid` still draws entities and block
+        // entities into the same pass.
         EngineTerrain.renderIfEnabled();
-        // Keep entity/block-entity features in this pass; only terrain is replaced.
-        featureFrame.executeSolid(renderPass);
-        ci.cancel();
     }
 }

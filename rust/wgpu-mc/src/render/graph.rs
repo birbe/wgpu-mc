@@ -13,7 +13,6 @@ use wgpu::{
 
 use crate::WmRenderer;
 use crate::mc::Scene;
-use crate::mc::chunk::RenderLayer;
 use crate::mc::entity::InstanceVertex;
 use crate::mc::resource::ResourcePath;
 use crate::render::entity::EntityVertex;
@@ -25,6 +24,65 @@ use crate::render::shaderpack::{
 };
 use crate::render::sky::{SkyVertex, SunMoonVertex};
 use crate::texture::TextureAndView;
+
+/// Camera matrices uploaded by the host every frame. They are used to build a
+/// frustum for the in-game terrain draw, which otherwise has to submit every
+/// loaded section.
+static CAMERA_PROJECTION: parking_lot::Mutex<Option<[f32; 16]>> = parking_lot::Mutex::new(None);
+static CAMERA_VIEW: parking_lot::Mutex<Option<[f32; 16]>> = parking_lot::Mutex::new(None);
+
+/// `id` matches the host's matrix ids: 0 = projection, 2 = view.
+pub fn set_camera_matrix(id: u32, matrix: [f32; 16]) {
+    match id {
+        0 => *CAMERA_PROJECTION.lock() = Some(matrix),
+        2 => *CAMERA_VIEW.lock() = Some(matrix),
+        _ => {}
+    }
+}
+
+struct CameraPlanes {
+    /// Left, right, bottom, top, near. The far plane is omitted because
+    /// Minecraft uses an infinite projection; the scene radius bounds it.
+    planes: [[f32; 4]; 5],
+}
+
+fn camera_planes() -> Option<CameraPlanes> {
+    let projection = *CAMERA_PROJECTION.lock();
+    let view = *CAMERA_VIEW.lock();
+    let (projection, view) = (projection?, view?);
+    let mvp = glam::Mat4::from_cols_array(&projection) * glam::Mat4::from_cols_array(&view);
+    let row = |index: usize| mvp.row(index).to_array();
+    let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    let row0 = row(0);
+    let row1 = row(1);
+    let row2 = row(2);
+    let row3 = row(3);
+    Some(CameraPlanes {
+        // x in [-w, w]
+        planes: [
+            add(row3, row0),
+            sub(row3, row0),
+            // y in [-w, w]
+            add(row3, row1),
+            sub(row3, row1),
+            // WGPU clip space: z in [0, w]
+            row2,
+        ],
+    })
+}
+
+fn aabb_visible(planes: &CameraPlanes, min: [f32; 3], max: [f32; 3]) -> bool {
+    for plane in &planes.planes {
+        let x = if plane[0] >= 0.0 { max[0] } else { min[0] };
+        let y = if plane[1] >= 0.0 { max[1] } else { min[1] };
+        let z = if plane[2] >= 0.0 { max[2] } else { min[2] };
+        if plane[0] * x + plane[1] * y + plane[2] * z + plane[3] < 0.0 {
+            return false;
+        }
+    }
+    true
+}
 
 pub trait Geometry: Send + Sync {
     fn render<'graph: 'pass, 'pass>(
@@ -297,21 +355,34 @@ impl RenderGraph {
                             topology: wgpu::PrimitiveTopology::TriangleList,
                             strip_index_format: None,
                             front_face: self.front_face,
-                            cull_mode: Some(wgpu::Face::Back),
+                            cull_mode: if std::env::var_os("WGPU_MC_NO_CULL").is_some() {
+                                None
+                            } else {
+                                Some(wgpu::Face::Back)
+                            },
                             unclipped_depth: false,
                             polygon_mode: Default::default(),
                             conservative: false,
                         },
                         depth_stencil: pipeline_config.depth.as_ref().map(|_| {
+                            // Diagnostic: keep the depth attachment but make the
+                            // engine terrain ignore it, without disabling depth
+                            // for Minecraft's own pipelines.
+                            let engine_no_depth =
+                                std::env::var_os("WGPU_MC_ENGINE_NO_DEPTH").is_some();
                             wgpu::DepthStencilState {
                                 format: self.depth_format,
-                                depth_write_enabled: Some(true),
+                                depth_write_enabled: Some(!engine_no_depth),
                                 // Terrain models contain coplanar overlay faces
                                 // (e.g. grass_block_side_overlay). They must pass
                                 // the depth test after the base face writes, so
                                 // compare with or-equal. The direction comes from
                                 // the target pass (reversed-Z in Minecraft).
-                                depth_compare: Some(self.depth_compare),
+                                depth_compare: Some(if engine_no_depth {
+                                    wgpu::CompareFunction::Always
+                                } else {
+                                    self.depth_compare
+                                }),
                                 stencil: wgpu::StencilState::default(),
                                 bias: Default::default(),
                             }
@@ -484,6 +555,14 @@ impl RenderGraph {
             return;
         };
 
+        // Minecraft may leave a scissor/viewport set for the section list it
+        // was about to draw. The engine owns the full terrain pass, so reset
+        // both to the whole attachment before drawing any section.
+        let width = scene.depth_texture.width();
+        let height = scene.depth_texture.height();
+        pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, width, height);
+
         pass.set_pipeline(&bound_pipeline.pipeline);
 
         for (index, bind_group) in &bound_pipeline.bind_groups {
@@ -508,41 +587,72 @@ impl RenderGraph {
 
         let mut drawn_sections = 0usize;
         let mut drawn_indices = 0u64;
+        let mut layer_indices = [0u64; 3];
+        let planes = camera_planes();
+        // Resolve the section-position immediate once. Building a HashMap and
+        // a fresh Vec per section showed up as allocation churn at ~10k draws
+        // per frame.
+        let section_offset = pipeline_config
+            .immediates
+            .iter()
+            .find_map(|(offset, resource)| {
+                (resource == "@pc_section_position").then_some(*offset as u32)
+            });
 
         for (pos, section) in sections.iter() {
+            if section.layers.iter().all(Option::is_none) {
+                continue;
+            }
             let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
             if rel_pos.x.abs() > radius || rel_pos.z.abs() > radius {
                 continue;
             }
+            if let Some(planes) = &planes {
+                let min = [
+                    rel_pos.x as f32 * 16.0,
+                    rel_pos.y as f32 * 16.0,
+                    rel_pos.z as f32 * 16.0,
+                ];
+                let max = [min[0] + 16.0, min[1] + 16.0, min[2] + 16.0];
+                if !aabb_visible(planes, min, max) {
+                    continue;
+                }
+            }
 
-            if let Some(layer) = &section.layers[RenderLayer::Solid as usize] {
-                let mut pc: HashMap<String, (Vec<u8>, ShaderStages)> = HashMap::new();
-                pc.insert(
-                    "@pc_section_position".to_string(),
-                    (
-                        bytemuck::cast_slice(&rel_pos.to_array()).to_vec(),
-                        ShaderStages::VERTEX,
-                    ),
-                );
-                set_push_constants(pipeline_config, pass, Some(pc));
+            if let Some(offset) = section_offset {
+                pass.set_immediates(offset, bytemuck::cast_slice(&rel_pos.to_array()));
+            }
+            let mut drew = false;
+            for (layer_index, layer) in section.layers.iter().enumerate() {
+                if let Some(layer) = layer {
+                    let indices = (layer.index_range.end - layer.index_range.start) as u64;
+                    drawn_indices += indices;
+                    layer_indices[layer_index] += indices;
+                    pass.draw_indexed(
+                        layer.index_range.clone(),
+                        0,
+                        layer.vertex_range.start..layer.vertex_range.start + 1,
+                    );
+                    drew = true;
+                }
+            }
+            if drew {
                 drawn_sections += 1;
-                drawn_indices +=
-                    (layer.index_range.end - layer.index_range.start) as u64;
-                pass.draw_indexed(
-                    layer.index_range.clone(),
-                    0,
-                    layer.vertex_range.start..layer.vertex_range.start + 1,
-                );
             }
         }
 
         static TERRAIN_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let frame = TERRAIN_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if frame % 60 == 0 {
+        if frame % 300 == 0 {
             log::info!(
-                "engine terrain frame {frame}: sections={} width={} drawn={drawn_sections} indices={drawn_indices} cam={camera_pos:?}",
+                "engine terrain frame {frame}: sections={} width={} drawn={drawn_sections} indices={drawn_indices} solid={} cutout={} transparent={} buffer={:.1}/{:.1} MiB cam={camera_pos:?}",
                 sections.iter().count(),
                 sections.width(),
+                layer_indices[0],
+                layer_indices[1],
+                layer_indices[2],
+                sections.allocated_words() as f64 * 4.0 / (1024.0 * 1024.0),
+                sections.capacity_words() as f64 * 4.0 / (1024.0 * 1024.0),
             );
         }
     }
@@ -680,17 +790,16 @@ impl RenderGraph {
                         if !bounds.coherent_test_against_frustum(frustum, 0).0 {
                             continue;
                         }
-                        if let Some(layer) = &section.layers[RenderLayer::Solid as usize] {
-                            let mut pc: HashMap<String, (Vec<u8>, ShaderStages)> = HashMap::new();
-                            //println!("draw {pos}");
-                            pc.insert(
-                                "@pc_section_position".to_string(),
-                                (
-                                    bytemuck::cast_slice(&rel_pos.to_array()).to_vec(),
-                                    ShaderStages::VERTEX,
-                                ),
-                            );
-                            set_push_constants(pipeline_config, &mut render_pass, Some(pc));
+                        let mut pc: HashMap<String, (Vec<u8>, ShaderStages)> = HashMap::new();
+                        pc.insert(
+                            "@pc_section_position".to_string(),
+                            (
+                                bytemuck::cast_slice(&rel_pos.to_array()).to_vec(),
+                                ShaderStages::VERTEX,
+                            ),
+                        );
+                        set_push_constants(pipeline_config, &mut render_pass, Some(pc));
+                        for layer in section.layers.iter().flatten() {
                             render_pass.draw_indexed(
                                 layer.index_range.clone(),
                                 0,

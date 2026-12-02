@@ -6,8 +6,7 @@ members = [
     "wgpu-mc",
     "wgpu-mc-jni",
     "wgpu-mc-demo",
-    "mesher-gpu",
-    "shared-mesh"
+    "mesher-gpu"
 ]
 
 [workspace.package]

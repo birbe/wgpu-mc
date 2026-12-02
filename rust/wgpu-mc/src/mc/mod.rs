@@ -261,10 +261,19 @@ impl Scene {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
-        // Sections within a 16-chunk view distance can exceed 100 MB once
-        // meshes are dense; `SectionStorage::trim` frees far sections and this
-        // headroom covers the transient overlap while moving.
-        let buffer_size = 512_000_000u64;
+        // A 32-chunk view distance already uses ~460 MiB of dense terrain on
+        // the test world. Keep a full gigabyte when the adapter allows it so a
+        // burst of section updates cannot exhaust the shared mesh buffer.
+        let limits = wm.gpu.device.limits();
+        let buffer_size = 1_000_000_000u64
+            .min(limits.max_buffer_size as u64)
+            .min(limits.max_storage_buffer_binding_size as u64);
+        log::info!(
+            "scene section buffer: {:.1} MiB (device max buffer {:.1} MiB, max binding {:.1} MiB)",
+            buffer_size as f64 / (1024.0 * 1024.0),
+            limits.max_buffer_size as f64 / (1024.0 * 1024.0),
+            limits.max_storage_buffer_binding_size as f64 / (1024.0 * 1024.0),
+        );
         Self {
             section_storage: SectionStorage::new((buffer_size / 4) as u32),
             camera_section_pos: ivec2(0, 0),
@@ -272,6 +281,7 @@ impl Scene {
                 wm,
                 buffer_size,
                 wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::VERTEX
                     | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDEX,

@@ -3,7 +3,7 @@
 `WmRenderer::mesher` owns a `Mesher` facade with a replaceable `BlockMesher`
 backend. The default backend is `GpuBlockMesher`. The old CPU traversal in
 `mc/chunk.rs` has been removed; both the GPU kernel and a future CPU backend can
-use the generic `shared_mesh::mesh_block` / `mesh_block_tinted` algorithm.
+use the generic `mesh_block` / `mesh_block_tinted` algorithm in `mesher.rs`.
 
 ## Resource registration
 
@@ -31,12 +31,22 @@ have been resolved.
    section, its one-block halo, light and per-block/per-tint colours. The provider
    can then be dropped, including releasing JNI critical array regions.
 2. Each frame, `submit_chunk_updates` coalesces queued updates by position and
-   starts up to eight in-flight GPU jobs. A count pass determines exact output
-   sizes for solid, cutout and transparent layers. Only 48 bytes of counts per
-   job are mapped asynchronously.
+   starts up to eight in-flight GPU batches of sixteen sections. The GPU consumes
+   the compact 18x18x18 interleaved `(state, light)` halo (46 KiB per section)
+   rather than a 3x3x3 grid of full `SectionInput`s. A count pass determines exact
+   output sizes for solid, cutout and transparent layers. Only 48 bytes of counts
+   per job are mapped asynchronously.
 3. A later frame allocates exact device output buffers and dispatches emission.
    Vertices and indices are copied directly into the scene's existing allocator
-   ranges. There is no vertex/index readback in the rendering path.
+   ranges, using one command encoder for all sections installed that frame. There
+   is no vertex/index readback in the rendering path.
+
+`SectionStorage` keeps sections eight chunks beyond the visible radius before
+freeing their ranges. Minecraft does not recompile a section merely because it
+re-enters the renderer's draw range, so trimming at the render radius made chunks
+disappear until the player left the area entirely. A completed resource reload
+also marks the loaded world dirty once, because it publishes a new block-manager
+generation that old section captures cannot use.
 
 Newer updates supersede older results at the same position. Resource changes
 invalidate old jobs. Clearing the world calls `Mesher::clear`; generation tags
@@ -58,27 +68,24 @@ stay shared. A CPU implementation can consume `ChunkMeshInput::sections`,
 The Rust workspace and CI use rust-gpu 0.11's required
 `nightly-2026-08-15`, including `rust-src`, `rustc-dev` and `llvm-tools`.
 The engine build script compiles `rust/mesher-gpu` and embeds the resulting
-SPIR-V. Naga translates it to WGSL for portability, including Metal. The harness
-remains a separate workspace and references the moved crates in `rust/`.
+SPIR-V. Naga translates it to WGSL for portability, including Metal. The legacy
+`gpu-meshing` harness is a separate workspace and is not part of this build.
 
 From `rust/`:
 
 ```sh
 cargo check --workspace
-cargo test -p shared-mesh
-cargo test -p wgpu-mc mesher::tests -- --nocapture
 ```
 
-Tests validate SPIR-V-to-WGSL translation, dense tables beyond the harness caps,
-key-zero handling, halo samples, layer output, per-block tinting and empty
-updates. The device comparison runs when an adapter is available and reports
-when it cannot run. It compares indexed triangles against the shared CPU
-algorithm, accounting for nondeterministic GPU allocation order.
+`wgpu-mc/src/mesher.rs` now owns both the packed data model/algorithm and the
+renderer facade. `mesher-gpu` includes that same file as its `shared_mesh`
+module, with `mesher_shared_only` removing the renderer-only half during the
+SPIR-V build.
 
 The inherited packed face representation still quantizes positions to 1/16 of
 a block and clamps positions to the block bounds; it has 12-bit sprite layers,
 rectangular UVs and seven tint indices. This integration does not expand that
-format. Cross-section culling and corner lighting use whatever halo data the
-provider supplies; the current simple JNI payload still supplies only one
-section and a default biome colour. The existing render graph's choice of
-render layers is unchanged.
+format. Cross-section culling and corner lighting use the JNI payload's real
+18x18x18 halo, including neighbour light and per-block biome tint colours. The
+existing render graph's choice of render layers is unchanged; cutout and
+translucent pipelines and translucency sorting remain future work.

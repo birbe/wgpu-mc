@@ -45,7 +45,10 @@ fn preferred_surface_format(caps: &SurfaceCapabilities) -> wgpu::TextureFormat {
     format
 }
 
-fn preferred_present_mode(caps: &SurfaceCapabilities, requested: wgpu::PresentMode) -> wgpu::PresentMode {
+fn preferred_present_mode(
+    caps: &SurfaceCapabilities,
+    requested: wgpu::PresentMode,
+) -> wgpu::PresentMode {
     if caps.present_modes.contains(&requested) {
         requested
     } else {
@@ -66,10 +69,9 @@ pub unsafe extern "C" fn configure_surface(
     let caps = surface.get_capabilities(&wm.gpu.adapter);
 
     let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-    if (std::env::var_os("WGPU_MC_DUMP_SURFACE").is_some()
-        || std::env::var_os("WGPU_MC_DUMP_SURFACE_EVERY").is_some())
-        && caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
-    {
+    // Always allow frame dumps (F8, the capture sequence, or debugging); the
+    // surface is only a handful of MB and COPY_SRC has no runtime cost.
+    if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
         usage |= wgpu::TextureUsages::COPY_SRC;
     }
 
@@ -81,10 +83,7 @@ pub unsafe extern "C" fn configure_surface(
         _ => wgpu::PresentMode::Fifo,
     };
 
-    let alpha_mode = if caps
-        .alpha_modes
-        .contains(&wgpu::CompositeAlphaMode::Opaque)
-    {
+    let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
         wgpu::CompositeAlphaMode::Opaque
     } else {
         caps.alpha_modes
@@ -117,6 +116,11 @@ pub unsafe extern "C" fn drop_surface(wm: &WmRenderer) {
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
 pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
     let _ = env_logger::builder().parse_default_env().try_init();
+    {
+        static CREATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = CREATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        log::warn!("create_device call #{count}");
+    }
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -314,19 +318,49 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn create_scene(wm: &WmRenderer, width: u32, height: u32) -> *mut std::ffi::c_void {
-    Box::into_raw(Box::new(wgpu_mc::mc::Scene::new(
+    let scene = Box::into_raw(Box::new(wgpu_mc::mc::Scene::new(
         wm,
         Extent3d {
             width: width.max(1),
             height: height.max(1),
             depth_or_array_layers: 1,
         },
-    ))) as *mut std::ffi::c_void
+    ))) as *mut std::ffi::c_void;
+    SCENE_PTR.store(
+        scene as *mut wgpu_mc::mc::Scene,
+        std::sync::atomic::Ordering::Release,
+    );
+    scene
+}
+
+/// The single scene owned by the host. Meshing is pumped from `present_surface`
+/// so chunks are captured and meshed even while Minecraft's own terrain path is
+/// active; otherwise switching to the engine would only show chunks compiled
+/// after the switch.
+static SCENE_PTR: std::sync::atomic::AtomicPtr<wgpu_mc::mc::Scene> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn pump_mesher(wm: &WmRenderer) {
+    let scene = SCENE_PTR.load(std::sync::atomic::Ordering::Acquire);
+    if scene.is_null() {
+        return;
+    }
+    // Safety: the host keeps the scene alive for the lifetime of the renderer.
+    let scene = unsafe { &mut *scene };
+    wm.submit_chunk_updates(scene);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn drop_scene(scene: *mut std::ffi::c_void) {
     if !scene.is_null() {
+        SCENE_PTR
+            .compare_exchange(
+                scene as *mut wgpu_mc::mc::Scene,
+                std::ptr::null_mut(),
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok();
         drop(unsafe { Box::from_raw(scene as *mut wgpu_mc::mc::Scene) });
     }
 }
@@ -489,6 +523,13 @@ pub extern "C" fn clear_color_texture(
     });
 
     let col = col.min(u32::MAX - 1);
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+            log::info!("clear color value: {col:#010x}");
+        }
+    }
     let col = if std::env::var_os("WGPU_MC_TEST_CLEAR").is_some() {
         0xFFFF00FF // magenta, to prove clears reach the attachment
     } else {
@@ -777,29 +818,68 @@ pub extern "C" fn acquire_next_texture(wm: &WmRenderer) -> *mut SurfaceTexture {
 static FRAME_DUMP_REQUEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Destination for the pending frame dump. When set, the next presented frame
+/// is written there (instead of the fixed debug path) and no textures are
+/// dumped. Used by the automated screenshot sequence.
+static FRAME_DUMP_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+/// Minecraft renders its lightmap into this 16x16 texture every frame. The
+/// engine terrain shader samples it directly so light colours, sky darkening,
+/// ambient light and the brightness option match the vanilla path.
+static LIGHTMAP_TEXTURE: Mutex<Option<wgpu::Texture>> = Mutex::new(None);
+
+/// The live Minecraft lightmap, if it has been created yet.
+pub fn lightmap_texture() -> Option<wgpu::Texture> {
+    LIGHTMAP_TEXTURE.lock().clone()
+}
+
 /// Debug hotkey (F7): dump the presented frame and every live texture.
 #[unsafe(no_mangle)]
 pub extern "C" fn request_frame_dump() {
     FRAME_DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Dump the next presented frame to `path` as a PPM (no texture dump).
+///
+/// Called from the Fabric capture sequence so a single run can save the
+/// Minecraft-rendered frame and the wgpu-mc-rendered frame for comparison.
+#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
+pub fn requestFrameDumpTo(mut env: JNIEnv, _class: JClass, path: jni::objects::JString) {
+    let Ok(path) = env.get_string(&path) else {
+        return;
+    };
+    let path: String = path.into();
+    if path.is_empty() {
+        return;
+    }
+    *FRAME_DUMP_PATH.lock() = Some(path);
+    FRAME_DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn present_surface(wm: &WmRenderer, surface_texture: Box<SurfaceTexture>) {
+    pump_mesher(wm);
     {
         use std::sync::atomic::{AtomicU32, Ordering};
         static PRESENTS: AtomicU32 = AtomicU32::new(0);
         let present = PRESENTS.fetch_add(1, Ordering::Relaxed);
-        if std::env::var_os("WGPU_MC_DUMP_TEXES_AT").is_some()
-            && present % 150 == 100
-        {
+        if std::env::var_os("WGPU_MC_DUMP_TEXES_AT").is_some() && present % 150 == 100 {
             log::info!("dumping all textures at present {present}");
             dump_all_textures(wm, "/tmp/wgpu_mc_tex");
         }
     }
     if FRAME_DUMP_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        dump_surface_texture_to(wm, &surface_texture, "/tmp/wgpu_mc_surface.ppm");
-        dump_all_textures(wm, "/tmp/wgpu_mc_tex");
-        log::info!("frame dump written to /tmp/wgpu_mc_surface.ppm and /tmp/wgpu_mc_tex/");
+        match FRAME_DUMP_PATH.lock().take() {
+            Some(path) => {
+                dump_surface_texture_to(wm, &surface_texture, &path);
+                log::info!("frame dump written to {path}");
+            }
+            None => {
+                dump_surface_texture_to(wm, &surface_texture, "/tmp/wgpu_mc_surface.ppm");
+                dump_all_textures(wm, "/tmp/wgpu_mc_tex");
+                log::info!("frame dump written to /tmp/wgpu_mc_surface.ppm and /tmp/wgpu_mc_tex/");
+            }
+        }
     }
     dump_surface_texture(wm, &surface_texture);
     wm.gpu.queue.present(*surface_texture);
@@ -893,7 +973,8 @@ fn dump_surface_texture_to(wm: &WmRenderer, surface_texture: &SurfaceTexture, pa
     let mut out = Vec::with_capacity((width * height * 3) as usize + 32);
     out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
     for y in 0..height {
-        let row = &view[(y * padded_row_bytes) as usize..(y * padded_row_bytes + row_bytes) as usize];
+        let row =
+            &view[(y * padded_row_bytes) as usize..(y * padded_row_bytes + row_bytes) as usize];
         for x in 0..width {
             let i = (x * bpp) as usize;
             let (r, g, b) = if bgra {
@@ -932,7 +1013,10 @@ pub extern "C" fn copy_buffer_to_texture(
     if std::env::var_os("WGPU_MC_TEX_LOG").is_some() && destination.width() >= 256 {
         log::info!(
             "copy_buffer_to_texture {:?} {}x{} src {source_x},{source_y} {source_width}x{source_height} -> {destination_x},{destination_y} {copy_width}x{copy_height} mip={mip_level} layer={layer} buffer_start={buffer_start} buffer_size={}",
-            destination.format(), destination.width(), destination.height(), buffer.size()
+            destination.format(),
+            destination.width(),
+            destination.height(),
+            buffer.size()
         );
     }
     let buffer_size = buffer.size();
@@ -1062,7 +1146,9 @@ pub extern "C" fn write_to_texture(
     if std::env::var_os("WGPU_MC_TEX_LOG").is_some() && destination.width() >= 256 {
         log::info!(
             "write_to_texture {:?} {}x{} mip={mip_level} layer={depth_or_array_layers} at {dest_x},{dest_y} {width}x{height} bytes={source_size}",
-            destination.format(), destination.width(), destination.height()
+            destination.format(),
+            destination.width(),
+            destination.height()
         );
     }
     let texel_size = destination.format().block_copy_size(None).unwrap();
@@ -1108,8 +1194,7 @@ pub extern "C" fn write_to_texture(
             break;
         }
         let dst_start = (row * padded_row_bytes) as usize;
-        staged[dst_start..dst_start + row_bytes as usize]
-            .copy_from_slice(&src[src_start..src_end]);
+        staged[dst_start..dst_start + row_bytes as usize].copy_from_slice(&src[src_start..src_end]);
     }
     let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("wgpu-mc texture staging"),
@@ -1157,6 +1242,16 @@ pub extern "C" fn submit_command_encoder(wm: &WmRenderer, encoder: Box<wgpu::Com
     wm.gpu.queue.submit([encoder.finish()]);
 }
 
+static GPU_CAPTURE_REQUEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Start a Metal GPU trace on the next presented frame (if `WGPU_MC_CAPTURE` is
+/// set). Used by the capture sequence so the trace contains the engine frame.
+#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
+pub fn requestGpuCapture() {
+    GPU_CAPTURE_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Debug helper: capture a Metal GPU trace with Xcode's capture manager.
 ///
 /// Set `WGPU_MC_CAPTURE=/path/frame.gputrace` (and optionally
@@ -1166,10 +1261,11 @@ pub extern "C" fn submit_command_encoder(wm: &WmRenderer, encoder: Box<wgpu::Com
 fn capture_step(device: &wgpu::Device, frame: u32) {
     use objc2_foundation::{NSString, NSURL};
     use objc2_metal::{
-        MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager, MTLCreateSystemDefaultDevice,
+        MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager,
+        MTLCreateSystemDefaultDevice,
     };
-    use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     static STATE: AtomicI32 = AtomicI32::new(-2);
 
@@ -1180,7 +1276,8 @@ fn capture_step(device: &wgpu::Device, frame: u32) {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    if frame < delay {
+    let requested = GPU_CAPTURE_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if !requested && frame < delay {
         return;
     }
     let frames: i32 = std::env::var("WGPU_MC_CAPTURE_FRAMES")
@@ -1297,10 +1394,7 @@ fn dump_all_textures(wm: &WmRenderer, dir: &str) {
         {
             continue;
         }
-        if !texture
-            .usage()
-            .contains(wgpu::TextureUsages::COPY_SRC)
-        {
+        if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             continue;
         }
         let bpp = format.block_copy_size(None).unwrap_or(4);
@@ -1352,7 +1446,8 @@ fn dump_all_textures(wm: &WmRenderer, dir: &str) {
         let mut out = Vec::with_capacity((width * height * 3) as usize + 32);
         out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
         for y in 0..height {
-            let row = &view[(y * padded_row_bytes) as usize..(y * padded_row_bytes + row_bytes) as usize];
+            let row =
+                &view[(y * padded_row_bytes) as usize..(y * padded_row_bytes + row_bytes) as usize];
             for x in 0..width {
                 let i = (x * bpp) as usize;
                 let (r, g, b) = if bgra {
@@ -1365,7 +1460,13 @@ fn dump_all_textures(wm: &WmRenderer, dir: &str) {
         }
         let safe: String = label
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let path = format!("{dir}/tex-{index:03}-{safe}-{width}x{height}.ppm");
         if std::fs::write(&path, out).is_ok() {
@@ -1657,7 +1758,9 @@ pub extern "C" fn create_texture(
         }
     }
     if std::env::var_os("WGPU_MC_TEX_LOG").is_some() {
-        log::info!("create_texture {name} {format:?} {width}x{height} layers={depth_or_layers} mips={mips} usage={usage}");
+        log::info!(
+            "create_texture {name} {format:?} {width}x{height} layers={depth_or_layers} mips={mips} usage={usage}"
+        );
     }
     let texture = wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some(name),
@@ -1677,6 +1780,24 @@ pub extern "C" fn create_texture(
     if let Some(entry) = texture_registry().lock().last_mut() {
         if entry.3.is_none() {
             entry.3 = Some(texture.clone());
+        }
+    }
+
+    if name == "Lightmap" {
+        *LIGHTMAP_TEXTURE.lock() = Some(texture.clone());
+        log::info!("captured Minecraft lightmap texture ({format:?} {width}x{height})");
+        // The graph is usually built during the startup resource reload, before
+        // the world (and thus the lightmap) exists. Rebuild it now so the
+        // terrain shader binds the real lightmap instead of the white fallback.
+        if crate::RENDER_GRAPH.get().is_some() {
+            crate::application::load_shaders(
+                wm,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::CompareFunction::GreaterEqual,
+                wgpu::FrontFace::Cw,
+            );
+            log::info!("engine graph rebuilt with the Minecraft lightmap");
         }
     }
 
@@ -1728,6 +1849,155 @@ pub extern "C" fn render_engine_into_pass(
     }
 }
 
+/// Read back the installed section meshes and log each one's world-space
+/// bounding box. This checks the GPU mesher, the batch copy and the scene
+/// allocator independently of the render path.
+#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
+pub fn debugDumpScene(_env: JNIEnv, _class: JClass, scene: jlong) {
+    if scene == 0 {
+        return;
+    }
+    let Some(wm) = RENDERER.get() else {
+        return;
+    };
+    let scene = unsafe { &*(scene as *const wgpu_mc::mc::Scene) };
+    let device = &wm.gpu.device;
+    log::info!(
+        "mesh dump: {} sections, size {} bytes",
+        scene.section_storage.iter().count(),
+        scene.chunk_buffer.buffer.size()
+    );
+    for (pos, section) in scene.section_storage.iter() {
+        for (layer_index, layer) in section.layers.iter().enumerate() {
+            let Some(layer) = layer else {
+                continue;
+            };
+            let words = (layer.vertex_range.end - layer.vertex_range.start) as u64;
+            if words == 0 {
+                continue;
+            }
+            let bytes = words * 4;
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh dump staging"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(
+                &scene.chunk_buffer.buffer,
+                layer.vertex_range.start as u64 * 4,
+                &staging,
+                0,
+                bytes,
+            );
+            wm.gpu.queue.submit(Some(encoder.finish()));
+            let slice = staging.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if receiver.recv().ok().and_then(Result::ok).is_none() {
+                continue;
+            }
+            let Ok(data) = slice.get_mapped_range() else {
+                continue;
+            };
+            let mut min = [i32::MAX; 3];
+            let mut max = [i32::MIN; 3];
+            let mut zero = 0usize;
+            let mut first = [0i32; 3];
+            let mut vertices = 0usize;
+            for chunk in data.chunks_exact(16) {
+                let w0 = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+                let mut x = (w0 & 0xff) as i32;
+                let mut y = ((w0 >> 8) & 0xff) as i32;
+                let mut z = ((w0 >> 16) & 0xff) as i32;
+                let flags = (w0 >> 24) & 0x7;
+                if flags & 1 != 0 {
+                    x = 256;
+                }
+                if flags & 2 != 0 {
+                    y = 256;
+                }
+                if flags & 4 != 0 {
+                    z = 256;
+                }
+                if vertices == 0 {
+                    first = [x, y, z];
+                }
+                vertices += 1;
+                if x == 0 && y == 0 && z == 0 {
+                    zero += 1;
+                }
+                min[0] = min[0].min(x);
+                min[1] = min[1].min(y);
+                min[2] = min[2].min(z);
+                max[0] = max[0].max(x);
+                max[1] = max[1].max(y);
+                max[2] = max[2].max(z);
+            }
+            drop(data);
+            staging.unmap();
+            // Validate the index buffer too: indices must be layer-local and
+            // below the section's vertex count.
+            let index_count = (layer.index_range.end - layer.index_range.start) as u64;
+            let mut index_max = 0u32;
+            let mut index_min = u32::MAX;
+            let mut first_indices = [0u32; 6];
+            if index_count != 0 {
+                let bytes = index_count * 4;
+                let stash = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mesh dump indices"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(
+                    &scene.chunk_buffer.buffer,
+                    layer.index_range.start as u64 * 4,
+                    &stash,
+                    0,
+                    bytes,
+                );
+                wm.gpu.queue.submit(Some(encoder.finish()));
+                let slice = stash.slice(..);
+                let (sender, receiver) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = sender.send(result);
+                });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                if receiver.recv().ok().and_then(Result::ok).is_some() {
+                    if let Ok(data) = slice.get_mapped_range() {
+                        for (i, chunk) in data.chunks_exact(4).enumerate() {
+                            let value = u32::from_le_bytes(chunk.try_into().unwrap());
+                            if i < first_indices.len() {
+                                first_indices[i] = value;
+                            }
+                            index_min = index_min.min(value);
+                            index_max = index_max.max(value);
+                        }
+                    }
+                    stash.unmap();
+                }
+            }
+            let vert_limit = vertices as u32;
+            log::info!(
+                "mesh {pos:?} layer {layer_index}: verts={vertices} zero={zero} indices={index_count} imin={index_min} imax={index_max} invalid={} firstI={first_indices:?} local16={min:?}..{max:?} first={first:?} world=({:.2},{:.2},{:.2})..({:.2},{:.2},{:.2})",
+                index_max >= vert_limit && index_count != 0,
+                pos.x as f32 * 16.0 + min[0] as f32 / 16.0,
+                pos.y as f32 * 16.0 + min[1] as f32 / 16.0,
+                pos.z as f32 * 16.0 + min[2] as f32 / 16.0,
+                pos.x as f32 * 16.0 + max[0] as f32 / 16.0,
+                pos.y as f32 * 16.0 + max[1] as f32 / 16.0,
+                pos.z as f32 * 16.0 + max[2] as f32 / 16.0,
+            );
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn set_scene_camera_pos(scene: *mut std::ffi::c_void, x: i32, z: i32) {
     if scene.is_null() {
@@ -1749,14 +2019,15 @@ pub extern "C" fn reload_scene_storage(scene: *mut std::ffi::c_void, width: i32)
         return;
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    // A view-distance change must not drop already-meshed sections or the
+    // pending mesher queue: Minecraft will not recompile chunks that are still
+    // loaded, so clearing them makes sections disappear permanently until the
+    // player moves. `trim` (driven by the camera position each frame) frees
+    // the ranges that leave the new view distance instead.
     log::info!(
-        "reload_scene_storage: width {width}, dropping {} sections",
+        "reload_scene_storage: width {width}, keeping {} sections",
         scene.section_storage.iter().count()
     );
-    if let Some(wm) = RENDERER.get() {
-        wm.mesher.clear(wm);
-    }
-    scene.section_storage.clear();
     scene.section_storage.set_width(width);
 }
 

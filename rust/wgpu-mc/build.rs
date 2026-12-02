@@ -11,7 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shader_dir.display());
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("../shared-mesh/src").display()
+        manifest_dir.join("src/mesher.rs").display()
     );
     let mut builder = spirv_builder::SpirvBuilder::new(shader_dir, "spirv-unknown-spv1.5");
     builder.build_script.defaults = true;

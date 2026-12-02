@@ -20,6 +20,8 @@ pipelines:
         2: "@mat4_perspective"
         3: "@texture_block_array"
         4: "@sampler"
+        5: "@texture_lightmap"
+        6: "@lightmap_sampler"
       1: "@bg_ssbo_chunks"
     immediates:
       0: "@pc_section_position"

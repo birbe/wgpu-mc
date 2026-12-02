@@ -7,6 +7,7 @@
     "core.MixinUseWgpuBackendNotGl",
     "core.FrontendGpuDeviceMixin",
     "render.LevelRendererMixin",
+    "render.ChunkSectionsToRenderMixin",
     "shader.GlslCompilerMixin",
     "world.SectionCompilerMixin"
   ],

@@ -21,6 +21,8 @@ struct ChunkOffset {
 
 @group(0) @binding(3) var t_texture: texture_2d_array<f32>;
 @group(0) @binding(4) var t_sampler: sampler;
+@group(0) @binding(5) var t_lightmap: texture_2d<f32>;
+@group(0) @binding(6) var t_lightmap_sampler: sampler;
 
 @group(1) @binding(0) var<storage> chunk_data: array<u32>;
 
@@ -45,7 +47,8 @@ struct VertexResult {
     @location(16) light_uv: vec2<f32>,
     @interpolate(flat) @location(17) int: u32,
     @interpolate(flat) @location(18) sprite_layer: i32,
-    @location(19) color: vec4<f32>
+    @location(19) color: vec4<f32>,
+    @interpolate(flat) @location(20) shade: f32
 };
 
 var<immediate> section_pos: vec3i;
@@ -116,6 +119,18 @@ fn vert(
     var z: f32 = f32((v1 >> 16u) & 0xffu) * 0.0625;
 
     var flags: u32 = v1 >> 24u;
+    // Face normal code packed at bits 3..5 of the top byte: 1/2 = +/-X,
+    // 3/4 = +/-Y, 5/6 = +/-Z. Match vanilla's directional shading.
+    var normal_code: u32 = (v1 >> 27u) & 7u;
+    var shade: f32 = 1.0;
+    if (normal_code == 4u) {
+        shade = 0.5;
+    } else if (normal_code == 1u || normal_code == 2u) {
+        shade = 0.6;
+    } else if (normal_code == 5u || normal_code == 6u) {
+        shade = 0.8;
+    }
+    vr.shade = shade;
     var r: u32 = v4 & 0xff;
     var g: u32 = (v4 >> 8u) & 0xff;
     var b: u32 = (v4 >> 16u) & 0xff;
@@ -152,7 +167,9 @@ fn vert(
     vr.ao = ao;
 
     var light_coords = vec2<u32>(light_byte & 15u, (light_byte >> 4u) & 15u);
-    vr.light_coords = 0.066666666666666 * vec2(f32(light_coords.x), f32(light_coords.y));
+    // Minecraft's `sample_lightmap` samples texel centres: ((level + 0.5) / 16).
+    // x = block light, y = sky light.
+    vr.light_coords = (vec2<f32>(f32(light_coords.x), f32(light_coords.y)) + vec2<f32>(0.5, 0.5)) * 0.0625;
 
     vr.blend = 0.0;
 
@@ -171,11 +188,13 @@ fn frag(
 
     var lc = mix(mix(in.lc3, in.lc4, in.light_uv.x), mix(in.lc2, in.lc1, in.light_uv.x), in.light_uv.y);
     var ao = 0.6 + 0.4 * mix(mix(in.ao3, in.ao4, in.light_uv.x), mix(in.ao2, in.ao1, in.light_uv.x), in.light_uv.y);
-//    var ao = mix(mix(0.0, 0.0, in.light_uv.x), mix(0.0, 1.0, in.light_uv.x), in.light_uv.y);
 
-    var light = max(lc.x, lc.y) * 0.7 + 0.3;
+    // Sample Minecraft's own lightmap with the interpolated block/sky coords.
+    // This carries the time-of-day sky colour, ambient light, night vision,
+    // darkness and the brightness slider.
+    let lightmap = textureSample(t_lightmap, t_lightmap_sampler, in.light_coords).rgb;
 
-    let col = in.color * vec4(light, light, light, 1.0) * vec4(ao, ao, ao, 1.0) * textureSample(t_texture, t_sampler, in.tex_coords, in.sprite_layer);
+    let col = in.color * vec4<f32>(lightmap, 1.0) * vec4(in.shade, in.shade, in.shade, 1.0) * vec4(ao, ao, ao, 1.0) * textureSample(t_texture, t_sampler, in.tex_coords, in.sprite_layer);
 
 //    let light = textureSample(lightmap_texture, lightmap_sampler, vec2(max(in.light_coords.x, in.light_coords.y), 0.0));
 

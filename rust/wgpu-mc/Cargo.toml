@@ -9,7 +9,6 @@ default = []
 tracing = []
 
 [dependencies]
-shared-mesh = { path = "../shared-mesh" }
 naga = { version = "30.0.2", features = ["spv-in", "wgsl-out"] }
 # if you upgrade this, also change WmRenderer::get_backend_description in wgpu-mc/src/lib.rs
 wgpu = { version = "30.0.2", features = ["glsl", "wgsl", "naga-ir", "spirv"] }

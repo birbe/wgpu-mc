@@ -1,5 +1,0 @@
-[toolchain]
-# rust-gpu v0.11.0 pins this exact nightly. It is already installed locally with
-# the rust-src, rustc-dev and llvm-tools components.
-channel = "nightly-2026-08-15"
-components = ["rust-src", "rustc-dev", "llvm-tools"]

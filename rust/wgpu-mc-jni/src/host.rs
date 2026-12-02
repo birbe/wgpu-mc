@@ -32,6 +32,9 @@ pub fn setMatrix(mut env: JNIEnv, _class: JClass, id: jint, float_array: JFloatA
         *value = elements[index];
     }
 
+    // Keep a CPU copy for the terrain frustum even if the graph is not ready.
+    wgpu_mc::render::graph::set_camera_matrix(id as u32, matrix);
+
     let (Some(graph), Some(wm)) = (RENDER_GRAPH.get(), RENDERER.get()) else {
         return;
     };

@@ -56,6 +56,15 @@ public class WgpuNative {
 
     public static native void bakeSectionSimple(int x, int y, int z, byte[] payload);
 
+    /** Dump the next presented frame to {@code path} as a PPM. */
+    public static native void requestFrameDumpTo(String path);
+
+    /** Log the installed section meshes and their world bounding boxes. */
+    public static native void debugDumpScene(long scene);
+
+    /** Start a Metal GPU trace on the next presented frame (WGPU_MC_CAPTURE). */
+    public static native void requestGpuCapture();
+
     public static native void setMatrix(int id, float[] matrix);
 
 

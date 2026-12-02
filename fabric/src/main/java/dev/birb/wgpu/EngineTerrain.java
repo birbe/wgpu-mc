@@ -2,16 +2,14 @@ package dev.birb.wgpu;
 
 import dev.birb.wgpu.backend.WgpuDevice;
 import dev.birb.wgpu.backend.WgpuRenderPass;
-import dev.birb.wm.WM;
 import net.minecraft.client.Minecraft;
 
 /**
- * Toggles between Minecraft's own terrain path and the wgpu-mc terrain path
- * while the engine is being brought back up.
+ * The engine is now the only terrain renderer. Minecraft's chunk compiler still
+ * runs (it is what feeds section data to the engine), but its CPU vertex
+ * building is cancelled by {@code SectionCompilerMixin}.
  */
 public final class EngineTerrain {
-    private static volatile boolean enabled;
-
     /**
      * Section (16-block) coordinates of the camera used to build this frame's
      * view matrix. The section offsets fed to the engine must use the same
@@ -27,22 +25,7 @@ public final class EngineTerrain {
     }
 
     public static boolean enabled() {
-        return enabled;
-    }
-
-    public static void setEnabled(boolean value) {
-        enabled = value;
-        WgpuMcMod.LOGGER.info("wgpu-mc terrain renderer {}", value ? "enabled" : "disabled");
-    }
-
-    public static void toggle() {
-        if (!enabled && !WM.engine_terrain_available()) {
-            WgpuMcMod.LOGGER.warn(
-                    "engine terrain pipeline is unavailable; staying on Minecraft terrain"
-            );
-            return;
-        }
-        setEnabled(!enabled);
+        return true;
     }
 
     public static void setCameraSection(int sectionX, int sectionZ) {
@@ -52,10 +35,6 @@ public final class EngineTerrain {
     }
 
     public static void renderIfEnabled() {
-        if (!enabled) {
-            return;
-        }
-
         Minecraft minecraft = Minecraft.getInstance();
         WgpuDevice device = WgpuDevice.getInstance();
         if (device != null && haveCameraSection) {

@@ -1,12 +1,16 @@
 //! Section data feed from Minecraft 26.3.
 //!
-//! The first integration path borrows the section arrays directly with JNI critical
-//! regions and captures an owned neighbourhood for the GPU mesher. The
-//! provider is released before asynchronous GPU work starts.
+//! Each compile forwards the section plus a one-block halo sampled from the
+//! same `RenderSectionRegion` vanilla uses. The halo supplies accurate
+//! cross-section face culling and corner light/AO; the per-block tint table is
+//! captured from Minecraft's real biome colour sources. The provider copies
+//! everything it needs, so the JNI critical region is released before the GPU
+//! mesher (and any asynchronous work) starts.
 
+use std::collections::HashMap;
 use std::slice;
 
-use glam::ivec3;
+use glam::{IVec3, ivec3};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, ReleaseMode};
 use jni::sys::jint;
@@ -16,49 +20,62 @@ use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, bake_section};
 
 use crate::RENDERER;
 
-struct SimpleSectionProvider<'a> {
-    palette: Vec<ChunkBlockState>,
-    indices: &'a [u8],
-    light: &'a [u8],
+/// Diagnostic counter for how many sections Minecraft actually asks us to mesh.
+static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const HALO: i32 = 18;
+const HALO_CELLS: usize = (HALO * HALO * HALO) as usize;
+const PAYLOAD_MAGIC: u32 = 0x4F4C4148; // "HALO"
+const PAYLOAD_VERSION: u32 = 2;
+
+struct HaloSectionProvider {
+    states: Vec<ChunkBlockState>,
+    light: Vec<u8>,
+    /// `(local_block_index * 7) + tint_index` -> RGB.
+    tints: HashMap<u32, u32>,
+    empty: bool,
 }
 
-impl BlockStateProvider for SimpleSectionProvider<'_> {
-    fn get_state(&self, pos: glam::IVec3) -> ChunkBlockState {
-        if pos.x < 0 || pos.y < 0 || pos.z < 0 || pos.x > 15 || pos.y > 15 || pos.z > 15 {
-            return ChunkBlockState::Air;
+impl HaloSectionProvider {
+    #[inline]
+    fn halo_index(pos: IVec3) -> Option<usize> {
+        if pos.x < -1 || pos.y < -1 || pos.z < -1 || pos.x > 16 || pos.y > 16 || pos.z > 16 {
+            return None;
         }
-        let index = ((pos.y << 8) | (pos.z << 4) | pos.x) as usize;
-        let offset = index * 4;
-        let Some(local) = self.indices.get(offset..offset + 4) else {
-            return ChunkBlockState::Air;
-        };
-        let local = u32::from_le_bytes(local.try_into().unwrap()) as usize;
-        self.palette
-            .get(local)
+        Some((((pos.y + 1) * HALO + pos.z + 1) * HALO + pos.x + 1) as usize)
+    }
+}
+
+impl BlockStateProvider for HaloSectionProvider {
+    fn get_state(&self, pos: IVec3) -> ChunkBlockState {
+        Self::halo_index(pos)
+            .and_then(|index| self.states.get(index))
             .copied()
             .unwrap_or(ChunkBlockState::Air)
     }
 
-    fn get_light_level(&self, pos: glam::IVec3) -> LightLevel {
-        if pos.x < 0 || pos.y < 0 || pos.z < 0 || pos.x > 15 || pos.y > 15 || pos.z > 15 {
+    fn get_light_level(&self, pos: IVec3) -> LightLevel {
+        let Some(index) = Self::halo_index(pos) else {
             return LightLevel::from_sky_and_block(15, 0);
-        }
-        let index = ((pos.y << 8) | (pos.z << 4) | pos.x) as usize;
+        };
         let packed = self.light.get(index).copied().unwrap_or(0xf0);
         LightLevel::from_sky_and_block(packed >> 4, packed & 0xf)
     }
 
-    fn is_section_empty(&self, _rel_pos: glam::IVec3) -> bool {
-        false
+    fn is_section_empty(&self, _rel_pos: IVec3) -> bool {
+        self.empty
     }
 
-    fn get_block_color(&self, _pos: glam::IVec3, tint_index: i32) -> u32 {
-        // Temporary default grass/foliage tint. Biome colours are not fed yet.
-        if tint_index != -1 {
-            0x0059bd91
-        } else {
-            0xffffffff
+    fn get_block_color(&self, pos: IVec3, tint_index: i32) -> u32 {
+        if tint_index < 0 {
+            return 0xffff_ffff;
         }
+        let x = pos.x.rem_euclid(16);
+        let y = pos.y.rem_euclid(16);
+        let z = pos.z.rem_euclid(16);
+        let local = ((y << 8) | (z << 4) | x) as u32;
+        let key = local * 7 + tint_index as u32;
+        self.tints.get(&key).copied().unwrap_or(0x0059bd91)
     }
 }
 
@@ -74,45 +91,85 @@ pub fn bakeSectionSimple(
     let Some(wm) = RENDERER.get() else {
         return;
     };
+    let feed = FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if feed % 256 == 0 {
+        log::info!("section feed: {feed} sections captured");
+    }
 
-    // One critical region for the complete section payload. The provider borrows
-    // these slices for the duration of the synchronous bake call.
+    // One critical region for the complete payload. Everything is copied out
+    // before the mesher runs, so the provider never outlives this call.
     let payload = unsafe {
         env.get_array_elements_critical(&payload, ReleaseMode::NoCopyBack)
             .unwrap()
     };
     let bytes = unsafe { slice::from_raw_parts(payload.as_ptr() as *const u8, payload.len()) };
-    if bytes.len() < 12 {
+    if bytes.len() < 16 {
         return;
     }
 
-    let palette_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-    let index_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let light_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let read_u32 =
+        |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    if read_u32(0) != PAYLOAD_MAGIC || read_u32(4) != PAYLOAD_VERSION {
+        log::warn!("unsupported section payload header");
+        return;
+    }
+    let cells = read_u32(8) as usize;
+    if cells != HALO_CELLS {
+        log::warn!("unexpected halo cell count {cells}");
+        return;
+    }
 
-    let palette_start = 12;
-    let indices_start = palette_start + palette_len * 4;
-    let light_start = indices_start + index_count * 4;
-    if light_start + light_count > bytes.len() {
+    let halo_start = 12;
+    let halo_end = halo_start + cells * 5;
+    let tint_count_offset = halo_end;
+    let tint_start = tint_count_offset + 4;
+    if tint_start > bytes.len() {
+        return;
+    }
+    let tint_count = read_u32(tint_count_offset) as usize;
+    if tint_start + tint_count * 8 > bytes.len() {
         return;
     }
 
     let keys = crate::registry::state_keys();
-    let palette: Vec<ChunkBlockState> = bytes[palette_start..indices_start]
-        .chunks_exact(4)
-        .map(|chunk| {
-            let id = u32::from_le_bytes(chunk.try_into().unwrap());
-            keys.get(id as usize)
-                .copied()
-                .flatten()
-                .map_or(ChunkBlockState::Air, ChunkBlockState::State)
-        })
-        .collect();
+    let mut states = Vec::with_capacity(cells);
+    let mut light = Vec::with_capacity(cells);
+    for chunk in bytes[halo_start..halo_end].chunks_exact(5) {
+        let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let state = keys
+            .get(id as usize)
+            .copied()
+            .flatten()
+            .map_or(ChunkBlockState::Air, ChunkBlockState::State);
+        states.push(state);
+        light.push(chunk[4]);
+    }
+    drop(keys);
 
-    let provider = SimpleSectionProvider {
-        palette,
-        indices: &bytes[indices_start..light_start],
-        light: &bytes[light_start..light_start + light_count],
+    let mut tints = HashMap::with_capacity(tint_count);
+    for chunk in bytes[tint_start..tint_start + tint_count * 8].chunks_exact(8) {
+        let local = u16::from_le_bytes(chunk[0..2].try_into().unwrap()) as u32;
+        let tint = chunk[2] as u32;
+        let color = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) & 0x00ff_ffff;
+        tints.insert(local * 7 + tint, color);
+    }
+
+    let mut empty = true;
+    for cy in 0..16usize {
+        for cz in 0..16usize {
+            for cx in 0..16usize {
+                if states[(cy << 8) | (cz << 4) | cx] != ChunkBlockState::Air {
+                    empty = false;
+                }
+            }
+        }
+    }
+
+    let provider = HaloSectionProvider {
+        states,
+        light,
+        tints,
+        empty,
     };
 
     bake_section(ivec3(x, y, z), wm, &provider);

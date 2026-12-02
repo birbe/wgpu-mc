@@ -1,9 +1,9 @@
 //! Immutable resource tables and owned provider snapshots.
+use super::{BLOCK_COUNT, GpuFace, GpuModel, SectionInput};
 use crate::mc::block::{ChunkBlockState, ModelMesh};
 use crate::mc::chunk::BlockStateProvider;
 use crate::mc::{Block, BlockManager};
 use glam::{IVec3, ivec3};
-use shared_mesh::{BLOCK_COUNT, GpuFace, GpuModel, SectionInput};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -76,6 +76,7 @@ impl BlockModels {
                                     face.tint_index,
                                     face.sprite_layer,
                                     dir as u32,
+                                    face.render_layer as u32,
                                     [0; 4],
                                     [3; 4],
                                     !mesh.any.is_empty(),
@@ -87,11 +88,12 @@ impl BlockModels {
                             }
                         }
                     }
+                    let face_count = faces.len() as u32 - start;
                     models.push(GpuModel {
                         face_start: start,
-                        face_count: faces.len() as u32 - start,
-                        cull_mask: mesh.cull as u32,
-                        _pad: mesh.layer as u32,
+                        face_count,
+                        cull_mask: mesh.cull,
+                        _pad: 0,
                     });
                     tint_masks.push(tint_mask);
                     models.len() as u32 // model index + 1; zero is always air
@@ -169,7 +171,7 @@ impl ChunkMeshInput {
                             let mask = models.tint_masks[state as usize - 1];
                             for tint in 0..7 {
                                 if mask & (1 << tint) != 0 {
-                                    tints[shared_mesh::block_index(x, y, z) * 7 + tint] =
+                                    tints[super::block_index(x, y, z) * 7 + tint] =
                                         provider.get_block_color(pos * 16 + local, tint as i32);
                                 }
                             }
@@ -192,6 +194,12 @@ impl ChunkMeshInput {
         &self.tints
     }
 
+    /// Interleaved `(state, light)` words for the compact 18^3 halo. This is
+    /// the renderer's GPU upload; `sections()` remains for CPU references.
+    pub fn halo_words(&self) -> &[u32] {
+        bytemuck::cast_slice(&self.samples)
+    }
+
     /// Materialize the shared algorithm's 3x3x3 section view. All samples
     /// outside the captured one-block halo are air with full sky light.
     pub fn sections(&self) -> Vec<SectionInput> {
@@ -202,11 +210,8 @@ impl ChunkMeshInput {
                     let section_index = (((y.div_euclid(16) + 1) * 3 + z.div_euclid(16) + 1) * 3
                         + x.div_euclid(16)
                         + 1) as usize;
-                    let block = shared_mesh::block_index(
-                        x.rem_euclid(16),
-                        y.rem_euclid(16),
-                        z.rem_euclid(16),
-                    );
+                    let block =
+                        super::block_index(x.rem_euclid(16), y.rem_euclid(16), z.rem_euclid(16));
                     let sample = self.samples[halo_index(ivec3(x, y, z))];
                     sections[section_index].indices[block] = sample[0];
                     sections[section_index].light[block] = sample[1];

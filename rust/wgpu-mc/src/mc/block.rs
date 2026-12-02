@@ -4,6 +4,7 @@ use itertools::Itertools;
 use minecraft_assets::api::ModelResolver;
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::ModelProperties;
+use minecraft_assets::schemas::models::{BlockFace, Element};
 use serde_derive::{Deserialize, Serialize};
 
 use crate::mc::direction::Direction;
@@ -69,6 +70,7 @@ pub struct BlockModelFace {
     pub normal: Vec3,
     pub tint_index: i32,
     pub sprite_layer: u32,
+    pub render_layer: RenderLayer,
 }
 
 fn recurse_model_parents(
@@ -144,25 +146,31 @@ fn get_sprite_uv(
     block_textures: &TextureArray,
 ) -> Option<(UV, u16)> {
     let uv = face.uv.unwrap_or([0.0, 0.0, 16.0, 16.0]).map(|x| x as u16);
-    block_textures
-        .get_sprite(&(&face.texture.0).into())
-        .map(|sprite| {
-            let tw = (sprite.width, sprite.height);
-            let uv = [
-                (uv[0] as u32 * sprite.width as u32 / 16) as u16,
-                (uv[1] as u32 * sprite.height as u32 / 16) as u16,
-                (uv[2] as u32 * sprite.width as u32 / 16) as u16,
-                (uv[3] as u32 * sprite.height as u32 / 16) as u16,
-            ];
-            let uvs = match face.rotation {
-                0 => ((uv[0], uv[1]), (uv[2], uv[3])),
-                90 => ((tw.1 - uv[1], uv[0]), (tw.1 - uv[3], uv[2])),
-                180 => ((tw.0 - uv[0], tw.1 - uv[1]), (tw.0 - uv[2], tw.1 - uv[3])),
-                270 => ((uv[1], tw.0 - uv[0]), (uv[3], tw.0 - uv[2])),
-                _ => unreachable!(),
-            };
-            (((uvs.0.0, uvs.0.1), (uvs.1.0, uvs.1.1)), sprite.layer)
-        })
+    let texture_path = ResourcePath::from(&face.texture.0);
+    block_textures.get_sprite(&texture_path.0).map(|sprite| {
+        let tw = (sprite.width, sprite.height);
+        let uv = [
+            (uv[0] as u32 * sprite.width as u32 / 16) as u16,
+            (uv[1] as u32 * sprite.height as u32 / 16) as u16,
+            (uv[2] as u32 * sprite.width as u32 / 16) as u16,
+            (uv[3] as u32 * sprite.height as u32 / 16) as u16,
+        ];
+        let uvs = match face.rotation {
+            0 => ((uv[0], uv[1]), (uv[2], uv[3])),
+            90 => ((tw.1 - uv[1], uv[0]), (tw.1 - uv[3], uv[2])),
+            180 => ((tw.0 - uv[0], tw.1 - uv[1]), (tw.0 - uv[2], tw.1 - uv[3])),
+            270 => ((uv[1], tw.0 - uv[0]), (uv[3], tw.0 - uv[2])),
+            _ => unreachable!(),
+        };
+        (((uvs.0.0, uvs.0.1), (uvs.1.0, uvs.1.1)), sprite.layer)
+    })
+}
+
+fn sprite_render_layer(sprite: &str, textures: &TextureArray) -> RenderLayer {
+    let path = ResourcePath::from(sprite);
+    textures
+        .get_sprite(&path.0)
+        .map_or(RenderLayer::Solid, |sprite| sprite.render_layer)
 }
 
 pub struct RenderSettings {
@@ -187,8 +195,30 @@ pub struct ModelMesh {
     pub up: Vec<BlockModelFace>,
     pub down: Vec<BlockModelFace>,
     pub any: Vec<BlockModelFace>,
-    pub cull: u8,
+    /// Six cull bits per render layer: bit `layer * 6 + direction`.
+    pub cull: u32,
     pub layer: RenderLayer,
+}
+
+struct FaceMetrics {
+    uv: UV,
+    layer: u16,
+    tint_index: i32,
+    render_layer: RenderLayer,
+}
+fn get_face_data(
+    element: &Element,
+    face: BlockFace,
+    block_textures: &TextureArray,
+) -> Option<FaceMetrics> {
+    element.faces.get(&face).as_ref().and_then(|tex| {
+        get_sprite_uv(tex, block_textures).map(|(uv, layer)| FaceMetrics {
+            uv,
+            layer,
+            tint_index: tex.tint_index,
+            render_layer: sprite_render_layer(&tex.texture.0, block_textures),
+        })
+    })
 }
 
 impl ModelMesh {
@@ -234,7 +264,7 @@ impl ModelMesh {
                         .iter()
                         .filter_map(|(_, texture)| {
                             let texture_id: ResourcePath = (&texture.0).into();
-                            if block_textures.get_sprite(&texture_id).is_none() {
+                            if block_textures.get_sprite(&texture_id.0).is_none() {
                                 Some(texture_id)
                             } else {
                                 None
@@ -263,95 +293,13 @@ impl ModelMesh {
                     .flatten()
                     .flat_map(|element| {
                         //Face textures
-                        let north = element
-                            .faces
-                            .get(&schemas::models::BlockFace::North)
-                            .as_ref()
-                            .and_then(|tex| {
-                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
-                                    (
-                                        //The default UV for this texture
-                                        uv,
-                                        layer,
-                                        tex.tint_index,
-                                    )
-                                })
-                            });
+                        let north = get_face_data(element, BlockFace::North, block_textures);
+                        let east = get_face_data(element, BlockFace::East, block_textures);
+                        let south = get_face_data(element, BlockFace::South, block_textures);
+                        let west = get_face_data(element, BlockFace::West, block_textures);
+                        let up = get_face_data(element, BlockFace::Up, block_textures);
+                        let down = get_face_data(element, BlockFace::Down, block_textures);
 
-                        let east = element
-                            .faces
-                            .get(&schemas::models::BlockFace::East)
-                            .as_ref()
-                            .and_then(|tex| {
-                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
-                                    (
-                                        //The default UV for this texture
-                                        uv,
-                                        layer,
-                                        tex.tint_index,
-                                    )
-                                })
-                            });
-
-                        let south = element
-                            .faces
-                            .get(&schemas::models::BlockFace::South)
-                            .as_ref()
-                            .and_then(|tex| {
-                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
-                                    (
-                                        //The default UV for this texture
-                                        uv,
-                                        layer,
-                                        tex.tint_index,
-                                    )
-                                })
-                            });
-
-                        let west = element
-                            .faces
-                            .get(&schemas::models::BlockFace::West)
-                            .as_ref()
-                            .and_then(|tex| {
-                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
-                                    (
-                                        //The default UV for this texture
-                                        uv,
-                                        layer,
-                                        tex.tint_index,
-                                    )
-                                })
-                            });
-
-                        let up = element
-                            .faces
-                            .get(&schemas::models::BlockFace::Up)
-                            .as_ref()
-                            .and_then(|tex| {
-                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
-                                    (
-                                        //The default UV for this texture
-                                        uv,
-                                        layer,
-                                        tex.tint_index,
-                                    )
-                                })
-                            });
-
-                        let down = element
-                            .faces
-                            .get(&schemas::models::BlockFace::Down)
-                            .as_ref()
-                            .and_then(|tex| {
-                                get_sprite_uv(tex, block_textures).map(|(uv, layer)| {
-                                    (
-                                        //The default UV for this texture
-                                        uv,
-                                        layer,
-                                        tex.tint_index,
-                                    )
-                                })
-                            });
                         let rot = &element.rotation;
                         let matrix = match rot.axis {
                             schemas::models::Axis::X => {
@@ -427,145 +375,75 @@ impl ModelMesh {
                         ));
 
                         let mut faces = vec![];
-                        faces.extend(south.map(|south_face| BlockModelFace {
-                            vertices: [
-                                BlockMeshVertex {
-                                    position: p101,
-                                    tex_coords: [south_face.0.1.0, south_face.0.1.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p111,
-                                    tex_coords: [south_face.0.1.0, south_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p011,
-                                    tex_coords: [south_face.0.0.0, south_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p001,
-                                    tex_coords: [south_face.0.0.0, south_face.0.1.1],
-                                },
-                            ],
-                            normal: vec3(0.0, 0.0, 1.0),
-                            tint_index: south_face.2,
-                            sprite_layer: south_face.1 as u32,
-                        }));
-                        faces.extend(west.map(|west_face| BlockModelFace {
-                            vertices: [
-                                BlockMeshVertex {
-                                    position: p001,
-                                    tex_coords: [west_face.0.1.0, west_face.0.1.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p011,
-                                    tex_coords: [west_face.0.1.0, west_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p010,
-                                    tex_coords: [west_face.0.0.0, west_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p000,
-                                    tex_coords: [west_face.0.0.0, west_face.0.1.1],
-                                },
-                            ],
-                            normal: vec3(-1.0, 0.0, 0.0),
-                            tint_index: west_face.2,
-                            sprite_layer: west_face.1 as u32,
-                        }));
-                        faces.extend(north.map(|north_face| BlockModelFace {
-                            vertices: [
-                                BlockMeshVertex {
-                                    position: p000,
-                                    tex_coords: [north_face.0.1.0, north_face.0.1.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p010,
-                                    tex_coords: [north_face.0.1.0, north_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p110,
-                                    tex_coords: [north_face.0.0.0, north_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p100,
-                                    tex_coords: [north_face.0.0.0, north_face.0.1.1],
-                                },
-                            ],
-                            normal: vec3(0.0, 0.0, -1.0),
-                            tint_index: north_face.2,
-                            sprite_layer: north_face.1 as u32,
-                        }));
-                        faces.extend(east.map(|east_face| BlockModelFace {
-                            vertices: [
-                                BlockMeshVertex {
-                                    position: p100,
-                                    tex_coords: [east_face.0.1.0, east_face.0.1.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p110,
-                                    tex_coords: [east_face.0.1.0, east_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p111,
-                                    tex_coords: [east_face.0.0.0, east_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p101,
-                                    tex_coords: [east_face.0.0.0, east_face.0.1.1],
-                                },
-                            ],
-                            normal: vec3(1.0, 0.0, 0.0),
-                            tint_index: east_face.2,
-                            sprite_layer: east_face.1 as u32,
-                        }));
-                        faces.extend(up.map(|up_face| BlockModelFace {
-                            vertices: [
-                                BlockMeshVertex {
-                                    position: p010,
-                                    tex_coords: [up_face.0.1.0, up_face.0.1.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p011,
-                                    tex_coords: [up_face.0.1.0, up_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p111,
-                                    tex_coords: [up_face.0.0.0, up_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p110,
-                                    tex_coords: [up_face.0.0.0, up_face.0.1.1],
-                                },
-                            ],
-                            normal: vec3(0.0, 1.0, 0.0),
-                            tint_index: up_face.2,
-                            sprite_layer: up_face.1 as u32,
-                        }));
 
-                        faces.extend(down.map(|down_face| BlockModelFace {
-                            vertices: [
-                                BlockMeshVertex {
-                                    position: p000,
-                                    tex_coords: [down_face.0.1.0, down_face.0.1.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p100,
-                                    tex_coords: [down_face.0.1.0, down_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p101,
-                                    tex_coords: [down_face.0.0.0, down_face.0.0.1],
-                                },
-                                BlockMeshVertex {
-                                    position: p001,
-                                    tex_coords: [down_face.0.0.0, down_face.0.1.1],
-                                },
-                            ],
-                            normal: vec3(0.0, -1.0, 0.0),
-                            tint_index: down_face.2,
-                            sprite_layer: down_face.1 as u32,
-                        }));
+                        let extend_faces =
+                            |faces: &mut Vec<BlockModelFace>,
+                             face_metrics: Option<FaceMetrics>,
+                             positions: [Vec3; 4],
+                             normal: Vec3| {
+                                faces.extend(face_metrics.map(|face| BlockModelFace {
+                                    vertices: [
+                                        BlockMeshVertex {
+                                            position: positions[0],
+                                            tex_coords: [face.uv.1.0, face.uv.1.1],
+                                        },
+                                        BlockMeshVertex {
+                                            position: positions[1],
+                                            tex_coords: [face.uv.1.0, face.uv.0.1],
+                                        },
+                                        BlockMeshVertex {
+                                            position: positions[2],
+                                            tex_coords: [face.uv.0.0, face.uv.0.1],
+                                        },
+                                        BlockMeshVertex {
+                                            position: positions[3],
+                                            tex_coords: [face.uv.0.0, face.uv.1.1],
+                                        },
+                                    ],
+                                    normal,
+                                    tint_index: face.tint_index,
+                                    sprite_layer: face.layer as u32,
+                                    render_layer: face.render_layer,
+                                }));
+                            };
+
+                        extend_faces(
+                            &mut faces,
+                            south,
+                            [p101, p111, p011, p001],
+                            vec3(0.0, 0.0, 1.0),
+                        );
+                        extend_faces(
+                            &mut faces,
+                            west,
+                            [p001, p011, p010, p000],
+                            vec3(-1.0, 0.0, 0.0),
+                        );
+                        extend_faces(
+                            &mut faces,
+                            north,
+                            [p000, p010, p110, p100],
+                            vec3(0.0, 0.0, -1.0),
+                        );
+                        extend_faces(
+                            &mut faces,
+                            east,
+                            [p100, p110, p111, p101],
+                            vec3(1.0, 0.0, 0.0),
+                        );
+                        extend_faces(
+                            &mut faces,
+                            up,
+                            [p010, p011, p111, p110],
+                            vec3(0.0, 1.0, 0.0),
+                        );
+                        extend_faces(
+                            &mut faces,
+                            down,
+                            [p000, p100, p101, p001],
+                            vec3(0.0, -1.0, 0.0),
+                        );
+
                         faces
                     })
                     .collect::<Vec<BlockModelFace>>())
@@ -588,43 +466,44 @@ impl ModelMesh {
                 && face.vertices[1].position.fract() == vec3(0.0, 0.0, 0.0)
                 && face.vertices[2].position.fract() == vec3(0.0, 0.0, 0.0)
                 && face.vertices[3].position.fract() == vec3(0.0, 0.0, 0.0))
-                as u8;
+                as u32;
+            let layer_offset = face.render_layer as u32 * 6;
             if face.vertices[0].position.x == 0.0
                 && face.vertices[1].position.x == 0.0
                 && face.vertices[2].position.x == 0.0
             {
                 result.west.push(*face);
-                result.cull |= full_face << Direction::West as u8;
+                result.cull |= full_face << (Direction::West as u32 + layer_offset);
             } else if face.vertices[0].position.x == 1.0
                 && face.vertices[1].position.x == 1.0
                 && face.vertices[2].position.x == 1.0
             {
                 result.east.push(*face);
-                result.cull |= full_face << Direction::East as u8;
+                result.cull |= full_face << (Direction::East as u32 + layer_offset);
             } else if face.vertices[0].position.y == 0.0
                 && face.vertices[1].position.y == 0.0
                 && face.vertices[2].position.y == 0.0
             {
                 result.down.push(*face);
-                result.cull |= full_face << Direction::Down as u8;
+                result.cull |= full_face << (Direction::Down as u32 + layer_offset);
             } else if face.vertices[0].position.y == 1.0
                 && face.vertices[1].position.y == 1.0
                 && face.vertices[2].position.y == 1.0
             {
                 result.up.push(*face);
-                result.cull |= full_face << Direction::Up as u8;
+                result.cull |= full_face << (Direction::Up as u32 + layer_offset);
             } else if face.vertices[0].position.z == 0.0
                 && face.vertices[1].position.z == 0.0
                 && face.vertices[2].position.z == 0.0
             {
                 result.north.push(*face);
-                result.cull |= full_face << Direction::North as u8;
+                result.cull |= full_face << (Direction::North as u32 + layer_offset);
             } else if face.vertices[0].position.z == 1.0
                 && face.vertices[1].position.z == 1.0
                 && face.vertices[2].position.z == 1.0
             {
                 result.south.push(*face);
-                result.cull |= full_face << Direction::South as u8;
+                result.cull |= full_face << (Direction::South as u32 + layer_offset);
             } else {
                 result.any.push(*face);
             }

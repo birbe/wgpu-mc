@@ -17,13 +17,6 @@ public class WgpuMcMod implements ClientModInitializer {
 
     public static final Logger LOGGER = LoggerFactory.getLogger("electrum");
 
-    public static final KeyMapping ENGINE_TERRAIN_TOGGLE = new KeyMapping(
-            "key.wgpu_mc.engine_terrain",
-            InputConstants.Type.KEYBOARD,
-            InputConstants.KEY_F6,
-            KeyMapping.Category.MISC
-    );
-
     public static final KeyMapping DUMP_FRAME = new KeyMapping(
             "key.wgpu_mc.dump_frame",
             InputConstants.Type.KEYBOARD,
@@ -34,6 +27,160 @@ public class WgpuMcMod implements ClientModInitializer {
     private static boolean autoJoinAttempted;
     private static long inputState = -1;
     private static boolean wasInScreen;
+    private static net.minecraft.client.multiplayer.ClientLevel lastInvalidatedLevel;
+    private static volatile boolean invalidateAfterReload;
+
+    // Automated capture sequence (WGPU_MC_SHOT_DIR): wait for the world to
+    // settle, save one engine-rendered frame, then quit.
+    private static int shotStage;
+    private static int shotTicks;
+
+    private static float envFloat(String name, float fallback) {
+        String value = System.getenv(name);
+        if (value == null) {
+            return fallback;
+        }
+        try {
+            return Float.parseFloat(value.trim());
+        } catch (NumberFormatException error) {
+            return fallback;
+        }
+    }
+
+    private static int envInt(String name, int fallback) {
+        String value = System.getenv(name);
+        if (value == null) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException error) {
+            return fallback;
+        }
+    }
+
+    private static void requestDump(String path) {
+        java.io.File file = new java.io.File(path);
+        java.io.File parent = file.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            LOGGER.warn("wgpu-mc capture: could not create {}", parent);
+        }
+        WgpuNative.requestFrameDumpTo(file.getAbsolutePath());
+        LOGGER.info("wgpu-mc capture: requested frame dump to {}", path);
+    }
+
+    private static void logCamera(net.minecraft.client.Minecraft client) {
+        if (client.player == null) {
+            return;
+        }
+        LOGGER.info(
+                "wgpu-mc capture camera: pos=({}, {}, {}) yaw={} pitch={}",
+                client.player.getX(),
+                client.player.getY(),
+                client.player.getZ(),
+                client.player.getYRot(),
+                client.player.getXRot()
+        );
+    }
+
+    /**
+     * Resource reloads publish a new block manager generation. Sections that
+     * were compiled for the previous generation will not be fed again on
+     * their own, so mark the loaded world dirty on the next client tick.
+     */
+    public static void requestGeometryInvalidation() {
+        invalidateAfterReload = true;
+    }
+
+    private static void invalidateOnWorldJoin(net.minecraft.client.Minecraft client) {
+        if (client.level == null) {
+            return;
+        }
+        if (client.level == lastInvalidatedLevel && !invalidateAfterReload) {
+            return;
+        }
+        lastInvalidatedLevel = client.level;
+        boolean afterReload = invalidateAfterReload;
+        invalidateAfterReload = false;
+        try {
+            client.levelRenderer.invalidateCompiledGeometry(
+                    client.level,
+                    client.options,
+                    client.gameRenderer.mainCamera(),
+                    client.getBlockColors()
+            );
+            LOGGER.info(
+                    "wgpu-mc: invalidated compiled geometry {}",
+                    afterReload ? "after resource reload" : "after world join"
+            );
+        } catch (Throwable error) {
+            LOGGER.warn("wgpu-mc: failed to invalidate compiled geometry", error);
+        }
+    }
+
+    private static void tickCaptureSequence(net.minecraft.client.Minecraft client) {
+        String dir = System.getenv("WGPU_MC_SHOT_DIR");
+        if (dir == null || client.level == null || client.player == null
+                || client.gui.screen() != null) {
+            return;
+        }
+
+        // Use a fixed camera for reproducible screenshots. The save stores the
+        // player's last rotation, so without this a previous run could leave
+        // the capture looking at the void.
+        client.player.setXRot(envFloat("WGPU_MC_SHOT_PITCH", -15.0f));
+        client.player.setYRot(envFloat("WGPU_MC_SHOT_YAW", 30.0f));
+        String shotTime = System.getenv("WGPU_MC_SHOT_TIME");
+        if (shotTime != null) {
+            try {
+                client.level.setTimeFromServer(Long.parseLong(shotTime.trim()));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        int warmup = envInt("WGPU_MC_SHOT_WARMUP", 200);
+
+        switch (shotStage) {
+            case 0 -> {
+                // Do not open the pause menu when the window loses focus: the
+                // capture sequence must keep rendering and loading chunks.
+                client.options.pauseOnLostFocus = false;
+                shotStage = 1;
+                shotTicks = 0;
+                LOGGER.info(
+                        "wgpu-mc capture: world ready, warming up {} ticks (render distance {})",
+                        warmup,
+                        client.options.renderDistance().get()
+                );
+            }
+            case 1 -> {
+                if (++shotTicks >= warmup) {
+                    logCamera(client);
+                    if (System.getenv("WGPU_MC_CAPTURE") != null) {
+                        WgpuNative.requestGpuCapture();
+                    }
+                    if (System.getenv("WGPU_MC_DUMP_MESHES") != null) {
+                        dev.birb.wgpu.backend.WgpuDevice device =
+                                dev.birb.wgpu.backend.WgpuDevice.getInstance();
+                        if (device != null) {
+                            WgpuNative.debugDumpScene(device.getScene().address());
+                        }
+                    }
+                    requestDump(dir + "/wgpu.ppm");
+                    shotStage = 2;
+                    shotTicks = 0;
+                }
+            }
+            case 2 -> {
+                if (++shotTicks >= 3) {
+                    LOGGER.info("wgpu-mc capture: frame saved; exiting");
+                    shotStage = 3;
+                    client.stop();
+                }
+            }
+            default -> {
+            }
+        }
+    }
 
     /**
      * SDL can drop relative mouse mode (e.g. when focus changes during world
@@ -86,29 +233,22 @@ public class WgpuMcMod implements ClientModInitializer {
     public void onInitializeClient() {
         // The built-in registry is populated before client initializers run.
         RegistryCapture.captureAll();
-        KeyMappingHelper.registerKeyMapping(ENGINE_TERRAIN_TOGGLE);
         ResourceManagerHelper.get(PackType.CLIENT_RESOURCES)
                 .registerReloadListener(new EngineReloadListener());
         KeyMappingHelper.registerKeyMapping(DUMP_FRAME);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            while (ENGINE_TERRAIN_TOGGLE.consumeClick()) {
-                EngineTerrain.toggle();
-            }
             while (DUMP_FRAME.consumeClick()) {
                 dev.birb.wm.WM.request_frame_dump();
             }
 
             maintainCursorCapture(client);
+            invalidateOnWorldJoin(client);
+            tickCaptureSequence(client);
 
             boolean inScreen = client.gui.screen() != null;
             if (inScreen != wasInScreen) {
                 wasInScreen = inScreen;
                 WgpuNative.setInScreen(inScreen);
-            }
-
-            if (System.getenv("WGPU_MC_ENGINE_TERRAIN") != null
-                    && client.level != null && !EngineTerrain.enabled()) {
-                EngineTerrain.setEnabled(true);
             }
 
             // Dev convenience: `WGPU_MC_AUTOJOIN=<save folder>` jumps straight
