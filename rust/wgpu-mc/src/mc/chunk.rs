@@ -89,6 +89,9 @@ pub struct SectionStorage {
     allocator: RangeAllocator<u32>,
     width: i32,
     capacity_words: u32,
+    /// Bumped whenever ranges or contents change, so cached GPU products
+    /// (such as the sorted translucent buffers) know to rebuild.
+    revision: u64,
 }
 impl SectionStorage {
     pub fn new(range: u32) -> Self {
@@ -97,11 +100,16 @@ impl SectionStorage {
             width: 0,
             allocator: RangeAllocator::new(0..range),
             capacity_words: range,
+            revision: 0,
         }
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     pub fn clear(&mut self) {
         self.allocator.reset();
         self.storage.clear();
+        self.revision += 1;
     }
     pub fn set_width(&mut self, w: i32) {
         self.width = w;
@@ -149,6 +157,9 @@ impl SectionStorage {
                 }
             }
         }
+        if !to_remove.is_empty() {
+            self.revision += 1;
+        }
         to_remove.iter().for_each(|pos| {
             self.storage.remove(pos);
         });
@@ -186,6 +197,7 @@ impl SectionStorage {
             let Ok(vertex_range) = self.allocator.allocate_range(layer.vertex_bytes / 4) else {
                 self.rollback_layers(&layers);
                 self.storage.remove(&pos);
+                self.revision += 1;
                 log_section_buffer_full(pos);
                 return None;
             };
@@ -193,6 +205,7 @@ impl SectionStorage {
                 self.allocator.free_range(vertex_range);
                 self.rollback_layers(&layers);
                 self.storage.remove(&pos);
+                self.revision += 1;
                 log_section_buffer_full(pos);
                 return None;
             };
@@ -204,6 +217,7 @@ impl SectionStorage {
 
         let section = Section { layers };
         self.storage.insert(pos, section.clone());
+        self.revision += 1;
         Some(section)
     }
 

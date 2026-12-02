@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use chunk::SectionStorage;
-use glam::{IVec2, IVec3, ivec2};
+use glam::{IVec2, ivec2};
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::multipart::StateValue;
 
@@ -279,10 +279,13 @@ pub struct Scene {
 
     pub render_effects: ArcSwap<RenderEffectsData>,
 
-    /// Back-to-front section order for the translucent terrain layer, produced
-    /// by the GPU radix sorter.
-    pub translucent_order: Vec<IVec3>,
-    pub translucent_order_camera: IVec2,
+    /// GPU-compacted and GPU-sorted translucent terrain, rebuilt when the
+    /// camera or the set of translucent sections changes. Drawn as one call.
+    pub translucent_frame: Option<crate::render::translucency::TranslucentFrame>,
+    /// Cache key for `translucent_frame`.
+    pub translucent_frame_camera: IVec2,
+    pub translucent_frame_eye: [f32; 3],
+    pub translucent_frame_revision: u64,
 
     pub depth_texture: wgpu::Texture,
 }
@@ -326,8 +329,10 @@ impl Scene {
             entity_instances: HashMap::new(),
             sky_state: Default::default(),
             render_effects: Default::default(),
-            translucent_order: Vec::new(),
-            translucent_order_camera: ivec2(i32::MIN, i32::MIN),
+            translucent_frame: None,
+            translucent_frame_camera: ivec2(i32::MIN, i32::MIN),
+            translucent_frame_eye: [f32::MAX; 3],
+            translucent_frame_revision: u64::MAX,
             depth_texture: wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: framebuffer_size,

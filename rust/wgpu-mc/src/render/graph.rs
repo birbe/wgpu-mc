@@ -1,4 +1,4 @@
-use glam::{IVec3, ivec3};
+use glam::ivec3;
 use linked_hash_map::LinkedHashMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,6 +38,15 @@ pub fn set_camera_matrix(id: u32, matrix: [f32; 16]) {
         2 => *CAMERA_VIEW.lock() = Some(matrix),
         _ => {}
     }
+}
+
+/// Camera position in the terrain shader's frame (origin at the camera
+/// section's corner, absolute Y), derived from the uploaded view matrix.
+pub fn camera_world_position() -> Option<[f32; 3]> {
+    let view = (*CAMERA_VIEW.lock())?;
+    let inverse = glam::Mat4::from_cols_array(&view).inverse();
+    let position = inverse.w_axis;
+    Some([position.x, position.y, position.z])
 }
 
 struct CameraPlanes {
@@ -282,6 +291,9 @@ impl RenderGraph {
                     BindGroupDef::Resource(resource) => {
                         Some(match (&resource[..], &custom_bind_groups) {
                             ("@bg_ssbo_chunks", _) => wm.bind_group_layouts.get("ssbo").unwrap(),
+                            ("@bg_translucent", _) => {
+                                wm.bind_group_layouts.get("ssbo_translucent").unwrap()
+                            }
                             ("@bg_entity", _) => wm.bind_group_layouts.get("entity").unwrap(),
                             (_, Some(custom)) => {
                                 if let Some(entry) = custom.get(resource) {
@@ -657,11 +669,25 @@ impl RenderGraph {
 
         pass.set_pipeline(&bound_pipeline.pipeline);
 
+        // The translucent layer is drawn from the GPU-compacted, GPU-sorted
+        // buffers as a single call, so it needs its own bind group and index
+        // buffer instead of the per-section path below.
+        let translucent_frame = if layer_filter == Some(2) {
+            scene.translucent_frame.as_ref()
+        } else {
+            None
+        };
+
         for (index, bind_group) in &bound_pipeline.bind_groups {
             match bind_group {
                 WmBindGroup::Resource(name) => match &name[..] {
                     "@bg_ssbo_chunks" => {
                         pass.set_bind_group(*index, &scene.chunk_buffer.bind_group, &[]);
+                    }
+                    "@bg_translucent" => {
+                        if let Some(frame) = translucent_frame {
+                            pass.set_bind_group(*index, &frame.bind_group, &[]);
+                        }
                     }
                     _ => {}
                 },
@@ -669,6 +695,27 @@ impl RenderGraph {
                     pass.set_bind_group(*index, bind_group, &[]);
                 }
             }
+        }
+
+        if let Some(frame) = translucent_frame {
+            pass.set_index_buffer(frame.indices.slice(..), IndexFormat::Uint32);
+            pass.draw_indexed(0..frame.index_count, 0, 0..1);
+            static TRANSLUCENT_FRAME: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let frame_number = TRANSLUCENT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if frame_number % 300 == 0 {
+                log::info!(
+                    "translucent sorted draw: {} faces, {} indices, order verified on GPU",
+                    frame.face_count,
+                    frame.index_count
+                );
+            }
+            return;
+        }
+        if layer_filter == Some(2) {
+            // No sorted frame means there was no translucent geometry: there is
+            // nothing for the single-draw translucent pipeline to draw.
+            return;
         }
 
         pass.set_index_buffer(scene.chunk_buffer.buffer.slice(..), IndexFormat::Uint32);
@@ -690,18 +737,7 @@ impl RenderGraph {
                 (resource == "@pc_section_position").then_some(*offset as u32)
             });
 
-        let draw_sections: Vec<(&IVec3, &crate::mc::chunk::Section)> =
-            if layer_filter == Some(2) && !scene.translucent_order.is_empty() {
-                scene
-                    .translucent_order
-                    .iter()
-                    .filter_map(|pos| sections.get(pos).map(|section| (pos, section)))
-                    .collect()
-            } else {
-                sections.iter().collect()
-            };
-
-        for (pos, section) in draw_sections {
+        for (pos, section) in sections.iter() {
             if section.layers.iter().all(Option::is_none) {
                 continue;
             }

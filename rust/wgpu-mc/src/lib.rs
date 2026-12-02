@@ -84,8 +84,7 @@ pub struct WmRenderer {
     pub mc: MinecraftState,
     pub mesher: Mesher,
     pub chunk_update_queue: (Sender<ChunkUpdateData>, Receiver<ChunkUpdateData>),
-    pub translucency_sorter:
-        parking_lot::Mutex<Option<crate::render::translucency::RadixSorter>>,
+    pub translucency: parking_lot::Mutex<Option<crate::render::translucency::TranslucentPipeline>>,
 }
 
 impl WmRenderer {
@@ -107,7 +106,7 @@ impl WmRenderer {
             gpu: display,
             mc,
             chunk_update_queue: (sender, receiver),
-            translucency_sorter: parking_lot::Mutex::new(None),
+            translucency: parking_lot::Mutex::new(None),
         }
     }
 
@@ -124,60 +123,95 @@ impl WmRenderer {
         self.mesher.submit_chunk_updates(self, scene);
     }
 
-    /// Recompute the back-to-front section order for the translucent terrain
-    /// layer. This is intentionally cached until the camera crosses a section
-    /// boundary because it runs a GPU sort and copies the order back.
-    pub fn sort_translucent_sections(&self, scene: &mut Scene) {
-        let camera = scene.camera_section_pos;
-        let layer2_count = scene
-            .section_storage
-            .iter()
-            .filter(|(_, section)| {
-                section.layers.get(2).and_then(|layer| layer.as_ref()).is_some()
-            })
-            .count();
-        if scene.translucent_order_camera == camera
-            && !scene.translucent_order.is_empty()
-            && scene.translucent_order.len() == layer2_count
+    /// Rebuild the GPU translucent draw: compact every visible translucent
+    /// section, compute one camera-distance key per face and radix sort the
+    /// faces on the GPU. The result is a single vertex/index pair the graph
+    /// draws with one call. It is cached until the camera or any section
+    /// changes.
+    pub fn prepare_translucent(&self, scene: &mut Scene) {
+        let camera_section = scene.camera_section_pos;
+        let revision = scene.section_storage.revision();
+        // The terrain shader works in a frame anchored at the camera section's
+        // origin, so the sort camera is the eye position in that same frame.
+        let camera = crate::render::graph::camera_world_position().unwrap_or([
+            camera_section.x as f32 * 16.0,
+            64.0,
+            camera_section.y as f32 * 16.0,
+        ]);
+        let eye = scene.translucent_frame_eye;
+        let eye_moved = (0..3).any(|axis| (camera[axis] - eye[axis]).abs() > 0.5);
+        if scene.translucent_frame.is_some()
+            && scene.translucent_frame_camera == camera_section
+            && scene.translucent_frame_revision == revision
+            && !eye_moved
         {
             return;
         }
+        let radius = scene.section_storage.width() + 2;
 
-        let mut positions = Vec::new();
-        let mut keys = Vec::new();
-        let mut values = Vec::new();
+        let mut records = Vec::new();
+        let mut total_vertex_words = 0u32;
+        let mut total_indices = 0u32;
         for (pos, section) in scene.section_storage.iter() {
-            if section.layers.get(2).and_then(|layer| layer.as_ref()).is_none() {
+            let Some(layer) = section.layers.get(2).and_then(Option::as_ref) else {
+                continue;
+            };
+            let rel_x = pos.x - camera_section.x;
+            let rel_z = pos.z - camera_section.y;
+            if rel_x.abs() > radius || rel_z.abs() > radius {
                 continue;
             }
-            let dx = (pos.x - camera.x) as i64;
-            let dz = (pos.z - camera.y) as i64;
-            let distance = (dx * dx + dz * dz).min(u32::MAX as i64) as u32;
-            positions.push(*pos);
-            keys.push(u32::MAX - distance);
-            values.push(values.len() as u32);
+            let vertex_words = layer.vertex_range.end - layer.vertex_range.start;
+            let index_count = layer.index_range.end - layer.index_range.start;
+            if index_count == 0 {
+                continue;
+            }
+            records.push(crate::mesher::TranslucentCopy {
+                src_vertex_word_start: layer.vertex_range.start,
+                src_vertex_words: vertex_words,
+                src_index_start: layer.index_range.start,
+                src_index_count: index_count,
+                dst_vertex_word_start: total_vertex_words,
+                dst_index_start: total_indices,
+                section_x: rel_x,
+                section_y: pos.y,
+                section_z: rel_z,
+                _pad: 0,
+            });
+            total_vertex_words += vertex_words;
+            total_indices += index_count;
         }
-        if positions.is_empty() {
-            scene.translucent_order.clear();
-            // Do not cache an empty result: sections may still be streaming in.
+
+        scene.translucent_frame_camera = camera_section;
+        scene.translucent_frame_eye = camera;
+        scene.translucent_frame_revision = revision;
+        if records.is_empty() {
+            scene.translucent_frame = None;
             return;
         }
 
-        log::info!(
-            "translucent section sort: {} sections at camera {:?}",
-            positions.len(),
-            camera
-        );
-        let mut sorter = self.translucency_sorter.lock();
-        let sorter = sorter.get_or_insert_with(|| {
-            crate::render::translucency::RadixSorter::new(&self.gpu)
+        let mut pipeline = self.translucency.lock();
+        let pipeline = pipeline.get_or_insert_with(|| {
+            crate::render::translucency::TranslucentPipeline::new(&self.gpu)
         });
-        let sorted = sorter.sort(&self.gpu, &keys, &values);
-        scene.translucent_order = sorted
-            .into_iter()
-            .filter_map(|index| positions.get(index as usize).copied())
-            .collect();
-        scene.translucent_order_camera = camera;
+        let section_layout = self.bind_group_layouts.get("ssbo_translucent").unwrap();
+        scene.translucent_frame = pipeline.build(
+            &self.gpu,
+            &scene.chunk_buffer.buffer,
+            section_layout,
+            &records,
+            total_vertex_words,
+            total_indices,
+            camera,
+        );
+        if let Some(frame) = &scene.translucent_frame {
+            log::info!(
+                "translucent GPU sort: {} sections, {} faces at camera {:.1?}",
+                records.len(),
+                frame.face_count,
+                camera
+            );
+        }
     }
 
     /// Explicit blocking drain for offline rendering/tests. Interactive callers

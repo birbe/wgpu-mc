@@ -108,7 +108,7 @@ pipelines:
     immediates:
       0: "@pc_section_position"
   terrain_translucent:
-    shader: terrain
+    shader: terrain_translucent
     geometry: "@geo_terrain_translucent"
     depth: "@texture_depth"
     depth_write: false
@@ -123,6 +123,4 @@ pipelines:
         4: "@sampler"
         5: "@texture_lightmap"
         6: "@lightmap_sampler"
-      1: "@bg_ssbo_chunks"
-    immediates:
-      0: "@pc_section_position"
+      1: "@bg_translucent"

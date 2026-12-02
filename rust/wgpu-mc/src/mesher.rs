@@ -71,6 +71,25 @@ pub const COUNTER_INDEX: usize = 1;
 pub const COUNTER_FACE: usize = 2;
 pub const COUNTER_OVERFLOW: usize = 3;
 
+/// One visible translucent section in the GPU compaction pass. Ranges are
+/// measured in `u32` words, exactly like the section allocator.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct TranslucentCopy {
+    pub src_vertex_word_start: u32,
+    pub src_vertex_words: u32,
+    pub src_index_start: u32,
+    pub src_index_count: u32,
+    pub dst_vertex_word_start: u32,
+    pub dst_index_start: u32,
+    pub section_x: i32,
+    pub section_y: i32,
+    pub section_z: i32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<TranslucentCopy>() == 40);
+
 /// One renderer layer's counters for one meshing job. This is also the GPU
 /// storage layout, so keep it `repr(C)` and exactly four u32 words.
 #[repr(C)]
