@@ -34,6 +34,7 @@ public class WgpuMcMod implements ClientModInitializer {
     // settle, save one engine-rendered frame, then quit.
     private static int shotStage;
     private static int shotTicks;
+    private static boolean teleportAttempted;
 
     private static float envFloat(String name, float fallback) {
         String value = System.getenv(name);
@@ -139,11 +140,27 @@ public class WgpuMcMod implements ClientModInitializer {
         }
         int warmup = envInt("WGPU_MC_SHOT_WARMUP", 200);
 
+        // Dev helper for reproducing a specific biome/water area in captures.
+        if (!teleportAttempted) {
+            String teleport = System.getenv("WGPU_MC_TP");
+            if (teleport != null && !teleport.isBlank() && client.player != null) {
+                teleportAttempted = true;
+                client.player.connection.sendCommand(
+                        "tp @s " + teleport.trim().replace(',', ' ')
+                );
+                LOGGER.info("wgpu-mc capture: teleporting player to {}", teleport);
+            }
+        }
+
         switch (shotStage) {
             case 0 -> {
                 // Do not open the pause menu when the window loses focus: the
                 // capture sequence must keep rendering and loading chunks.
                 client.options.pauseOnLostFocus = false;
+                int renderDistance = envInt("WGPU_MC_RENDER_DISTANCE", -1);
+                if (renderDistance > 0) {
+                    client.options.renderDistance().set(renderDistance);
+                }
                 shotStage = 1;
                 shotTicks = 0;
                 LOGGER.info(

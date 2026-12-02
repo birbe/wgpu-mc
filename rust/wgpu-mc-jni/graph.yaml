@@ -48,8 +48,8 @@ pipelines:
         0: "@mat4_perspective"
         1: "@mat4_view"
         2: "@mat4_model"
-        3: "@texture_sky_sun"
-        4: "@texture_sky_moon"
+        3: "texture_sky_sun"
+        4: "texture_sky_moon"
         5: "@sampler"
     immediates:
       0: "@pc_environment_data"

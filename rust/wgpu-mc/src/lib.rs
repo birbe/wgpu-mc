@@ -129,7 +129,17 @@ impl WmRenderer {
     /// boundary because it runs a GPU sort and copies the order back.
     pub fn sort_translucent_sections(&self, scene: &mut Scene) {
         let camera = scene.camera_section_pos;
-        if scene.translucent_order_camera == camera && !scene.translucent_order.is_empty() {
+        let layer2_count = scene
+            .section_storage
+            .iter()
+            .filter(|(_, section)| {
+                section.layers.get(2).and_then(|layer| layer.as_ref()).is_some()
+            })
+            .count();
+        if scene.translucent_order_camera == camera
+            && !scene.translucent_order.is_empty()
+            && scene.translucent_order.len() == layer2_count
+        {
             return;
         }
 
@@ -149,7 +159,7 @@ impl WmRenderer {
         }
         if positions.is_empty() {
             scene.translucent_order.clear();
-            scene.translucent_order_camera = camera;
+            // Do not cache an empty result: sections may still be streaming in.
             return;
         }
 

@@ -84,6 +84,42 @@ fn aabb_visible(planes: &CameraPlanes, min: [f32; 3], max: [f32; 3]) -> bool {
     true
 }
 
+fn fallback_graph_texture(gpu: &crate::Gpu, src: &str, label: &str) -> TextureAndView {
+    let size = 32u32;
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let is_moon = src.contains("moon");
+    let color = if is_moon {
+        [220, 230, 255]
+    } else {
+        [255, 240, 150]
+    };
+    let center = (size as f32 - 1.0) * 0.5;
+    let radius = size as f32 * 0.45;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            if dx * dx + dy * dy > radius * radius {
+                continue;
+            }
+            let index = ((y * size + x) * 4) as usize;
+            pixels[index..index + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+    }
+    TextureAndView::from_rgb_bytes(
+        gpu,
+        &pixels,
+        wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        Some(label),
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+    .expect("failed to create fallback graph texture")
+}
+
 pub trait Geometry: Send + Sync {
     fn render<'graph: 'pass, 'pass>(
         &mut self,
@@ -478,20 +514,30 @@ impl RenderGraph {
                         TypeResourceConfig::Blob { .. } => {}
                         TypeResourceConfig::Texture3d { .. } => {}
                         TypeResourceConfig::Texture2d { src } => {
-                            let Some(bytes) = wm
+                            let tav = match wm
                                 .mc
                                 .resource_provider
                                 .get_bytes(&ResourcePath::from(&src[..]))
-                            else {
-                                log::warn!("missing graph texture resource {src}");
-                                continue;
-                            };
-
-                            let Ok(tav) =
-                                TextureAndView::from_image_file_bytes(&wm.gpu, &bytes, resource_id)
-                            else {
-                                log::warn!("failed to decode graph texture resource {src}");
-                                continue;
+                            {
+                                Some(bytes) => match TextureAndView::from_image_file_bytes(
+                                    &wm.gpu,
+                                    &bytes,
+                                    resource_id,
+                                ) {
+                                    Ok(tav) => tav,
+                                    Err(error) => {
+                                        log::warn!(
+                                            "failed to decode graph texture resource {src}: {error}"
+                                        );
+                                        fallback_graph_texture(&wm.gpu, src, resource_id)
+                                    }
+                                },
+                                None => {
+                                    log::warn!(
+                                        "missing graph texture resource {src}; using fallback"
+                                    );
+                                    fallback_graph_texture(&wm.gpu, src, resource_id)
+                                }
                             };
 
                             resources.insert(
@@ -723,6 +769,19 @@ impl RenderGraph {
         pass: &mut wgpu::RenderPass,
         scene: &Scene,
     ) {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let sky = scene.sky_state.load();
+            log::info!(
+                "sky pipelines: scatter={} fog={} sun_moon={} color={:?} brightness={}",
+                self.has_pipeline("sky_scatter"),
+                self.has_pipeline("sky_fog"),
+                self.has_pipeline("sun_moon_cycle"),
+                sky.color,
+                sky.brightness,
+            );
+        }
+
         for pipeline_name in ["sky_scatter", "sky_fog", "sun_moon_cycle"] {
             let Some(bound_pipeline) = self.pipelines.get(pipeline_name) else {
                 continue;
