@@ -48,7 +48,7 @@ struct VertexResult {
     @location(19) color: vec4<f32>
 };
 
-const section_pos: vec3i = vec3i(0, 0, 0);
+var<immediate> section_pos: vec3i;
 
 @vertex
 fn vert(

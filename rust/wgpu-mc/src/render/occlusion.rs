@@ -443,7 +443,9 @@ impl OcclusionCuller {
             pass.set_pipeline(&self.copy_pipeline);
             pass.set_bind_group(0, &copy_bind, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&mip_params(self.size)));
-            pass.dispatch_workgroups(self.size.0.div_ceil(64), self.size.1.div_ceil(64), 1);
+            // Workgroup size is (64, 1, 1): one row per workgroup in Y, so the
+            // Y dispatch must be the number of rows, not rows / 64.
+            pass.dispatch_workgroups(self.size.0.div_ceil(64), self.size.1, 1);
         }
 
         for lod in 1..self.mip_count {
@@ -476,7 +478,7 @@ impl OcclusionCuller {
             pass.set_pipeline(&self.mip_pipeline);
             pass.set_bind_group(0, &mip_bind, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&mip_params(src)));
-            pass.dispatch_workgroups(dst.0.div_ceil(64), dst.1.div_ceil(64), 1);
+            pass.dispatch_workgroups(dst.0.div_ceil(64), dst.1, 1);
         }
 
         {

@@ -232,7 +232,7 @@ impl AppState {
         }
     }
 
-    fn render(&mut self) {
+    fn prepare(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -282,19 +282,9 @@ impl AppState {
         write_matrix(&self.graph, &self.wm, "@mat4_model", &Mat4::IDENTITY);
         set_camera_matrix(2, live_view.to_cols_array());
         set_camera_matrix(0, live_projection.to_cols_array());
+    }
 
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.wm.gpu.device, &self.config);
-                return;
-            }
-            _ => return,
-        };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+    fn draw(&mut self, view: &wgpu::TextureView) {
         let depth = self
             .scene
             .depth_texture
@@ -310,7 +300,7 @@ impl AppState {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("occlusion demo"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -339,8 +329,114 @@ impl AppState {
                 .render_terrain_into_pass_named(&self.wm, &mut pass, &self.scene, "terrain_viewer");
         }
         self.wm.gpu.queue.submit([encoder.finish()]);
-        self.wm.gpu.queue.present(frame);
+    }
 
+    fn render(&mut self) {
+        self.prepare();
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.wm.gpu.device, &self.config);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.draw(&view);
+        self.wm.gpu.queue.present(frame);
+    }
+
+    /// Offscreen one-shot render, used to check the demo without a surface.
+    fn shot(&mut self, path: &std::path::Path) {
+        self.prepare();
+        let width = self.config.width;
+        let height = self.config.height;
+        let texture = self.wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("demo shot"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.draw(&view);
+
+        let padded = (width * 4).div_ceil(256) * 256;
+        let readback = self.wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("demo shot readback"),
+            size: (padded * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .wm
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.wm.gpu.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = self.wm.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        if receiver.recv().ok().and_then(Result::ok).is_none() {
+            return;
+        }
+        let data = slice.get_mapped_range().expect("shot map");
+        let mut ppm = Vec::with_capacity((width * height * 3) as usize + 32);
+        ppm.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+        let mut lit = 0usize;
+        for y in 0..height {
+            let row = &data[(y * padded) as usize..];
+            for x in 0..width {
+                let p = &row[(x * 4) as usize..];
+                let (b, g, r) = (p[0], p[1], p[2]);
+                if !(b == 235 && g == 184 && r == 140) {
+                    lit += 1;
+                }
+                ppm.extend_from_slice(&[r, g, b]);
+            }
+        }
+        drop(data);
+        readback.unmap();
+        std::fs::write(path, &ppm).expect("write shot");
+        eprintln!(
+            "wrote {} ({lit} non-sky pixels of {})",
+            path.display(),
+            width * height
+        );
     }
 }
 
@@ -582,6 +678,12 @@ impl ApplicationHandler for App {
         });
         if let Some(state) = &self.state {
             state.window.set_title(&state.caption());
+        }
+        if let Ok(path) = std::env::var("WGPU_MC_SHOT") {
+            if let Some(state) = &mut self.state {
+                state.shot(std::path::Path::new(&path));
+            }
+            event_loop.exit();
         }
     }
 

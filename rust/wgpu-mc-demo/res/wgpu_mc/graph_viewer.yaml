@@ -22,6 +22,8 @@ pipelines:
     depth: "@texture_depth"
     output: [ "@framebuffer_texture" ]
     blending: premultiplied_alpha_blending
+    immediates:
+      0: "@pc_section_position"
     bind_groups:
       0:
         0: "@mat4_model"
