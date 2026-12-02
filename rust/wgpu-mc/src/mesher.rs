@@ -47,7 +47,7 @@ pub const MAX_PALETTE: usize = 256;
 pub const MAX_RENDER_LAYERS: usize = 256;
 /// Hardcoded while the renderer has no named layer list yet. The kernel and
 /// host code are written against this count and a per-model layer index.
-pub const RENDER_LAYER_COUNT: usize = 1;
+pub const RENDER_LAYER_COUNT: usize = 3;
 /// Four u32 words of range data per job and render layer.
 pub const PARAMS_PER_JOB: usize = RENDER_LAYER_COUNT * 4;
 /// Number of shared full-cube model variants (8 tinted + 56 untinted).
@@ -1163,7 +1163,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(mesher_shared_only))]
-mod gpu;
+pub(crate) mod gpu;
 #[cfg(not(mesher_shared_only))]
 mod models;
 

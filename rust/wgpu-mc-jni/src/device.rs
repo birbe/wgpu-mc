@@ -348,6 +348,7 @@ fn pump_mesher(wm: &WmRenderer) {
     // Safety: the host keeps the scene alive for the lifetime of the renderer.
     let scene = unsafe { &mut *scene };
     wm.submit_chunk_updates(scene);
+    wm.sort_translucent_sections(scene);
 }
 
 #[unsafe(no_mangle)]
@@ -1845,7 +1846,7 @@ pub extern "C" fn render_engine_into_pass(
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
     wm.submit_chunk_updates(scene);
     if let Some(graph) = crate::RENDER_GRAPH.get() {
-        graph.lock().render_terrain_into_pass(pass, scene);
+        graph.lock().render_terrain_into_pass(wm, pass, scene);
     }
 }
 

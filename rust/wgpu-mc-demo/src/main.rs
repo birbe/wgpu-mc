@@ -306,7 +306,7 @@ fn main() {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        graph.render_terrain_into_pass_named(&mut pass, &scene, "terrain_viewer");
+        graph.render_terrain_into_pass_named(&wm, &mut pass, &scene, "terrain_viewer");
     }
 
     encoder.copy_texture_to_buffer(

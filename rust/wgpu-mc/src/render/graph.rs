@@ -1,4 +1,4 @@
-use glam::ivec3;
+use glam::{IVec3, ivec3};
 use linked_hash_map::LinkedHashMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -210,17 +210,24 @@ impl RenderGraph {
     ) {
         self.pipelines.clear();
 
-        for (pipeline_name, pipeline_config) in &self.config.pipelines.pipelines {
+        'pipelines: for (pipeline_name, pipeline_config) in &self.config.pipelines.pipelines {
             let mut owned_bind_group_layouts: Vec<wgpu::BindGroupLayout> = Vec::new();
             for (_slot, def) in &pipeline_config.bind_groups {
                 if let BindGroupDef::Entries(entries) = def {
-                    let layout_entries = entries
+                    let Some(layout_entries) = entries
                         .iter()
                         .map(|(index, resource_id)| {
-                            let resource = self.resources.get(resource_id).unwrap();
-                            resource.get_bind_group_layout_entry(*index as u32)
+                            self.resources.get(resource_id).map(|resource| {
+                                resource.get_bind_group_layout_entry(*index as u32)
+                            })
                         })
-                        .collect::<Vec<wgpu::BindGroupLayoutEntry>>();
+                        .collect::<Option<Vec<wgpu::BindGroupLayoutEntry>>>()
+                    else {
+                        log::warn!(
+                            "skipping pipeline {pipeline_name}: a bind group resource is missing"
+                        );
+                        continue 'pipelines;
+                    };
                     owned_bind_group_layouts.push(wm.gpu.device.create_bind_group_layout(
                         &wgpu::BindGroupLayoutDescriptor {
                             label: None,
@@ -305,8 +312,9 @@ impl RenderGraph {
                     immediate_size,
                 });
 
+            let shader_name = pipeline_config.shader.as_deref().unwrap_or(pipeline_name);
             let Some(shader) = WgslShader::init(
-                &ResourcePath(format!("wgpu_mc:shaders/{}.wgsl", pipeline_name)),
+                &ResourcePath(format!("wgpu_mc:shaders/{shader_name}.wgsl")),
                 &*wm.mc.resource_provider,
                 &wm.gpu.device,
                 "frag".into(),
@@ -317,7 +325,10 @@ impl RenderGraph {
             };
 
             let vertex_buffer = match &pipeline_config.geometry[..] {
-                "@geo_terrain" => vec![],
+                "@geo_terrain"
+                | "@geo_terrain_solid"
+                | "@geo_terrain_cutout"
+                | "@geo_terrain_translucent" => vec![],
                 "@geo_entities" => vec![EntityVertex::desc(), InstanceVertex::desc()],
                 "@geo_quad" => vec![QuadVertex::desc()],
                 "@geo_sun_moon" => vec![SunMoonVertex::desc()],
@@ -370,15 +381,21 @@ impl RenderGraph {
                             // for Minecraft's own pipelines.
                             let engine_no_depth =
                                 std::env::var_os("WGPU_MC_ENGINE_NO_DEPTH").is_some();
+                            let sky_overlay = matches!(
+                                pipeline_config.geometry.as_str(),
+                                "@geo_sky_scatter" | "@geo_sky_fog" | "@geo_sun_moon"
+                            );
                             wgpu::DepthStencilState {
                                 format: self.depth_format,
-                                depth_write_enabled: Some(!engine_no_depth),
+                                depth_write_enabled: Some(
+                                    !engine_no_depth && pipeline_config.depth_write,
+                                ),
                                 // Terrain models contain coplanar overlay faces
                                 // (e.g. grass_block_side_overlay). They must pass
                                 // the depth test after the base face writes, so
                                 // compare with or-equal. The direction comes from
                                 // the target pass (reversed-Z in Minecraft).
-                                depth_compare: Some(if engine_no_depth {
+                                depth_compare: Some(if engine_no_depth || sky_overlay {
                                     wgpu::CompareFunction::Always
                                 } else {
                                     self.depth_compare
@@ -538,15 +555,44 @@ impl RenderGraph {
     ///
     /// This is the integration step A hook: Minecraft owns the pass/attachments,
     /// while wgpu-mc owns the terrain pipeline, meshes, and draw list.
-    pub fn render_terrain_into_pass(&self, pass: &mut wgpu::RenderPass, scene: &Scene) {
-        self.render_terrain_into_pass_named(pass, scene, "terrain");
+    pub fn render_terrain_into_pass(
+        &self,
+        wm: &WmRenderer,
+        pass: &mut wgpu::RenderPass,
+        scene: &Scene,
+    ) {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::info!(
+                "engine terrain layers: solid={} cutout={} translucent={}",
+                self.has_pipeline("terrain_solid"),
+                self.has_pipeline("terrain_cutout"),
+                self.has_pipeline("terrain_translucent"),
+            );
+        }
+        self.render_sky_into_pass(wm, pass, scene);
+        self.render_terrain_layer(wm, pass, scene, "terrain_solid", Some(0));
+        self.render_terrain_layer(wm, pass, scene, "terrain_cutout", Some(1));
+        self.render_terrain_layer(wm, pass, scene, "terrain_translucent", Some(2));
     }
 
     pub fn render_terrain_into_pass_named(
         &self,
+        wm: &WmRenderer,
         pass: &mut wgpu::RenderPass,
         scene: &Scene,
         pipeline_name: &str,
+    ) {
+        self.render_terrain_layer(wm, pass, scene, pipeline_name, None);
+    }
+
+    fn render_terrain_layer(
+        &self,
+        _wm: &WmRenderer,
+        pass: &mut wgpu::RenderPass,
+        scene: &Scene,
+        pipeline_name: &str,
+        layer_filter: Option<usize>,
     ) {
         let Some(bound_pipeline) = self.pipelines.get(pipeline_name) else {
             return;
@@ -587,7 +633,6 @@ impl RenderGraph {
 
         let mut drawn_sections = 0usize;
         let mut drawn_indices = 0u64;
-        let mut layer_indices = [0u64; 3];
         let planes = camera_planes();
         // Resolve the section-position immediate once. Building a HashMap and
         // a fresh Vec per section showed up as allocation churn at ~10k draws
@@ -599,8 +644,24 @@ impl RenderGraph {
                 (resource == "@pc_section_position").then_some(*offset as u32)
             });
 
-        for (pos, section) in sections.iter() {
+        let draw_sections: Vec<(&IVec3, &crate::mc::chunk::Section)> =
+            if layer_filter == Some(2) && !scene.translucent_order.is_empty() {
+                scene
+                    .translucent_order
+                    .iter()
+                    .filter_map(|pos| sections.get(pos).map(|section| (pos, section)))
+                    .collect()
+            } else {
+                sections.iter().collect()
+            };
+
+        for (pos, section) in draw_sections {
             if section.layers.iter().all(Option::is_none) {
+                continue;
+            }
+            if layer_filter
+                .is_some_and(|index| section.layers.get(index).is_none_or(Option::is_none))
+            {
                 continue;
             }
             let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
@@ -624,10 +685,12 @@ impl RenderGraph {
             }
             let mut drew = false;
             for (layer_index, layer) in section.layers.iter().enumerate() {
+                if layer_filter.is_some_and(|index| index != layer_index) {
+                    continue;
+                }
                 if let Some(layer) = layer {
                     let indices = (layer.index_range.end - layer.index_range.start) as u64;
                     drawn_indices += indices;
-                    layer_indices[layer_index] += indices;
                     pass.draw_indexed(
                         layer.index_range.clone(),
                         0,
@@ -645,15 +708,115 @@ impl RenderGraph {
         let frame = TERRAIN_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if frame % 300 == 0 {
             log::info!(
-                "engine terrain frame {frame}: sections={} width={} drawn={drawn_sections} indices={drawn_indices} solid={} cutout={} transparent={} buffer={:.1}/{:.1} MiB cam={camera_pos:?}",
+                "engine terrain frame {frame} layer={layer_filter:?}: sections={} width={} drawn={drawn_sections} indices={drawn_indices} buffer={:.1}/{:.1} MiB cam={camera_pos:?}",
                 sections.iter().count(),
                 sections.width(),
-                layer_indices[0],
-                layer_indices[1],
-                layer_indices[2],
                 sections.allocated_words() as f64 * 4.0 / (1024.0 * 1024.0),
                 sections.capacity_words() as f64 * 4.0 / (1024.0 * 1024.0),
             );
+        }
+    }
+
+    fn render_sky_into_pass(
+        &self,
+        wm: &WmRenderer,
+        pass: &mut wgpu::RenderPass,
+        scene: &Scene,
+    ) {
+        for pipeline_name in ["sky_scatter", "sky_fog", "sun_moon_cycle"] {
+            let Some(bound_pipeline) = self.pipelines.get(pipeline_name) else {
+                continue;
+            };
+            let Some(pipeline_config) = self.config.pipelines.pipelines.get(pipeline_name) else {
+                continue;
+            };
+
+            pass.set_pipeline(&bound_pipeline.pipeline);
+            for (index, bind_group) in &bound_pipeline.bind_groups {
+                match bind_group {
+                    WmBindGroup::Resource(_) => {}
+                    WmBindGroup::Custom(bind_group) => {
+                        pass.set_bind_group(*index, bind_group, &[]);
+                    }
+                }
+            }
+            set_push_constants(
+                pipeline_config,
+                pass,
+                Some(get_environmental_push_constants(scene)),
+            );
+
+            match pipeline_config.geometry.as_str() {
+                "@geo_sky_scatter" => {
+                    let (vertices, indices) = SkyVertex::load_vertex_light_sky();
+                    let vertex_buffer =
+                        wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                            label: Some("light sky vertices"),
+                            contents: bytemuck::cast_slice(&vertices),
+                            usage: BufferUsages::VERTEX,
+                        });
+                    let index_buffer = wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                        label: Some("light sky indices"),
+                        contents: bytemuck::cast_slice(&indices),
+                        usage: BufferUsages::INDEX,
+                    });
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.set_index_buffer(index_buffer.slice(..), IndexFormat::Uint32);
+                    pass.draw_indexed(0..24, 0, 0..1);
+
+                    let (vertices, indices) = SkyVertex::load_vertex_dark_sky();
+                    let vertex_buffer =
+                        wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                            label: Some("dark sky vertices"),
+                            contents: bytemuck::cast_slice(&vertices),
+                            usage: BufferUsages::VERTEX,
+                        });
+                    let index_buffer = wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                        label: Some("dark sky indices"),
+                        contents: bytemuck::cast_slice(&indices),
+                        usage: BufferUsages::INDEX,
+                    });
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.set_index_buffer(index_buffer.slice(..), IndexFormat::Uint32);
+                    pass.draw_indexed(0..24, 0, 0..1);
+                }
+                "@geo_sky_fog" => {
+                    let (vertices, indices) = SkyVertex::load_fog_sphere();
+                    let vertex_buffer =
+                        wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                            label: Some("sky fog vertices"),
+                            contents: bytemuck::cast_slice(&vertices),
+                            usage: BufferUsages::VERTEX,
+                        });
+                    let index_buffer = wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                        label: Some("sky fog indices"),
+                        contents: bytemuck::cast_slice(&indices),
+                        usage: BufferUsages::INDEX,
+                    });
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.set_index_buffer(index_buffer.slice(..), IndexFormat::Uint32);
+                    pass.draw_indexed(0..51, 0, 0..1);
+                }
+                "@geo_sun_moon" => {
+                    let sun_buffer = wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                        label: Some("sun vertices"),
+                        contents: bytemuck::cast_slice(&SunMoonVertex::load_vertex_sun()),
+                        usage: BufferUsages::VERTEX,
+                    });
+                    let moon_buffer = wm.gpu.device.create_buffer_init(&BufferInitDescriptor {
+                        label: Some("moon vertices"),
+                        contents: bytemuck::cast_slice(&SunMoonVertex::load_vertex_moon(
+                            scene.sky_state.load().moon_phase,
+                        )),
+                        usage: BufferUsages::VERTEX,
+                    });
+                    pass.set_vertex_buffer(0, sun_buffer.slice(..));
+                    pass.draw(0..6, 0..1);
+                    pass.set_vertex_buffer(0, moon_buffer.slice(..));
+                    pass.draw(0..6, 0..1);
+                }
+                _ => {}
+            }
         }
     }
 

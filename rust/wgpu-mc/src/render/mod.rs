@@ -5,3 +5,4 @@ pub mod shader;
 pub mod shaderpack;
 pub mod sky;
 pub mod texture_array;
+pub mod translucency;

@@ -84,6 +84,8 @@ pub struct WmRenderer {
     pub mc: MinecraftState,
     pub mesher: Mesher,
     pub chunk_update_queue: (Sender<ChunkUpdateData>, Receiver<ChunkUpdateData>),
+    pub translucency_sorter:
+        parking_lot::Mutex<Option<crate::render::translucency::RadixSorter>>,
 }
 
 impl WmRenderer {
@@ -105,6 +107,7 @@ impl WmRenderer {
             gpu: display,
             mc,
             chunk_update_queue: (sender, receiver),
+            translucency_sorter: parking_lot::Mutex::new(None),
         }
     }
 
@@ -119,6 +122,52 @@ impl WmRenderer {
 
     pub fn submit_chunk_updates(&self, scene: &mut Scene) {
         self.mesher.submit_chunk_updates(self, scene);
+    }
+
+    /// Recompute the back-to-front section order for the translucent terrain
+    /// layer. This is intentionally cached until the camera crosses a section
+    /// boundary because it runs a GPU sort and copies the order back.
+    pub fn sort_translucent_sections(&self, scene: &mut Scene) {
+        let camera = scene.camera_section_pos;
+        if scene.translucent_order_camera == camera && !scene.translucent_order.is_empty() {
+            return;
+        }
+
+        let mut positions = Vec::new();
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for (pos, section) in scene.section_storage.iter() {
+            if section.layers.get(2).and_then(|layer| layer.as_ref()).is_none() {
+                continue;
+            }
+            let dx = (pos.x - camera.x) as i64;
+            let dz = (pos.z - camera.y) as i64;
+            let distance = (dx * dx + dz * dz).min(u32::MAX as i64) as u32;
+            positions.push(*pos);
+            keys.push(u32::MAX - distance);
+            values.push(values.len() as u32);
+        }
+        if positions.is_empty() {
+            scene.translucent_order.clear();
+            scene.translucent_order_camera = camera;
+            return;
+        }
+
+        log::info!(
+            "translucent section sort: {} sections at camera {:?}",
+            positions.len(),
+            camera
+        );
+        let mut sorter = self.translucency_sorter.lock();
+        let sorter = sorter.get_or_insert_with(|| {
+            crate::render::translucency::RadixSorter::new(&self.gpu)
+        });
+        let sorted = sorter.sort(&self.gpu, &keys, &values);
+        scene.translucent_order = sorted
+            .into_iter()
+            .filter_map(|index| positions.get(index as usize).copied())
+            .collect();
+        scene.translucent_order_camera = camera;
     }
 
     /// Explicit blocking drain for offline rendering/tests. Interactive callers

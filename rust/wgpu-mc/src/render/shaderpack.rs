@@ -143,6 +143,10 @@ fn blend_default() -> String {
     "alpha_blending".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BindGroupDef {
@@ -154,10 +158,17 @@ pub enum BindGroupDef {
 pub struct PipelineConfig {
     pub geometry: String,
 
+    /// Shader name to load, defaulting to the pipeline name.
+    #[serde(default)]
+    pub shader: Option<String>,
+
     #[serde(default)]
     pub output: Vec<String>,
 
     pub depth: Option<String>,
+
+    #[serde(default = "default_true")]
+    pub depth_write: bool,
 
     #[serde(default)]
     pub clear: bool,

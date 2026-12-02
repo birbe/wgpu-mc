@@ -383,7 +383,7 @@ impl BlockMesher for GpuBlockMesher {
     }
 }
 
-pub(super) fn block_shader_source() -> String {
+pub(crate) fn block_shader_source() -> String {
     let spv = include_bytes!(env!("mesher_gpu.spv"));
     let module =
         naga::front::spv::parse_u8_slice(spv, &Default::default()).expect("invalid mesher SPIR-V");

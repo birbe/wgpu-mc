@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use chunk::SectionStorage;
-use glam::{IVec2, ivec2};
+use glam::{IVec2, IVec3, ivec2};
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::multipart::StateValue;
 
@@ -219,7 +219,7 @@ pub struct BlockInstance {
     pub block: MultipartOrMesh,
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SkyState {
     pub color: [f32; 3],
     pub angle: f32,
@@ -228,7 +228,19 @@ pub struct SkyState {
     pub moon_phase: i32,
 }
 
-#[derive(Default, Clone)]
+impl Default for SkyState {
+    fn default() -> Self {
+        Self {
+            color: [0.47, 0.65, 1.0],
+            angle: 0.0,
+            brightness: 1.0,
+            star_shimmer: 0.0,
+            moon_phase: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct RenderEffectsData {
     pub fog_start: f32,
     pub fog_end: f32,
@@ -236,6 +248,19 @@ pub struct RenderEffectsData {
     pub fog_color: [f32; 4],
     pub color_modulator: [f32; 4],
     pub dimension_fog_color: [f32; 4],
+}
+
+impl Default for RenderEffectsData {
+    fn default() -> Self {
+        Self {
+            fog_start: 512.0,
+            fog_end: 1024.0,
+            fog_shape: 0.0,
+            fog_color: [0.47, 0.65, 1.0, 1.0],
+            color_modulator: [1.0, 1.0, 1.0, 1.0],
+            dimension_fog_color: [0.47, 0.65, 1.0, 0.0],
+        }
+    }
 }
 
 pub struct Scene {
@@ -249,6 +274,11 @@ pub struct Scene {
     pub sky_state: ArcSwap<SkyState>,
 
     pub render_effects: ArcSwap<RenderEffectsData>,
+
+    /// Back-to-front section order for the translucent terrain layer, produced
+    /// by the GPU radix sorter.
+    pub translucent_order: Vec<IVec3>,
+    pub translucent_order_camera: IVec2,
 
     pub depth_texture: wgpu::Texture,
 }
@@ -292,6 +322,8 @@ impl Scene {
             entity_instances: HashMap::new(),
             sky_state: Default::default(),
             render_effects: Default::default(),
+            translucent_order: Vec::new(),
+            translucent_order_camera: ivec2(i32::MIN, i32::MIN),
             depth_texture: wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: framebuffer_size,

@@ -8,10 +8,111 @@ resources:
     type: texture_2d
     src: "minecraft:textures/environment/moon_phases.png"
 pipelines:
+  sky_scatter:
+    depth: "@texture_depth"
+    depth_write: false
+    shader: sky_scatter
+    geometry: "@geo_sky_scatter"
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@mat4_perspective"
+        1: "@mat4_view"
+        2: "@mat4_model"
+    immediates:
+      0: "@pc_environment_data"
+  sky_fog:
+    depth: "@texture_depth"
+    depth_write: false
+    shader: sky_fog
+    geometry: "@geo_sky_fog"
+    output: ["@framebuffer_texture"]
+    blending: alpha_blending
+    bind_groups:
+      0:
+        0: "@mat4_perspective"
+        1: "@mat4_view"
+        2: "@mat4_model"
+    immediates:
+      0: "@pc_environment_data"
+  sun_moon_cycle:
+    depth: "@texture_depth"
+    depth_write: false
+    shader: sun_moon_cycle
+    geometry: "@geo_sun_moon"
+    output: ["@framebuffer_texture"]
+    blending: color_add_alpha_blending
+    bind_groups:
+      0:
+        0: "@mat4_perspective"
+        1: "@mat4_view"
+        2: "@mat4_model"
+        3: "@texture_sky_sun"
+        4: "@texture_sky_moon"
+        5: "@sampler"
+    immediates:
+      0: "@pc_environment_data"
   terrain:
+    shader: terrain
     geometry: "@geo_terrain"
     depth: "@texture_depth"
-    output: [ "@framebuffer_texture" ]
+    output: ["@framebuffer_texture"]
+    blending: premultiplied_alpha_blending
+    bind_groups:
+      0:
+        0: "@mat4_model"
+        1: "@mat4_view"
+        2: "@mat4_perspective"
+        3: "@texture_block_array"
+        4: "@sampler"
+        5: "@texture_lightmap"
+        6: "@lightmap_sampler"
+      1: "@bg_ssbo_chunks"
+    immediates:
+      0: "@pc_section_position"
+  terrain_solid:
+    shader: terrain
+    geometry: "@geo_terrain_solid"
+    depth: "@texture_depth"
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@mat4_model"
+        1: "@mat4_view"
+        2: "@mat4_perspective"
+        3: "@texture_block_array"
+        4: "@sampler"
+        5: "@texture_lightmap"
+        6: "@lightmap_sampler"
+      1: "@bg_ssbo_chunks"
+    immediates:
+      0: "@pc_section_position"
+  terrain_cutout:
+    shader: terrain
+    geometry: "@geo_terrain_cutout"
+    depth: "@texture_depth"
+    output: ["@framebuffer_texture"]
+    blending: replace
+    bind_groups:
+      0:
+        0: "@mat4_model"
+        1: "@mat4_view"
+        2: "@mat4_perspective"
+        3: "@texture_block_array"
+        4: "@sampler"
+        5: "@texture_lightmap"
+        6: "@lightmap_sampler"
+      1: "@bg_ssbo_chunks"
+    immediates:
+      0: "@pc_section_position"
+  terrain_translucent:
+    shader: terrain
+    geometry: "@geo_terrain_translucent"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
     blending: premultiplied_alpha_blending
     bind_groups:
       0:

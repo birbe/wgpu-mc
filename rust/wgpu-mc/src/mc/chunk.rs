@@ -199,6 +199,10 @@ impl SectionStorage {
     pub fn iter(&self) -> std::collections::hash_map::Iter<'_, IVec3, Section> {
         self.storage.iter()
     }
+
+    pub fn get(&self, pos: &IVec3) -> Option<&Section> {
+        self.storage.get(pos)
+    }
 }
 
 fn log_section_buffer_full(pos: IVec3) {

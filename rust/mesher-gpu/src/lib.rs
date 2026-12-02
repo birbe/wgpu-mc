@@ -269,6 +269,61 @@ pub fn engine_mesh(
     );
 }
 
+/// Basic LSD radix sort, histogram pass. Four bits per pass.
+#[spirv(compute(threads(64)))]
+pub fn radix_sort_count(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] keys: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] counts: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] params: &[u32],
+) {
+    let count = params[0] as usize;
+    let shift = params[1];
+    let gid = id.x as usize;
+    if gid >= count {
+        return;
+    }
+    let digit = ((keys[gid] >> shift) & 0xF) as usize;
+    unsafe {
+        atomic_i_add::<
+            u32,
+            { shared_mesh::ATOMIC_SCOPE_DEVICE },
+            { shared_mesh::ATOMIC_SEMANTICS_UNIFORM },
+        >(&mut counts[digit], 1);
+    }
+}
+
+/// Basic LSD radix sort, scatter pass. The host supplies the per-digit prefix
+/// offsets after reading the histogram.
+#[spirv(compute(threads(64)))]
+pub fn radix_sort_scatter(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] keys: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] values: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] out_keys: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out_values: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] offsets: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] params: &[u32],
+) {
+    let count = params[0] as usize;
+    let shift = params[1];
+    let gid = id.x as usize;
+    if gid >= count {
+        return;
+    }
+    let key = keys[gid];
+    let digit = ((key >> shift) & 0xF) as usize;
+    let dst = unsafe {
+        atomic_i_add::<
+            u32,
+            { shared_mesh::ATOMIC_SCOPE_DEVICE },
+            { shared_mesh::ATOMIC_SEMANTICS_UNIFORM },
+        >(&mut offsets[digit], 1)
+    } as usize;
+    out_keys[dst] = key;
+    out_values[dst] = values[gid];
+}
+
 /// Per-section window into the batched tint table.
 struct JobTints<'a> {
     colors: &'a [u32],

@@ -143,29 +143,48 @@ impl TextureArray {
                 dst.copy_from_slice(src);
             }
 
-            wm.gpu.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.texture.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer as u32,
+            let mip_levels = self.texture.texture.mip_level_count();
+            let mut mip_data = padded;
+            let mut mip_size = LAYER_SIZE;
+            for mip_level in 0..mip_levels {
+                wm.gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture.texture,
+                        mip_level,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &padded,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(LAYER_SIZE * 4),
-                    rows_per_image: Some(LAYER_SIZE),
-                },
-                Extent3d {
-                    width: LAYER_SIZE,
-                    height: LAYER_SIZE,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    &mip_data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(mip_size * 4),
+                        rows_per_image: Some(mip_size),
+                    },
+                    Extent3d {
+                        width: mip_size,
+                        height: mip_size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                if mip_level + 1 < mip_levels {
+                    let image = RgbaImage::from_raw(mip_size, mip_size, mip_data)
+                        .expect("mip data must match its dimensions");
+                    let next_size = (mip_size / 2).max(1);
+                    let next = image::imageops::resize(
+                        &image,
+                        next_size,
+                        next_size,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    mip_size = next_size;
+                    mip_data = next.into_raw();
+                }
+            }
         }
     }
 }
@@ -191,8 +210,9 @@ impl TextureManager {
             address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            lod_max_clamp: 32.0,
             ..Default::default()
         });
 
