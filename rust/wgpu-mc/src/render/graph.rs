@@ -377,7 +377,9 @@ impl RenderGraph {
                     bind_group_layouts: &bind_group_layouts,
                     immediate_size,
                 });
-
+            
+            //AGENT: I changed PipelineConfig and how it handles shaders. Fix how shaders are initialized here.
+            
             let shader_name = pipeline_config.shader.as_deref().unwrap_or(pipeline_name);
             let Some(shader) = WgslShader::init(
                 &ResourcePath(format!("wgpu_mc:shaders/{shader_name}.wgsl")),
@@ -391,16 +393,10 @@ impl RenderGraph {
             };
 
             let vertex_buffer = match &pipeline_config.geometry[..] {
-                "@geo_terrain"
-                | "@geo_terrain_solid"
+                "@geo_terrain_solid"
                 | "@geo_terrain_cutout"
                 | "@geo_terrain_translucent" => vec![],
-                "@geo_entities" => vec![EntityVertex::desc(), InstanceVertex::desc()],
                 "@geo_quad" => vec![QuadVertex::desc()],
-                "@geo_sun_moon" => vec![SunMoonVertex::desc()],
-                "@geo_sky_scatter" | "@geo_sky_stars" | "@geo_sky_fog" => {
-                    vec![SkyVertex::desc()]
-                }
                 _ => {
                     match geometry_vertex_layouts
                         .as_ref()
@@ -458,6 +454,7 @@ impl RenderGraph {
                         .collect::<Vec<_>>(),
                 })
             };
+            
 
             let render_pipeline =
                 wm.gpu
@@ -1312,42 +1309,9 @@ impl RenderGraph {
                         }
                     }
 
-                    render_pass.set_index_buffer(
-                        scene.chunk_buffer.buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-
                     let sections = &scene.section_storage;
-                    let camera_pos = scene.camera_section_pos;
-                    for (pos, section) in sections.iter() {
-                        let rel_pos = ivec3(pos.x - camera_pos.x, pos.y, pos.z - camera_pos.y);
-                        let a: Vec3<f32> =
-                            [rel_pos.x as f32, rel_pos.y as f32, rel_pos.z as f32].into();
-                        let b: Vec3<f32> = a + Vec3::new(1.0, 1.0, 1.0);
 
-                        let bounds: AABB<f32> =
-                            AABB::new((a * 16.0).into_array(), (b * 16.0).into_array());
-
-                        if !bounds.coherent_test_against_frustum(frustum, 0).0 {
-                            continue;
-                        }
-                        let mut pc: HashMap<String, (Vec<u8>, ShaderStages)> = HashMap::new();
-                        pc.insert(
-                            "@pc_section_position".to_string(),
-                            (
-                                bytemuck::cast_slice(&rel_pos.to_array()).to_vec(),
-                                ShaderStages::VERTEX,
-                            ),
-                        );
-                        set_push_constants(pipeline_config, &mut render_pass, Some(pc));
-                        for layer in section.layers.iter().flatten() {
-                            render_pass.draw_indexed(
-                                layer.index_range.clone(),
-                                0,
-                                layer.vertex_range.start..layer.vertex_range.start + 1,
-                            );
-                        }
-                    }
+                    render_pass.draw_mesh_tasks(sections);
                 }
                 "@geo_entities" => {
                     render_pass.set_pipeline(&bound_pipeline.pipeline);

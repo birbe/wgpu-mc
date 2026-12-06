@@ -89,10 +89,9 @@ pub struct SectionStorage {
     allocator: RangeAllocator<u32>,
     width: i32,
     capacity_words: u32,
-    /// Bumped whenever ranges or contents change, so cached GPU products
-    /// (such as the sorted translucent buffers) know to rebuild.
     revision: u64,
 }
+
 impl SectionStorage {
     pub fn new(range: u32) -> Self {
         SectionStorage {

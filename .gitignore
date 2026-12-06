@@ -41,3 +41,6 @@ target/
 
 # nix
 result
+
+# generated slang -> MSL output
+rust/wgpu-mc/shaders/gen/

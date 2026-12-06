@@ -186,18 +186,16 @@ const _: () = {
     assert!(MAX_INDICES == MAX_VERTICES / 4 * 6);
 };
 
-/// A single Hi-Z mip, written by [`hiz_next_mip`].
-///
-/// The terrain pass is reversed-Z: 1.0 is the near plane and 0.0 is the far
-/// plane, so "farther" is a *smaller* value. Every mip is therefore a
-/// conservative **min** reduction: one texel stores the depth of the farthest
-/// solid surface in its tile.
-type DepthTex = Image!(2D, format=r32f, sampled=false);
+/// The Hi-Z chain, written by [`hiz_copy_depth`] and [`hiz_next_mip`] as a 2D
+/// texture array with one mip level: layer `i` stores mip level `i`. This
+/// gives each kernel a single flat image binding; the mip being generated is
+/// a layer index (dynamically uniform, from the push constants), which
+/// sidesteps wgpu/naga's lack of storage-image binding arrays.
+type HizChainStorage = Image!(2D, format=r32f, sampled=false, arrayed=true);
 
-/// The full Hi-Z chain, read by [`occlusion_cull`]. This is a sampled R32Float
-/// texture with `mip_count` levels; `fetch_with_lod` reads a texel from an
-/// explicit level without a sampler.
-type HizChain = Image!(2D, type=f32, components=1, sampled);
+/// The same chain, sampled for texel fetches by [`occlusion_cull`]. Layer `i`
+/// takes the place of mip level `i`.
+type HizChain = Image!(2D, type=f32, components=1, sampled, arrayed=true);
 
 /// Push constants shared by the culling dispatch.
 #[repr(C)]
@@ -253,7 +251,8 @@ pub fn occlusion_cull(
     // same space as `view_projection`, w is unused. i32 so negative sections
     // work without reinterpreting.
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] section_coords: &[IVec4],
-    // Mip chain of the solid-only depth prepass, level 0 = full resolution.
+    // The Hi-Z chain; layer i stores mip level i of the solid-only depth
+    // prepass, layer 0 = full resolution.
     #[spirv(descriptor_set = 0, binding = 1)] hiz: &HizChain,
     // Indices into `section_coords` that survived the test.
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] sections_out: &mut [u32],
@@ -401,10 +400,10 @@ pub fn occlusion_cull(
     // Every mip texel is a min over its tile, so the min over the covered
     // texels is the farthest solid depth anywhere in the rect. Reversed-Z:
     // the box's nearest point is its *largest* NDC z.
-    let d00: f32 = hiz.fetch_with_lod(UVec2::new(tx0, ty0), lod);
-    let d10: f32 = hiz.fetch_with_lod(UVec2::new(tx1, ty0), lod);
-    let d01: f32 = hiz.fetch_with_lod(UVec2::new(tx0, ty1), lod);
-    let d11: f32 = hiz.fetch_with_lod(UVec2::new(tx1, ty1), lod);
+    let d00: f32 = hiz.fetch(UVec3::new(tx0, ty0, lod));
+    let d10: f32 = hiz.fetch(UVec3::new(tx1, ty0, lod));
+    let d01: f32 = hiz.fetch(UVec3::new(tx0, ty1, lod));
+    let d11: f32 = hiz.fetch(UVec3::new(tx1, ty1, lod));
     let farthest_solid = d00.min(d10).min(d01).min(d11);
     if ndc_max[2] + 1.0e-5 < farthest_solid {
         // Even the nearest corner is behind the solid surface in every covered
@@ -430,12 +429,12 @@ pub struct HizCopyParams {
 
 const _: () = assert!(core::mem::size_of::<HizCopyParams>() == 16);
 
-/// Copy the depth prepass into level 0 of the Hi-Z chain.
+/// Copy the depth prepass into layer 0 of the Hi-Z chain.
 #[spirv(compute(threads(64)))]
 pub fn hiz_copy_depth(
     #[spirv(global_invocation_id)] id: UVec3,
     #[spirv(descriptor_set = 0, binding = 0)] depth: &DepthSource,
-    #[spirv(descriptor_set = 0, binding = 1)] out: &DepthTex,
+    #[spirv(descriptor_set = 0, binding = 1)] out: &HizChainStorage,
     #[spirv(push_constant)] params: &HizCopyParams,
 ) {
     if id.x >= params.size.x || id.y >= params.size.y {
@@ -443,7 +442,7 @@ pub fn hiz_copy_depth(
     }
     let d: f32 = depth.fetch(UVec2::new(id.x, id.y));
     unsafe {
-        out.write(UVec2::new(id.x, id.y), d);
+        out.write(UVec3::new(id.x, id.y, 0), d);
     }
 }
 
@@ -451,27 +450,42 @@ pub fn hiz_copy_depth(
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct HizMipParams {
-    /// Size of the source (larger) mip in texels.
-    pub source_size: UVec2,
-    pub _pad: UVec2,
+    /// The mip being generated, as a chain layer index. Its source is layer
+    /// `dst_mip - 1`. Must be at least 1; the dispatch is a no-op for 0.
+    pub dst_mip: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<HizMipParams>() == 16);
+const _: () = assert!(core::mem::size_of::<HizMipParams>() == 4);
 
-/// Build the next Hi-Z level by min-reducing a 2x2 footprint of `bigger`.
+/// Build the next Hi-Z level by min-reducing a 2x2 footprint of the previous
+/// level.
 ///
-/// The engine binds a storage view of level `n` and level `n + 1` and
-/// dispatches this once per level. Odd source dimensions are handled by
-/// clamping the footprint, so the last destination texel can cover a single
-/// source column/row.
+/// The host binds the chain once as a single read-write storage view (2D
+/// array, layer `i` = mip level `i`) and dispatches once per level with
+/// `dst_mip` in the immediate data. The invocation reads layer `dst_mip - 1`
+/// and writes layer `dst_mip`. The source mip's size is derived from the
+/// texture's base size (`query_size`), so nothing else needs to be pushed per
+/// dispatch. Odd source dimensions are handled by clamping the footprint, so
+/// the last destination texel can cover a single source column/row.
 #[spirv(compute(threads(64)))]
 pub fn hiz_next_mip(
     #[spirv(global_invocation_id)] id: UVec3,
-    #[spirv(descriptor_set = 0, binding = 0)] bigger: &DepthTex,
-    #[spirv(descriptor_set = 0, binding = 1)] smaller: &DepthTex,
+    // The full Hi-Z chain: layer i stores mip level i.
+    #[spirv(descriptor_set = 0, binding = 0)] chain: &HizChainStorage,
     #[spirv(push_constant)] params: &HizMipParams,
 ) {
-    let size = params.source_size;
+    if params.dst_mip == 0 {
+        return;
+    }
+    let layer = params.dst_mip;
+
+    // query_size on an arrayed image returns (width, height, layer count) of
+    // the base level. Layer i's mip is max(1, base >> i), so the source mip
+    // (layer - 1) is max(1, base >> (layer - 1)).
+    let base = chain.query_size::<UVec3>();
+    let shift = layer - 1;
+    let size = UVec2::new((base.x >> shift).max(1), (base.y >> shift).max(1));
+
     let x0 = id.x * 2;
     let y0 = id.y * 2;
     if x0 >= size.x || y0 >= size.y {
@@ -480,10 +494,10 @@ pub fn hiz_next_mip(
     let x1 = (x0 + 1).min(size.x - 1);
     let y1 = (y0 + 1).min(size.y - 1);
 
-    let c00: f32 = bigger.read(UVec2::new(x0, y0));
-    let c10: f32 = bigger.read(UVec2::new(x1, y0));
-    let c01: f32 = bigger.read(UVec2::new(x0, y1));
-    let c11: f32 = bigger.read(UVec2::new(x1, y1));
+    let c00: f32 = chain.read(UVec3::new(x0, y0, layer - 1));
+    let c10: f32 = chain.read(UVec3::new(x1, y0, layer - 1));
+    let c01: f32 = chain.read(UVec3::new(x0, y1, layer - 1));
+    let c11: f32 = chain.read(UVec3::new(x1, y1, layer - 1));
 
     // Reversed-Z: the farthest surface is the smallest depth. A mip's size is
     // floor(source / 2), so when the source dimension is odd the leftover
@@ -501,22 +515,22 @@ pub fn hiz_next_mip(
         && y0 + 2 < size.y;
     if last_x {
         let x2 = x0 + 2;
-        let e0: f32 = bigger.read(UVec2::new(x2, y0));
-        let e1: f32 = bigger.read(UVec2::new(x2, y1));
+        let e0: f32 = chain.read(UVec3::new(x2, y0, layer - 1));
+        let e1: f32 = chain.read(UVec3::new(x2, y1, layer - 1));
         farthest = farthest.min(e0).min(e1);
     }
     if last_y {
         let y2 = y0 + 2;
-        let e0: f32 = bigger.read(UVec2::new(x0, y2));
-        let e1: f32 = bigger.read(UVec2::new(x1, y2));
+        let e0: f32 = chain.read(UVec3::new(x0, y2, layer - 1));
+        let e1: f32 = chain.read(UVec3::new(x1, y2, layer - 1));
         farthest = farthest.min(e0).min(e1);
     }
     if last_x && last_y {
-        let e: f32 = bigger.read(UVec2::new(x0 + 2, y0 + 2));
+        let e: f32 = chain.read(UVec3::new(x0 + 2, y0 + 2, layer - 1));
         farthest = farthest.min(e);
     }
     unsafe {
-        smaller.write(UVec2::new(id.x, id.y), farthest);
+        chain.write(UVec3::new(id.x, id.y, layer), farthest);
     }
 }
 

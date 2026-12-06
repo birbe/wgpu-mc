@@ -286,16 +286,7 @@ pub struct Scene {
     pub translucent_frame_camera: IVec2,
     pub translucent_frame_eye: [f32; 3],
     pub translucent_frame_revision: u64,
-
-    /// Enables the Hi-Z occlusion pass. The demo sets this; the game leaves it
-    /// opt-in via `WGPU_MC_OCCLUSION`.
-    pub occlusion_enabled: bool,
-    /// Sections that survived the last Hi-Z test. `None` means no occlusion
-    /// result is available and the CPU path should be used.
-    pub occlusion_visible: Option<Vec<IVec3>>,
-    /// Sections drawn last frame; they are re-drawn into the depth prepass with
-    /// the new camera. Dirty sections are skipped.
-    pub occlusion_prepass_list: Vec<IVec3>,
+    
     /// Sections whose mesh changed since the previous prepass.
     pub dirty_sections: HashSet<IVec3>,
     /// Draws the Hi-Z mip chain as a debug overlay.

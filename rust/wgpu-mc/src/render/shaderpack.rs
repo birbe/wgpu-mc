@@ -158,9 +158,9 @@ pub enum BindGroupDef {
 pub struct PipelineConfig {
     pub geometry: String,
 
-    /// Shader name to load, defaulting to the pipeline name.
-    #[serde(default)]
-    pub shader: Option<String>,
+    pub mesh_shader: Option<String>,
+    pub vertex_shader: Option<String>,
+    pub frag_shader: Option<String>,
 
     #[serde(default)]
     pub output: Vec<String>,
