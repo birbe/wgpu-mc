@@ -290,7 +290,7 @@ impl AppState {
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("occlusion demo"),
+                label: Some("depth prepass + hi-z build"),
             });
         {
             // Depth-only pass: the slang task/mesh shader rasterises the
@@ -316,6 +316,17 @@ impl AppState {
         if let Some(mesh_shader) = &self.scene.mesh_shader {
             mesh_shader.build_hiz(&self.wm.gpu, &mut encoder);
         }
+        // Submit the prepass and Hi-Z build as their own command buffer so the
+        // occlusion pass cannot be scheduled before the chain is written.
+        self.wm.gpu.queue.submit([encoder.finish()]);
+
+        let mut encoder = self
+            .wm
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("occlusion pass + depth debug"),
+            });
         {
             // Occlusion pass: Hi-Z test every section and record visibility.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

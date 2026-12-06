@@ -77,13 +77,13 @@ ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx)
     return b;
 }
 
-//Check if the desired depth is closer or equal depth to the max Z in the hi-z chain by finding
+//Check if the desired depth is closer (larger) or equal depth to the farthest Z (min Z) in the hi-z chain by finding
 //the mip where a 2x2 texel grid represents the desired section of the depth
 bool hizTest(
     Texture2DArray<float> hizChain,
     uint2 minX,
     uint2 maxX,
-    float minDepth)
+    float closestDepth)
 {
     // Mip selection: each mip-m texel covers a 2^m x 2^m base-pixel block, so
     // pick m = ceil(log2(max(extent))) (exact via leading zeros, including
@@ -107,9 +107,7 @@ bool hizTest(
     float d11 = hizChain.Load(int4(hi.x, hi.y, mip, 0));
     float hizMin = min(min(d00, d10), min(d01, d11));
 
-    // Reversed-Z: the chain stores the max (closest) depth per block. The
-    // geometry is occluded only if even its closest point is behind that.
-    return minDepth >= hizMin;
+    return closestDepth >= hizMin;
 }
 
 //Generate draw pass, we can do the fragment shader here and also we construct the section visibility
@@ -134,8 +132,8 @@ void taskMain(
     // into the rejected list (this pass tests every section, so the list is
     // complete and not double-counted by the depth prepass).
     if(section.valid == 1) {
-        //bool frustumCheck = frustumVisible(params.viewProjection, mn, mx);
-        if(true) {
+        bool frustumCheck = frustumVisible(params.viewProjection, mn, mx);
+        if(frustumCheck) {
             ProjectedBounds aabb = projectAABB(params.viewProjection, mn, mx);
             currentlyVisible = hizTest(hizChain, aabb.minPx, aabb.maxPx, aabb.closest);
         }

@@ -18,16 +18,24 @@ pipelines:
   # color attachment, no fragment stage.
   occlusion:
     mesh_shader: occlusion
+    frag_shader: terrain
     geometry: "@geo_terrain_solid"
     depth: "@texture_depth"
     depth_write: false
-  # Debug: blit the depth prepass result to the framebuffer as a fullscreen
-  # quad until the slang mesh shaders grow a fragment stage.
-  debug_depth:
-    vertex_shader: hiz_blit_0
-    geometry: "@geo_quad"
-    output: ["@framebuffer_texture"]
-    blending: replace
     bind_groups:
       0:
-        0: "@texture_depth_debug"
+        0: "@mat4_model"
+        1: "@mat4_view"
+        2: "@mat4_perspective"
+        3: "@texture_block_array"
+        4: "@sampler"
+  # Debug: blit the depth prepass result to the framebuffer as a fullscreen
+  # quad until the slang mesh shaders grow a fragment stage.
+#  debug_depth:
+#    vertex_shader: hiz_blit_0
+#    geometry: "@geo_quad"
+#    output: ["@framebuffer_texture"]
+#    blending: replace
+#    bind_groups:
+#      0:
+#        0: "@texture_depth_debug"

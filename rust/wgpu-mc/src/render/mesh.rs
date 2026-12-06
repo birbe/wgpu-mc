@@ -386,17 +386,20 @@ impl HizChain {
         })
     }
 
-    /// Recreate the chain if the depth texture changed size. `depth_texture`
-    /// is the prepass depth target whose contents layer 0 copies.
-    fn sync_size(&mut self, gpu: &Gpu, depth_texture: &wgpu::Texture) {
+    /// Recreate the chain if the depth texture changed size. Returns `true`
+    /// when the texture or its views were recreated, so callers can rebuild
+    /// any bind groups that reference the old views.
+    fn sync_size(&mut self, gpu: &Gpu, depth_texture: &wgpu::Texture) -> bool {
         let size = UVec2::new(depth_texture.width(), depth_texture.height());
         if size == self.depth_size && self.copy_bind_group.is_some() {
-            return;
+            return false;
         }
 
+        let mut recreated = false;
         let dim_size = size.max_element();
         let mip_count = dim_size.ilog2() + 1;
         if size != self.depth_size || self.texture.depth_or_array_layers() != mip_count {
+            recreated = true;
             self.texture = Self::create_texture(gpu, size);
             self.write_view = self.texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("hi-z chain storage (write)"),
@@ -467,6 +470,7 @@ impl HizChain {
 
         self.depth_size = size;
         self.mip_count = mip_count;
+        recreated
     }
 
     fn next_mip_bind_group(&self, gpu: &Gpu) -> wgpu::BindGroup {
@@ -906,10 +910,7 @@ impl MeshShaderRenderer {
     /// [`Self::depth_view`]). Call each frame before [`Self::build_hiz`];
     /// rebuilds the task bind group if the chain texture was recreated.
     pub fn sync_hiz_to(&mut self, gpu: &Gpu, depth_texture: &wgpu::Texture) {
-        let old_size = self.hiz_chain.depth_size;
-        let old_mips = self.hiz_chain.mip_count;
-        self.hiz_chain.sync_size(gpu, depth_texture);
-        if self.hiz_chain.depth_size != old_size || self.hiz_chain.mip_count != old_mips {
+        if self.hiz_chain.sync_size(gpu, depth_texture) {
             self.rebuild_task_bind_group(gpu);
         }
     }
@@ -919,7 +920,9 @@ impl MeshShaderRenderer {
     /// `Scene::resize_depth_texture`, which destroys the old texture object.
     pub fn refresh_hiz_source(&mut self, gpu: &Gpu, depth_texture: &wgpu::Texture) {
         self.hiz_chain.copy_bind_group = None;
-        self.hiz_chain.sync_size(gpu, depth_texture);
+        if self.hiz_chain.sync_size(gpu, depth_texture) {
+            self.rebuild_task_bind_group(gpu);
+        }
     }
 
     /// Rebuild the Hi-Z chain from the depth texture passed to
@@ -974,7 +977,9 @@ impl MeshShaderRenderer {
             .write_buffer(&self.rejected_count, 0, &0u32.to_le_bytes());
 
         // Keep the chain in sync with the prepass target (rebuilds on resize).
-        self.hiz_chain.sync_size(gpu, &self.depth_view.texture);
+        if self.hiz_chain.sync_size(gpu, &self.depth_view.texture) {
+            self.rebuild_task_bind_group(gpu);
+        }
 
         let mut depth_render_pass = command_encoder.begin_render_pass(
             &wgpu::RenderPassDescriptor {

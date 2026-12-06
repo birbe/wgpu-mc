@@ -457,8 +457,9 @@ pub struct HizMipParams {
 
 const _: () = assert!(core::mem::size_of::<HizMipParams>() == 4);
 
-/// Build the next Hi-Z level by max-reducing a 2x2 footprint of the previous
-/// level (reversed-Z: the chain stores the closest depth per footprint).
+/// Build the next Hi-Z level by min-reducing a 2x2 footprint of the previous
+/// level (reversed-Z: the chain stores the farthest depth per footprint, which
+/// is what makes the occlusion test conservative).
 ///
 /// The host binds the chain once as a single read-write storage view (2D
 /// array, layer `i` = mip level `i`) and dispatches once per level with
@@ -499,12 +500,13 @@ pub fn hiz_next_mip(
     let c01: f32 = chain.read(UVec3::new(x0, y1, layer - 1));
     let c11: f32 = chain.read(UVec3::new(x1, y1, layer - 1));
 
-    // Reversed-Z: the closest (occluding) surface is the largest depth, so the
-    // chain max-reduces. A mip's size is floor(source / 2), so when the source
-    // dimension is odd the leftover column/row is not part of any normal 2x2
-    // footprint. The last destination texel must include it or the edge of the
-    // Hi-Z under-covers and sections at the screen edge get culled incorrectly.
-    let mut nearest = c00.min(c10).min(c01).min(c11);
+    // Reversed-Z: a tile may only cull geometry that is behind its FARTHEST
+    // surface, so the chain min-reduces (larger depth = closer). A mip's size
+    // is floor(source / 2), so when the source dimension is odd the leftover
+    // column/row is not part of any normal 2x2 footprint. The last destination
+    // texel must include it or the edge of the Hi-Z under-covers and sections
+    // at the screen edge get culled incorrectly.
+    let mut farthest = c00.min(c10).min(c01).min(c11);
     let last_x = (size.x & 1) != 0
         && size.x >= 2
         && id.x == (size.x / 2) - 1
@@ -517,20 +519,20 @@ pub fn hiz_next_mip(
         let x2 = x0 + 2;
         let e0: f32 = chain.read(UVec3::new(x2, y0, layer - 1));
         let e1: f32 = chain.read(UVec3::new(x2, y1, layer - 1));
-        nearest = nearest.max(e0).max(e1);
+        farthest = farthest.min(e0).min(e1);
     }
     if last_y {
         let y2 = y0 + 2;
         let e0: f32 = chain.read(UVec3::new(x0, y2, layer - 1));
         let e1: f32 = chain.read(UVec3::new(x1, y2, layer - 1));
-        nearest = nearest.max(e0).max(e1);
+        farthest = farthest.min(e0).min(e1);
     }
     if last_x && last_y {
         let e: f32 = chain.read(UVec3::new(x0 + 2, y0 + 2, layer - 1));
-        nearest = nearest.max(e);
+        farthest = farthest.min(e);
     }
     unsafe {
-        chain.write(UVec3::new(id.x, id.y, layer), nearest);
+        chain.write(UVec3::new(id.x, id.y, layer), farthest);
     }
 }
 
