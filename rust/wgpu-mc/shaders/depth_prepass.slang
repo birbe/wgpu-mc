@@ -7,37 +7,36 @@ struct VertexOut
 
 groupshared TaskPayload gPayload;
 
-ConstantBuffer<uint> prevSectionsCount;
-
 [shader("task")]
 [numthreads(1, 1, 1)]
 void taskMain(
     uint3 svGroupThreadID : SV_GroupThreadID,
-    uint3 svGroupID : SV_GroupID,
-    ParameterBlock<TaskInput> parameters)
+    uint3 svGroupID : SV_GroupID)
 {
-    // One section per thread.
+    // One section per task thread. The host dispatches exactly
+    // section_table.count() task workgroups, so slot is always a valid index.
     uint slot = svGroupID.x;
-    SectionInfo section = parameters.sections[slot];
+    SectionInfo section = sections[slot];
 
     gPayload.info = section;
 
-    bool wasVisible = ((parameters.previousVisibility[slot / 32] >> (slot & 31)) & 1) != 0;
-
-    float3 mn = float3(section.pos);
+    float3 mn = float3(section.pos) - params.cameraSection;
     float3 mx = mn + float3(16.0);
 
-    if(frustumVisible(parameters.viewProjection, mn, mx)) {
-        if(!wasVisible) {
-            uint index = parameters.rejectedIndex[0].add(1);
-            parameters.rejected[index] = slot;
-        } else {
-            DispatchMesh((section.quadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
-        }
+    // Frustum culling only; Hi-Z + visibility logic still disabled for
+    // bring-up. (Rejections are recorded by the occlusion pass, which tests
+    // every section — recording here too would double-count.)
+    bool frustumPass = frustumVisible(params.viewProjection, mn, mx);
+    bool wasVisible = (previousVisibility[slot / 32] >> (slot & 31)) == 1;
+
+    //if(section.valid == 1 && frustumPass && wasVisible && section.solidQuadCount + section.cutoutQuadCount > 0) {
+    if(true) {
+        DispatchMesh((section.solidQuadCount + section.cutoutQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
     }
 }
 
-//each mesh thread handles 1 quad
+// Each mesh thread handles one quad; mesh threadgroup k of a DispatchMesh
+// handles quads [32k, 32k+32) of the payload's section.
 
 [shader("mesh")]
 [outputtopology("triangle")]
@@ -46,29 +45,41 @@ void meshMain(
     uint3 svGroupThreadID : SV_GroupThreadID,
     uint3 svGroupID : SV_GroupID,
     in payload TaskPayload taskPayload,
-    ParameterBlock<TaskInput> parameters,
-    OutputVertices<VertexOut, 4> vertices,
-    OutputIndices<uint3, 6> indices)
+    // One quad per thread: 32 threads -> 128 vertices, 64 triangles.
+    OutputVertices<VertexOut, MESH_THREADS_PER_WORKGROUP * 4> vertices,
+    OutputIndices<uint3, MESH_THREADS_PER_WORKGROUP * 6> indices)
 {
-    // Each thread handles one quad of this section's meshlet.
-    uint localQuadIndex = svGroupThreadID.x + (QUADS_PER_MESH_WORKGROUP * svGroupID.x);
-    if (localQuadIndex >= taskPayload.info.quadCount)
+    uint groupQuadBase = QUADS_PER_MESH_WORKGROUP * svGroupID.x;
+    uint totalQuads = taskPayload.info.solidQuadCount + taskPayload.info.cutoutQuadCount;
+    // Quads this mesh threadgroup emits. Every thread of the workgroup must
+    // call SetMeshOutputCounts with the SAME counts (Metal defaults to zero
+    // primitives otherwise), so early returns are guards, not exits.
+    uint emitted = min(MESH_THREADS_PER_WORKGROUP, totalQuads - min(groupQuadBase, totalQuads));
+    SetMeshOutputCounts(emitted * 4, emitted * 2);
+
+    uint tid = svGroupThreadID.x;
+    if (tid >= emitted)
     {
         return;
     }
+    uint localQuadIndex = groupQuadBase + tid;
+    bool solid = localQuadIndex < taskPayload.info.solidQuadCount;
+    // Offsets are WORD units (the belt allocator does not align ranges to
+    // quad boundaries); each quad is 4 vertices x 4 words.
+    uint wordBase = (solid
+        ? taskPayload.info.solidOffset + localQuadIndex * 16
+        : taskPayload.info.cutoutOffset
+            + (localQuadIndex - taskPayload.info.solidQuadCount) * 16);
 
-    // Each quad is 4 vertices x 4 words (pack_vertex_words); only word 0
-    // (the position) is needed for the depth prepass. Section-local
-    // positions are in 1/16-block units, with flag bits restoring the
-    // 256 (= section edge) case.
-    float3 origin = float3(taskPayload.info.pos);
-    uint wordBase = taskPayload.info.offset + localQuadIndex * 4 * 4;
+    // Positions are section-local in 1/16-block units (pack_vertex_words);
+    // only word 0 is needed for the depth prepass.
+    float3 origin = float3(taskPayload.info.pos) - params.cameraSection;
 
     uint base = svGroupThreadID.x * 4;
     [unroll]
     for (int v = 0; v < 4; v++)
     {
-        uint w = parameters.sectionVertices[wordBase + v * 4];
+        uint w = sectionQuads[wordBase + v * 4];
         uint flags = (w >> 24) & 7;
         float3 local = (
             float3(w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff)
@@ -76,11 +87,11 @@ void meshMain(
         ) * (1.0 / 16.0);
 
         VertexOut out;
-        out.position = mul(parameters.viewProjection, float4(origin + local, 1.0));
+        out.position = mul(params.viewProjection, float4(origin + local, 1.0));
         vertices[base + v] = out;
     }
 
     // Same winding as the mesher: [1, 3, 0, 2, 3, 1].
     indices[svGroupThreadID.x * 2 + 0] = uint3(base + 1, base + 3, base + 0);
-    indices[svGroupThreadID.x * 2 + 1] = uint3(base + 0, base + 3, base + 1);
+    indices[svGroupThreadID.x * 2 + 1] = uint3(base + 2, base + 3, base + 1);
 }

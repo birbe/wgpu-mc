@@ -39,7 +39,12 @@ fn preferred_surface_format(caps: &SurfaceCapabilities) -> wgpu::TextureFormat {
         .formats
         .iter()
         .copied()
-        .find(|format| !format.is_srgb())
+        .find(|format| {
+            !matches!(
+                format,
+                wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+            )
+        })
         .unwrap_or(caps.formats[0]);
     log::warn!("surface does not offer Bgra8Unorm; blitting into {format:?} instead");
     format
@@ -144,7 +149,13 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
     let adapter_features = adapter.features();
     let mut features = wgpu::Features::DEPTH_CLIP_CONTROL
         | wgpu::Features::IMMEDIATES
-        | wgpu::Features::CLEAR_TEXTURE;
+        | wgpu::Features::CLEAR_TEXTURE
+        // Read-write storage access on R32Float (the Hi-Z chain).
+        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        // Task/mesh shader pipelines (depth prepass + occlusion culling).
+        | wgpu::Features::EXPERIMENTAL_MESH_SHADER
+        // Raw slang-generated MSL is fed straight to the Metal backend.
+        | wgpu::Features::PASSTHROUGH_SHADERS;
     if adapter_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
         features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
     } else {
@@ -158,7 +169,9 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
             max_bind_groups: adapter.limits().max_bind_groups,
             ..adapter.limits()
         },
-        experimental_features: Default::default(),
+        // Required for any Features::EXPERIMENTAL_* bit to be usable.
+        experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+        default_queue: wgpu::QueueDescriptor { label: None },
         memory_hints: Default::default(),
         trace: Default::default(),
     }))
@@ -357,7 +370,7 @@ fn pump_mesher(wm: &WmRenderer) {
     }
     // Safety: the host keeps the scene alive for the lifetime of the renderer.
     let scene = unsafe { &mut *scene };
-    wm.submit_chunk_updates(scene);
+    wm.mesher.submit_chunk_updates(wm, scene);
     wm.prepare_translucent(scene);
 }
 
@@ -470,6 +483,7 @@ pub extern "C" fn create_texture_view(
         }),
         usage: None,
         aspect: Default::default(),
+        swizzle: Default::default(),
         base_mip_level: base_mip,
         mip_level_count: Some(mips),
         base_array_layer: 0,
@@ -1724,6 +1738,7 @@ pub extern "C" fn blit_from_texture(
             dimension: Some(wgpu::TextureViewDimension::D2),
             usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
             aspect: Default::default(),
+            swizzle: Default::default(),
             base_mip_level: 0,
             mip_level_count: None,
             base_array_layer: 0,
@@ -1869,6 +1884,7 @@ pub extern "C" fn create_texture(
         format,
         usage: wgpu_usage_flags,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     if let Some(entry) = texture_registry().lock().last_mut() {
@@ -1937,7 +1953,7 @@ pub extern "C" fn render_engine_into_pass(
         return;
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
-    wm.submit_chunk_updates(scene);
+    wm.mesher.submit_chunk_updates(wm, scene);
     wm.prepare_translucent(scene);
     if let Some(graph) = crate::RENDER_GRAPH.get() {
         graph.lock().render_terrain_into_pass(wm, pass, scene);
@@ -1952,10 +1968,10 @@ pub extern "C" fn prepare_occlusion(wm: &WmRenderer, scene: *mut std::ffi::c_voi
         return;
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
-    wm.submit_chunk_updates(scene);
-    if let Some(graph) = crate::RENDER_GRAPH.get() {
-        graph.lock().prepare_occlusion(wm, scene);
-    }
+    wm.mesher.submit_chunk_updates(wm, scene);
+    // The Hi-Z occlusion culler is being rewritten; the graph no longer drives
+    // it from here. Section bookkeeping still needs the per-submit sync.
+    scene.sync_mesh_shader(wm);
 }
 
 /// Read back the installed section meshes and log each one's world-space

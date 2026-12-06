@@ -223,7 +223,7 @@ impl WmRenderer {
     /// should call `submit_chunk_updates` each frame instead.
     pub fn finish_chunk_updates(&self, scene: &mut Scene) {
         while !self.chunk_update_queue.1.is_empty() || !self.mesher.is_idle() {
-            self.submit_chunk_updates(scene);
+            self.mesher.submit_chunk_updates(self, scene);
             self.gpu
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())

@@ -272,6 +272,12 @@ pub struct Scene {
     pub camera_section_pos: IVec2,
     pub chunk_buffer: Arc<BindableBuffer>,
 
+    /// Slot-stable GPU mirror of [`Self::section_storage`] for the task/mesh
+    /// shaders (`sections[]` in section_common.slang).
+    pub section_table: crate::render::mesh::SectionTable,
+    /// Task/mesh shader renderer; `None` until first used.
+    pub mesh_shader: Option<crate::render::mesh::MeshShaderRenderer>,
+
     pub indirect_buffer: Arc<wgpu::Buffer>,
 
     pub entity_instances: HashMap<String, BundledEntityInstances>,
@@ -296,6 +302,26 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Reconcile the section table against [`Self::section_storage`] and
+    /// lazily create the mesh shader renderer. Call once per
+    /// `submit_chunk_updates`, after geometry has been installed and copied.
+    pub fn sync_mesh_shader(&mut self, wm: &WmRenderer) {
+        self.section_table.sync(&self.section_storage);
+        if self.mesh_shader.is_none() {
+            let chunk_buffer = Arc::clone(&self.chunk_buffer);
+            let section_table = &mut self.section_table;
+            self.mesh_shader = Some(crate::render::mesh::MeshShaderRenderer::new(
+                wm,
+                section_table,
+                chunk_buffer,
+            ));
+        }
+        self.section_table.flush(&wm.gpu.queue);
+        if let Some(mesh_shader) = &mut self.mesh_shader {
+            mesh_shader.max_quads = Some(self.section_table.max_quads());
+        }
+    }
+
     pub fn new(wm: &WmRenderer, framebuffer_size: wgpu::Extent3d) -> Self {
         let indirect_buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -329,6 +355,8 @@ impl Scene {
                     | wgpu::BufferUsages::INDEX,
                 "ssbo",
             )),
+            section_table: crate::render::mesh::SectionTable::new(&wm.gpu),
+            mesh_shader: None,
             indirect_buffer: Arc::new(indirect_buffer),
 
             entity_instances: HashMap::new(),
@@ -347,7 +375,8 @@ impl Scene {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             }),
@@ -367,7 +396,8 @@ impl Scene {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         })

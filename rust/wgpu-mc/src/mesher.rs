@@ -1493,6 +1493,9 @@ impl Mesher {
         if let Some(encoder) = copies {
             wm.gpu.queue.submit(Some(encoder.finish()));
         }
+        // Keep the task-shader section table coherent with what was just
+        // installed/removed.
+        scene.sync_mesh_shader(wm);
         while state.block.pending() < 8 {
             let Some(pos) = state.waiting.keys().next().copied() else {
                 break;

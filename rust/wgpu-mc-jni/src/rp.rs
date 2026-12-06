@@ -614,6 +614,19 @@ enum ShaderData {
     Glsl { source: String, directives: String },
 }
 
+
+/// Convert between the jni crate's naga and the one re-exported by wgpu (the
+/// two crate versions must not be mixed).
+fn wgpu_stage(stage: naga::ShaderStage) -> wgpu_mc::wgpu::naga::ShaderStage {
+    match stage {
+        naga::ShaderStage::Vertex => wgpu_mc::wgpu::naga::ShaderStage::Vertex,
+        naga::ShaderStage::Fragment => wgpu_mc::wgpu::naga::ShaderStage::Fragment,
+        naga::ShaderStage::Compute => wgpu_mc::wgpu::naga::ShaderStage::Compute,
+        // These stages never reach the GLSL path in this crate.
+        _ => unreachable!("unsupported shader stage for GLSL"),
+    }
+}
+
 struct ShaderSpec {
     stage: naga::ShaderStage,
     entry: String,
@@ -948,7 +961,7 @@ fn compile_json_pipeline(wm: &WmRenderer, spec: &[u8]) -> *mut c_void {
                             label: Some(&spec.name),
                             source: wgpu::ShaderSource::Glsl {
                                 shader: Cow::Owned(shimmed),
-                                stage: shader.stage,
+                                stage: wgpu_stage(shader.stage),
                                 defines: &[],
                             },
                         })
@@ -1542,7 +1555,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                                 label: Some(&format!("{name} shader")),
                                 source: wgpu::ShaderSource::Glsl {
                                     shader: Cow::Owned(shimmed),
-                                    stage: shader.stage,
+                                    stage: wgpu_stage(shader.stage),
                                     defines: &[],
                                 },
                             })
@@ -1587,7 +1600,7 @@ pub unsafe extern "C" fn rp_compile_pipeline(
                             label: Some(&format!("{name} shader")),
                             source: wgpu::ShaderSource::Glsl {
                                 shader: Cow::Owned(shimmed),
-                                stage: shader.stage,
+                                stage: wgpu_stage(shader.stage),
                                 defines: &[],
                             },
                         })
@@ -2089,6 +2102,7 @@ fn default_uniform(wm: &WmRenderer, binding: &BindingKind) -> UniformValue {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             UniformValue::Texture {
                 view: texture.create_view(&Default::default()),

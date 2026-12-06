@@ -3,26 +3,53 @@
 
 public struct SectionInfo
 {
-    public int3 pos;      // section coordinates (16 blocks each)
-    public uint offset;   // word offset of first vertex word in the section buffer
-    public uint quadCount;
+    public int3 pos;             // section min corner, world blocks
+    public uint solidOffset;     // word offset of the solid layer's first packed-quad word
+    public uint solidQuadCount;
+    public uint cutoutOffset;    // same, for the cutout layer
+    public uint cutoutQuadCount;
+    public uint valid;           // 0 = empty slot; task shaders early-out on this
 }
 
-public struct TaskInput
+// Per-frame constants, bound as the default constant buffer. Host packing
+// (render/mesh.rs `FRAME_PARAMS_SIZE`): cameraSection @0, viewProjection @16,
+// hizSize @80, hizMipCount @88.
+public struct TaskParams
 {
-    public StructuredBuffer<uint> previousVisibility;
-    public RWStructuredBuffer<Atomic<uint>> currentVisibility;
-    public RWStructuredBuffer<uint> rejected;
-    public RWStructuredBuffer<Atomic<uint>> rejectedIndex;
-    public StructuredBuffer<SectionInfo> sections;
-    public StructuredBuffer<uint> sectionVertices; // 4 words per vertex
+    // World-blocks offset of the camera section's origin; shader-side geometry
+    // is made camera-relative by subtracting this before viewProjection.
+    public float3 cameraSection;
     public float4x4 viewProjection;                // camera-relative, reversed-Z
-    // Hi-Z mip chain as a 2D texture array: layer i = mip level i. Texels hold
-    // the max (closest, reversed-Z) depth of their 2^i x 2^i base-pixel block.
-    public Texture2DArray<float> hizChain;
     public uint2 hizSize; // chain base dimensions in texels (mip 0)
     public uint hizMipCount;
+    // Mesh-only dispatch (no task/payload, which wgpu-hal Metal cannot
+    // support: it never sets MTLMeshRenderPipelineDescriptor
+    // payloadMemoryLength). Each section gets
+    // `meshGroupsPerSection = ceil(maxQuads / 32)` mesh workgroups; group g
+    // handles section g / meshGroupsPerSection, quad base
+    // (g % meshGroupsPerSection) * 32. @92.
+    public uint meshGroupsPerSection;
 }
+
+// Explicitly bound resources. wgpu's Metal backend assigns buffers/textures
+// to native slots per type in bind-group declaration order (render/mesh.rs
+// `task_shader_bind_group_layout`): bindings 0-6+8 are buffers -> [[buffer(0)]]
+// ..[[buffer(7)]], binding 7 is a texture -> [[texture(0)]]. These attributes
+// pin the generated MSL to exactly those slots for every entry point in the
+// importing module.
+[vk::binding(0, 0)] public StructuredBuffer<uint> previousVisibility;
+[vk::binding(1, 0)] public RWStructuredBuffer<Atomic<uint>> currentVisibility;
+[vk::binding(2, 0)] public RWStructuredBuffer<uint> rejected;
+[vk::binding(3, 0)] public RWStructuredBuffer<Atomic<uint>> rejectedIndex;
+[vk::binding(4, 0)] public StructuredBuffer<SectionInfo> sections;
+// Packed quads: 4 vertices x 4 words each (pack_vertex_words).
+[vk::binding(5, 0)] public StructuredBuffer<uint> sectionQuads;
+[vk::binding(6, 0)] public ConstantBuffer<TaskParams> params;
+[vk::binding(7, 0)] public Texture2DArray<float> hizChain;
+
+// Note: there is no "section count" uniform — the host dispatches exactly
+// section_table.count() task workgroups, so svGroupID.x is always a valid
+// slot index.
 
 public struct TaskPayload
 {

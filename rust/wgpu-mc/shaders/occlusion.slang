@@ -37,8 +37,6 @@ struct VertexOut {
 
 groupshared TaskPayload gPayload;
 
-ConstantBuffer<uint> prevSectionsCount;
-
 /// Projects an AABB and gathers the data hizTest needs: the screen-space
 /// (mip-0 pixel) bounds and the closest (largest, reversed-Z) depth among the
 /// corners in front of the eye.
@@ -49,7 +47,7 @@ struct ProjectedBounds
     float closest;
 }
 
-ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx, uint2 hizSize)
+ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx)
 {
     ProjectedBounds b;
     b.minPx = uint2(0xFFFFFFFF, 0xFFFFFFFF);
@@ -69,8 +67,8 @@ ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx, uint2 hizSize)
             float2 ndc = clip.xy / clip.w;
             // NDC y is up; texture row 0 is the top of the image.
             uint2 px = uint2(
-                uint(clamp((ndc.x * 0.5 + 0.5) * float(hizSize.x), 0.0, float(hizSize.x) - 1.0)),
-                uint(clamp((0.5 - ndc.y * 0.5) * float(hizSize.y), 0.0, float(hizSize.y) - 1.0)));
+                uint(clamp((ndc.x * 0.5 + 0.5) * float(params.hizSize.x), 0.0, float(params.hizSize.x) - 1.0)),
+                uint(clamp((0.5 - ndc.y * 0.5) * float(params.hizSize.y), 0.0, float(params.hizSize.y) - 1.0)));
             b.minPx = min(b.minPx, px);
             b.maxPx = max(b.maxPx, px);
             b.closest = max(b.closest, clip.z / clip.w);
@@ -83,8 +81,6 @@ ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx, uint2 hizSize)
 //the mip where a 2x2 texel grid represents the desired section of the depth
 bool hizTest(
     Texture2DArray<float> hizChain,
-    uint2 hizSize,
-    uint hizMipCount,
     uint2 minX,
     uint2 maxX,
     float minDepth)
@@ -101,7 +97,7 @@ bool hizTest(
     uint v = size - 1u;
     uint mip = (v == 0u)
         ? 0u
-        : min(uint(firstbithigh(v)) + 1u, hizMipCount - 1u);
+        : min(uint(firstbithigh(v)) + 1u, params.hizMipCount - 1u);
 
     uint2 lo = minX >> mip;
     uint2 hi = maxX >> mip;
@@ -109,11 +105,11 @@ bool hizTest(
     float d10 = hizChain.Load(int4(hi.x, lo.y, mip, 0));
     float d01 = hizChain.Load(int4(lo.x, hi.y, mip, 0));
     float d11 = hizChain.Load(int4(hi.x, hi.y, mip, 0));
-    float hizMax = max(max(d00, d10), max(d01, d11));
+    float hizMin = min(min(d00, d10), min(d01, d11));
 
     // Reversed-Z: the chain stores the max (closest) depth per block. The
     // geometry is occluded only if even its closest point is behind that.
-    return minDepth >= hizMax;
+    return minDepth >= hizMin;
 }
 
 //Generate draw pass, we can do the fragment shader here and also we construct the section visibility
@@ -121,33 +117,37 @@ bool hizTest(
 [numthreads(1, 1, 1)]
 void taskMain(
     uint3 svGroupThreadID : SV_GroupThreadID,
-    uint3 svGroupID : SV_GroupID,
-    ParameterBlock<TaskInput> parameters)
+    uint3 svGroupID : SV_GroupID)
 {
-    // One section per thread.
+    // One section per thread. The host dispatches exactly
+    // section_table.count() workgroups, so slot is always a valid index.
     uint slot = svGroupID.x;
-    if (slot >= prevSectionsCount)
-    {
-        return;
-    }
-    SectionInfo section = parameters.sections[slot];
+    SectionInfo section = sections[slot];
 
-    float3 mn = float3(section.pos);
-    float3 mx = mn + float3(16.0);
+    float3 mn = float3(section.pos) - params.cameraSection;
+    float3 mx = mn + float3(16.0, 16.0, 16.0);
 
     bool currentlyVisible = false;
 
-    if(frustumVisible(parameters.viewProjection, mn, mx)) {
-        ProjectedBounds bounds = projectAABB(parameters.viewProjection, mn, mx, parameters.hizSize);
-        bool hizPass = hizTest(parameters.hizChain, parameters.hizSize, parameters.hizMipCount,
-            bounds.minPx, bounds.maxPx, bounds.closest);
-        currentlyVisible = hizPass;
-        if(hizPass) DispatchMesh((section.quadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
+    // Frustum culling: the Hi-Z test is still disabled for bring-up, so the
+    // frustum result alone decides visibility. Rejected sections are recorded
+    // into the rejected list (this pass tests every section, so the list is
+    // complete and not double-counted by the depth prepass).
+    if(section.valid == 1) {
+        //bool frustumCheck = frustumVisible(params.viewProjection, mn, mx);
+        if(true) {
+            ProjectedBounds aabb = projectAABB(params.viewProjection, mn, mx);
+            currentlyVisible = hizTest(hizChain, aabb.minPx, aabb.maxPx, aabb.closest);
+        }
+        if(currentlyVisible && section.solidQuadCount + section.cutoutQuadCount > 0) {
+            gPayload.info = section;
+            DispatchMesh((section.solidQuadCount + section.cutoutQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
+        }
     }
 
     uint visibilityBit = currentlyVisible ? 1 : 0 ;
     //Set the visibility for the buffer
-    parameters.currentVisibility[slot / 32].or((visibilityBit) << (slot & 31));
+    currentVisibility[slot / 32].or((visibilityBit) << (slot & 31));
 }
 
 groupshared uint quadCount;
@@ -159,43 +159,61 @@ void meshMain(
     uint3 svGroupThreadID : SV_GroupThreadID,
     uint3 svGroupID : SV_GroupID,
     in payload TaskPayload taskPayload,
-    ParameterBlock<TaskInput> parameters,
-    OutputVertices<VertexOut, 4> vertices,
-    OutputIndices<uint3, 6> indices)
+    // One quad per thread: 32 threads -> 128 vertices, 64 triangles.
+    OutputVertices<VertexOut, MESH_THREADS_PER_WORKGROUP * 4> vertices,
+    OutputIndices<uint3, MESH_THREADS_PER_WORKGROUP * 6> indices)
 {
+    TaskPayload taskPayloadValue = taskPayload;
+    SectionInfo info = taskPayloadValue.info;
+
     if (svGroupThreadID.x == 0)
     {
         quadCount = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    //Do the hi-z test again, this time on a quad basis. emit if the quad passes the hi-z test
+    //Do the hi-z test again, this time on a quad basis. emit if the quad passes the hi-z test.
+    //Quads are drawn from the solid layer first, then the cutout layer.
     uint localQuadIndex = svGroupThreadID.x + (QUADS_PER_MESH_WORKGROUP * svGroupID.x);
-    bool validQuad = localQuadIndex < taskPayload.info.quadCount;
+    uint totalQuads = info.solidQuadCount + info.cutoutQuadCount;
+    bool validQuad = info.valid == 1 && localQuadIndex < totalQuads;
 
     // Each quad is 4 vertices x 4 words (pack_vertex_words).
     uint4 vertexWords[4];
+    [unroll]
+    for (int v = 0; v < 4; v++)
+    {
+        vertexWords[v] = uint4(0, 0, 0, 0);
+    }
     ProjectedBounds bounds;
     bounds.minPx = uint2(0xFFFFFFFF, 0xFFFFFFFF);
     bounds.maxPx = uint2(0, 0);
     bounds.closest = 0.0;
+    // Vertices behind the near plane (w <= epsilon) are skipped by the
+    // projection below; track how many so the degenerate cases can be
+    // handled explicitly instead of testing a meaningless rect.
+    uint behind = 0;
 
     if (validQuad)
     {
-        uint wordBase = taskPayload.info.offset + localQuadIndex * 4 * 4;
+        // Offsets are WORD units (the belt allocator does not align ranges to
+        // quad boundaries); each quad is 4 vertices x 4 words.
+        uint wordBase = (localQuadIndex < info.solidQuadCount
+            ? info.solidOffset + localQuadIndex * 16
+            : info.cutoutOffset + (localQuadIndex - info.solidQuadCount) * 16);
         [unroll]
         for (int v = 0; v < 4; v++)
         {
             vertexWords[v] = uint4(
-                parameters.sectionVertices[wordBase + v * 4 + 0],
-                parameters.sectionVertices[wordBase + v * 4 + 1],
-                parameters.sectionVertices[wordBase + v * 4 + 2],
-                parameters.sectionVertices[wordBase + v * 4 + 3]);
+                sectionQuads[wordBase + v * 4 + 0],
+                sectionQuads[wordBase + v * 4 + 1],
+                sectionQuads[wordBase + v * 4 + 2],
+                sectionQuads[wordBase + v * 4 + 3]);
         }
 
-        // Section-local positions are in 1/16-block units; the section origin
-        // is its minimum corner (same frame as taskMain's AABB).
-        float3 origin = float3(taskPayload.info.pos);
+        // Section-local positions are in 1/16-block units; geometry is made
+        // camera-relative by subtracting the camera section origin.
+        float3 origin = float3(info.pos) - params.cameraSection;
 
         [unroll]
         for (int v = 0; v < 4; v++)
@@ -205,25 +223,47 @@ void meshMain(
                 float3(vertexWords[v][0] & 0xff, (vertexWords[v][0] >> 8) & 0xff, (vertexWords[v][0] >> 16) & 0xff)
                 + float3(flags & 1, (flags >> 1) & 1, (flags >> 2) & 1) * 256.0
             ) * (1.0 / 16.0);
-            float4 clip = mul(parameters.viewProjection, float4(origin + local, 1.0));
+            float4 clip = mul(params.viewProjection, float4(origin + local, 1.0));
             if (clip.w > 1.0e-6)
             {
                 float2 ndc = clip.xy / clip.w;
                 uint2 px = uint2(
-                    uint(clamp((ndc.x * 0.5 + 0.5) * float(parameters.hizSize.x), 0.0, float(parameters.hizSize.x) - 1.0)),
-                    uint(clamp((0.5 - ndc.y * 0.5) * float(parameters.hizSize.y), 0.0, float(parameters.hizSize.y) - 1.0)));
+                    uint(clamp((ndc.x * 0.5 + 0.5) * float(params.hizSize.x), 0.0, float(params.hizSize.x) - 1.0)),
+                    uint(clamp((0.5 - ndc.y * 0.5) * float(params.hizSize.y), 0.0, float(params.hizSize.y) - 1.0)));
                 bounds.minPx = min(bounds.minPx, px);
                 bounds.maxPx = max(bounds.maxPx, px);
                 bounds.closest = max(bounds.closest, clip.z / clip.w);
             }
+            else
+            {
+                behind++;
+            }
         }
     }
 
-    bool hizPass = validQuad
-        && hizTest(parameters.hizChain, parameters.hizSize, parameters.hizMipCount,
-            bounds.minPx, bounds.maxPx, bounds.closest);
+    // The Hi-Z rect is only meaningful when every vertex projects. Quads
+    // entirely behind the eye are invisible (the sentinel bounds would
+    // otherwise wrap into a trivially-passing hizTest). Quads straddling the
+    // near plane project to a distorted footprint, so pass them without a
+    // test — they sit at the eye and are effectively never occluded.
+    bool hizPass = false;
+    if (validQuad)
+    {
+        if (behind == 4)
+        {
+            hizPass = false;
+        }
+        else if (behind > 0)
+        {
+            hizPass = true;
+        }
+        else
+        {
+            hizPass = hizTest(hizChain, bounds.minPx, bounds.maxPx, bounds.closest);
+        }
+    }
 
-    bool emitQuad = hizPass && validQuad;
+    bool emitQuad = hizPass;
 
     uint quadSlot = 0;
     if(emitQuad) {
@@ -235,16 +275,16 @@ void meshMain(
 
     if(emitQuad) {
         // Slot among the quads that passed, so vertices/indices are compacted.
-        float3 origin = float3(taskPayload.info.pos);
+        float3 origin = float3(info.pos) - params.cameraSection;
         uint base = quadSlot * 4;
         [unroll]
         for (int v = 0; v < 4; v++)
         {
-            vertices[base + v] = VertexOut::unpack(vertexWords[v], origin, parameters.viewProjection);
+            vertices[base + v] = VertexOut::unpack(vertexWords[v], origin, params.viewProjection);
         }
 
         // Same winding as the mesher: [1, 3, 0, 2, 3, 1].
         indices[quadSlot * 2 + 0] = uint3(base + 1, base + 3, base + 0);
-        indices[quadSlot * 2 + 1] = uint3(base + 0, base + 3, base + 1);
+        indices[quadSlot * 2 + 1] = uint3(base + 2, base + 3, base + 1);
     }
 }

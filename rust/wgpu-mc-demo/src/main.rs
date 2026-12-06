@@ -16,7 +16,8 @@ use std::time::Instant;
 use bytemuck::cast_slice;
 use glam::{IVec2, IVec3, Mat4, Vec3, ivec3};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
+use winit::window::CursorGrabMode;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -167,6 +168,9 @@ fn write_matrix(graph: &RenderGraph, wm: &WmRenderer, name: &str, matrix: &Mat4)
 }
 
 struct AppState {
+    /// Whether the window currently has focus (raw mouse deltas apply only
+    /// while focused, since device events arrive window-independent).
+    focused: bool,
     wm: Arc<WmRenderer>,
     window: Arc<Window>,
     graph: RenderGraph,
@@ -178,6 +182,8 @@ struct AppState {
     keys: HashSet<KeyCode>,
     last_frame: Instant,
     frame: u64,
+    /// Fullscreen quad (clip-space) for the debug depth blit.
+    quad_buffer: wgpu::Buffer,
 }
 
 impl AppState {
@@ -188,25 +194,11 @@ impl AppState {
             "occlusion camera = live (P to pin)"
         };
         format!(
-            "wgpu-mc occlusion test — {mode} — WASD move, arrows look, Space/Ctrl up/down"
+            "wgpu-mc occlusion test — {mode} — WASD move, mouse look, Space/Ctrl up/down"
         )
     }
 
     fn update_camera(&mut self, dt: f32) {
-        let look_speed = 1.6 * dt;
-        if self.keys.contains(&KeyCode::ArrowLeft) {
-            self.camera.yaw += look_speed;
-        }
-        if self.keys.contains(&KeyCode::ArrowRight) {
-            self.camera.yaw -= look_speed;
-        }
-        if self.keys.contains(&KeyCode::ArrowUp) {
-            self.camera.pitch = (self.camera.pitch - look_speed).clamp(-1.55, 1.55);
-        }
-        if self.keys.contains(&KeyCode::ArrowDown) {
-            self.camera.pitch = (self.camera.pitch + look_speed).clamp(-1.55, 1.55);
-        }
-
         let fast = self.keys.contains(&KeyCode::ShiftLeft);
         let speed = if fast { 48.0 } else { 14.0 } * dt;
         let (sy, cy) = self.camera.yaw.sin_cos();
@@ -219,10 +211,10 @@ impl AppState {
             self.camera.pos -= forward * speed;
         }
         if self.keys.contains(&KeyCode::KeyD) {
-            self.camera.pos += right * speed;
+            self.camera.pos -= right * speed;
         }
         if self.keys.contains(&KeyCode::KeyA) {
-            self.camera.pos -= right * speed;
+            self.camera.pos += right * speed;
         }
         if self.keys.contains(&KeyCode::Space) {
             self.camera.pos.y += speed;
@@ -256,24 +248,8 @@ impl AppState {
         write_matrix(&self.graph, &self.wm, "@mat4_perspective", &occ_projection);
         set_camera_matrix(2, occ_view.to_cols_array());
         set_camera_matrix(0, occ_projection.to_cols_array());
-        self.graph.prepare_occlusion(&self.wm, &mut self.scene);
+        self.scene.sync_mesh_shader(&self.wm);
         self.frame += 1;
-        if self.frame % 60 == 0 {
-            let visible = self
-                .scene
-                .occlusion_visible
-                .as_ref()
-                .map(|v| v.len())
-                .unwrap_or(0);
-            eprintln!(
-                "frame {}: {:?} eyes, {} visible / {} sections, pinned={}",
-                self.frame,
-                self.camera.pos,
-                visible,
-                self.scene.section_storage.iter().count(),
-                self.saved_camera.is_some()
-            );
-        }
 
         // Restore the live camera for the actual draw.
         self.scene.camera_section_pos = live_section;
@@ -289,6 +265,26 @@ impl AppState {
             .scene
             .depth_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        // Frame sequence: depth prepass (last frame's visible sections) ->
+        // Hi-Z build -> occlusion pass (full redraw + visibility update) ->
+        // visibility swap. previousVisibility starts empty, so the first frame
+        // rejects everything; the occlusion pass repopulates visibility and
+        // the terrain appears on the next frame.
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let (view_mat, projection) = self.camera.matrices(aspect);
+        // The task/mesh shaders consume a single world->clip matrix
+        // (camera-relative positions come from subtracting cameraSection).
+        let view_projection = projection * view_mat;
+        if let Some(mesh_shader) = &mut self.scene.mesh_shader {
+            mesh_shader.sync_hiz_to(&self.wm.gpu, &self.scene.depth_texture);
+            mesh_shader.write_frame_params(
+                &self.wm.gpu.queue,
+                view_projection,
+                self.scene.camera_section_pos,
+                self.scene.section_table.max_quads().div_ceil(32).max(1),
+            );
+            mesh_shader.clear_rejected(&self.wm.gpu.queue);
+        }
         let mut encoder = self
             .wm
             .gpu
@@ -297,8 +293,57 @@ impl AppState {
                 label: Some("occlusion demo"),
             });
         {
+            // Depth-only pass: the slang task/mesh shader rasterises the
+            // sections that were visible last frame into the depth attachment.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("occlusion demo"),
+                label: Some("terrain depth (mesh tasks)"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.graph
+                .render_terrain_into_pass_named(&self.wm, &mut pass, &self.scene, "terrain_depth");
+        }
+        if let Some(mesh_shader) = &self.scene.mesh_shader {
+            mesh_shader.build_hiz(&self.wm.gpu, &mut encoder);
+        }
+        {
+            // Occlusion pass: Hi-Z test every section and record visibility.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("occlusion pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.graph
+                .render_terrain_into_pass_named(&self.wm, &mut pass, &self.scene, "occlusion");
+        }
+        if let Some(mesh_shader) = &self.scene.mesh_shader {
+            mesh_shader.finish_frame(&mut encoder);
+        }
+        {
+            // Color pass: visualise the depth buffer until the slang mesh
+            // shaders grow a fragment stage.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("depth debug blit"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
@@ -313,20 +358,17 @@ impl AppState {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
+                depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.graph
-                .render_terrain_into_pass_named(&self.wm, &mut pass, &self.scene, "terrain_viewer");
+            self.graph.render_debug_quad_into_pass(
+                &mut pass,
+                "debug_depth",
+                &self.quad_buffer,
+                6,
+            );
         }
         self.wm.gpu.queue.submit([encoder.finish()]);
     }
@@ -376,8 +418,13 @@ impl AppState {
             format: self.config.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // Frame 1 has no previous visibility (everything rejected); frames 2-3
+        // exercise the occlusion pass -> prepass cycle.
+        self.draw(&view);
+        self.draw(&view);
         self.draw(&view);
 
         let padded = (width * 4).div_ceil(256) * 256;
@@ -498,7 +545,9 @@ impl ApplicationHandler for App {
             apply_limit_buckets: false,
         }))
         .expect("adapter");
-        let mut features = wgpu::Features::IMMEDIATES;
+        let mut features = wgpu::Features::IMMEDIATES
+            | wgpu::Features::EXPERIMENTAL_MESH_SHADER
+            | wgpu::Features::PASSTHROUGH_SHADERS;
         if adapter
             .features()
             .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
@@ -511,7 +560,8 @@ impl ApplicationHandler for App {
             label: Some("wgpu-mc occlusion demo"),
             required_features: features,
             required_limits: adapter.limits(),
-            experimental_features: Default::default(),
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+            default_queue: wgpu::QueueDescriptor { label: None },
             memory_hints: Default::default(),
             trace: Default::default(),
         }))
@@ -525,7 +575,12 @@ impl ApplicationHandler for App {
             .iter()
             .copied()
             .find(|format| *format == wgpu::TextureFormat::Bgra8Unorm)
-            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+            .or_else(|| caps.formats.iter().copied().find(|f| {
+                !matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                )
+            }))
             .unwrap_or(caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -594,7 +649,6 @@ impl ApplicationHandler for App {
             },
         );
         scene.section_storage.set_width(self.radius);
-        scene.occlusion_enabled = true;
         scene.hiz_debug = true;
 
         let mut sections = Vec::new();
@@ -647,6 +701,19 @@ impl ApplicationHandler for App {
                 ResourceBacking::Buffer(Arc::new(buffer), BufferBindingType::Uniform),
             );
         }
+        // The scene's depth texture, bound so the debug blit can display what
+        // the mesh-shader prepass wrote.
+        resources.insert(
+            "@texture_depth_debug".to_string(),
+            ResourceBacking::Texture2D(Arc::new(wgpu_mc::texture::TextureAndView {
+                view: scene
+                    .depth_texture
+                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                texture: scene.depth_texture.clone(),
+                format: wgpu::TextureFormat::Depth32Float,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            })),
+        );
         let graph = RenderGraph::new(
             &wm,
             shader_pack,
@@ -663,6 +730,30 @@ impl ApplicationHandler for App {
             "terrain_depth pipeline: {}",
             graph.has_pipeline("terrain_depth")
         );
+        // Fullscreen quad in clip space (two CCW triangles).
+        let quad_verts: [[f32; 2]; 6] = [
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [-1.0, 1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+        ];
+        let quad_buffer = wm
+            .gpu
+            .device
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some("debug quad"),
+                size: std::mem::size_of_val(&quad_verts) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+        quad_buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("quad buffer map")
+            .copy_from_slice(bytemuck::cast_slice(&quad_verts));
+        quad_buffer.unmap();
         let camera = Camera::from_spawn(&spawn);
         eprintln!(
             "spawn at {:?} yaw={} pitch={} (world: {})",
@@ -683,8 +774,10 @@ impl ApplicationHandler for App {
             camera,
             saved_camera: None,
             keys: HashSet::new(),
+            focused: false,
             last_frame: Instant::now(),
             frame: 0,
+            quad_buffer,
         });
         if let Some(state) = &self.state {
             state.window.set_title(&state.caption());
@@ -711,6 +804,26 @@ impl ApplicationHandler for App {
                     state
                         .scene
                         .resize_depth_texture(&state.wm, size.width, size.height);
+                    if let Some(mesh_shader) = &mut state.scene.mesh_shader {
+                        mesh_shader.refresh_hiz_source(&state.wm.gpu, &state.scene.depth_texture);
+                    }
+                    // The old depth texture was destroyed; rebind the debug
+                    // blit to the new one.
+                    state.graph.update_texture_resource(
+                        &state.wm.gpu.device,
+                        "@texture_depth_debug",
+                        ResourceBacking::Texture2D(Arc::new(
+                            wgpu_mc::texture::TextureAndView {
+                                view: state
+                                    .scene
+                                    .depth_texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                                texture: state.scene.depth_texture.clone(),
+                                format: wgpu::TextureFormat::Depth32Float,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                        )),
+                    );
                 }
             }
             WindowEvent::KeyboardInput {
@@ -724,7 +837,17 @@ impl ApplicationHandler for App {
             } => match element {
                 ElementState::Pressed => {
                     if code == KeyCode::Escape {
-                        event_loop.exit();
+                        // Toggle the mouse-look grab so the cursor can be
+                        // used again (press Esc once more to re-grab).
+                        if state.focused {
+                            let _ = state.window.set_cursor_grab(CursorGrabMode::None);
+                            state.window.set_cursor_visible(true);
+                            state.focused = false;
+                        } else {
+                            let _ = state.window.set_cursor_grab(CursorGrabMode::Locked);
+                            state.window.set_cursor_visible(false);
+                            state.focused = true;
+                        }
                     }
                     if code == KeyCode::KeyP {
                         state.saved_camera = Some(state.camera);
@@ -742,8 +865,44 @@ impl ApplicationHandler for App {
                     state.keys.remove(&code);
                 }
             },
+            WindowEvent::Focused(focused) => {
+                // While focused, raw device mouse deltas drive the camera and
+                // the cursor is hidden + dissociated (winit's Locked grab) so
+                // it can't wander into other apps.
+                state.focused = focused;
+                if focused {
+                    let _ = state.window.set_cursor_grab(CursorGrabMode::Locked);
+                    state.window.set_cursor_visible(false);
+                } else {
+                    let _ = state.window.set_cursor_grab(CursorGrabMode::None);
+                    state.window.set_cursor_visible(true);
+                }
+            }
             _ => {}
         }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        // Raw mouse motion: independent of cursor position, window bounds and
+        // the pointer-association grab, so it never stalls the way
+        // CursorMoved does once the hidden CG cursor leaves the window.
+        let (Some(state), DeviceEvent::MouseMotion { delta: (dx, dy) }) =
+            (self.state.as_mut(), event)
+        else {
+            return;
+        };
+        if !state.focused {
+            return;
+        }
+        const SENSITIVITY: f32 = 0.0025;
+        state.camera.yaw += dx as f32 * SENSITIVITY;
+        state.camera.pitch += dy as f32 * SENSITIVITY;
+        state.camera.pitch = state.camera.pitch.clamp(-1.55, 1.55);
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {

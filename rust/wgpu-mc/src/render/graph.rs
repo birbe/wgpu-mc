@@ -189,7 +189,9 @@ impl ResourceBacking {
                     sample_type: wgpu::TextureSampleType::Float {
                         filterable: !matches!(
                             texture.format,
-                            wgpu::TextureFormat::R32Float | wgpu::TextureFormat::Rgba32Float
+                            wgpu::TextureFormat::R32Float
+                                | wgpu::TextureFormat::Rgba32Float
+                                | wgpu::TextureFormat::Depth32Float
                         ),
                     },
                     view_dimension: texture.view_dimension,
@@ -459,39 +461,94 @@ impl RenderGraph {
             let render_pipeline = if let Some(mesh_shader_name) =
                 pipeline_config.mesh_shader.as_deref()
             {
-                let Some(shader) = WgslShader::init(
-                    &ResourcePath(format!("wgpu_mc:shaders/{mesh_shader_name}.wgsl")),
-                    &*wm.mc.resource_provider,
-                    &wm.gpu.device,
-                    "mesh".into(),
-                    "mesh".into(),
-                ) else {
-                    log::error!("failed to load mesh shader for pipeline {pipeline_name}");
+                // Mesh pipelines run slang shaders: build.rs compiles
+                // shaders/<name>.slang to shaders/gen/<name>.msl and exports
+                // the path as WGPUMC_SLANG_MSL_<STEM>. The raw MSL is passed
+                // straight through to the Metal backend; there is no WGSL
+                // fallback.
+                if !pipeline_config.output.is_empty() {
+                    log::error!(
+                        "mesh pipeline {pipeline_name} declares color outputs; \
+                         slang mesh shaders are depth-only for now"
+                    );
+                    continue;
+                }
+                // The path is baked in at compile time by build.rs; build-script
+                // env vars are invisible to std::env::var at runtime.
+                let msl_path: Option<&str> = match mesh_shader_name {
+                    "depth_prepass" => Some(env!("WGPUMC_SLANG_MSL_DEPTH_PREPASS")),
+                    "occlusion" => Some(env!("WGPUMC_SLANG_MSL_OCCLUSION")),
+                    _ => None,
+                };
+                let Some(msl) = msl_path.and_then(|path| std::fs::read_to_string(path).ok()) else {
+                    log::error!(
+                        "no slang MSL found for mesh shader {mesh_shader_name}; \
+                         was slangc available when building?"
+                    );
                     continue;
                 };
 
-                // No task shader for now; the mesh stage is dispatched
-                // directly by draw_mesh_tasks.
-                let task = None;
+                // SAFETY: the MSL is produced by our own build script from the
+                // slang sources in shaders/ and is never user-supplied.
+                let module = unsafe {
+                    wm.gpu
+                        .device
+                        .create_shader_module_passthrough(
+                            wgpu::ShaderModuleDescriptorPassthrough {
+                                label: Some(&label),
+                                entry_points: std::borrow::Cow::Owned(vec![
+                                    wgpu::PassthroughShaderEntryPoint {
+                                        name: "taskMain".into(),
+                                        workgroup_size: (1, 1, 1),
+                                    },
+                                    wgpu::PassthroughShaderEntryPoint {
+                                        name: "meshMain".into(),
+                                        // section_common.MESH_THREADS_PER_WORKGROUP
+                                        workgroup_size: (32, 1, 1),
+                                    },
+                                ]),
+                                msl: Some(msl.into()),
+                                ..Default::default()
+                            },
+                        )
+                };
+
+                // Mesh pipelines bind the slang TaskInput layout directly —
+                // the yaml bind_groups are ignored. The bind group itself is
+                // supplied by the scene's MeshShaderRenderer at draw time.
+                let task_layout =
+                    crate::render::mesh::task_shader_bind_group_layout(&wm.gpu.device);
+                let layout = wm.gpu.device.create_pipeline_layout(
+                    &wgpu::PipelineLayoutDescriptor {
+                        label: Some("mesh task input layout"),
+                        bind_group_layouts: &[Some(&task_layout)],
+                        immediate_size: 0,
+                    },
+                );
+
+                // Task+mesh: the task shader culls per section and
+                // DispatchMeshes the section's quad groups. (The user's Xcode
+                // GPU trace confirmed this path dispatches and rasterizes on
+                // Metal; the payload-free mesh-only variant never executes.)
+                let task = Some(wgpu::TaskState {
+                    module: &module,
+                    entry_point: Some("taskMain"),
+                    compilation_options: Default::default(),
+                });
 
                 wm.gpu.device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
                     label: Some(&label),
                     layout: Some(&layout),
                     task,
                     mesh: wgpu::MeshState {
-                        module: &shader.module,
-                        entry_point: Some("mesh"),
+                        module: &module,
+                        entry_point: Some("meshMain"),
                         compilation_options: Default::default(),
                     },
                     primitive,
                     depth_stencil,
                     multisample: Default::default(),
-                    fragment: (!pipeline_config.output.is_empty()).then(|| wgpu::FragmentState {
-                        module: &shader.module,
-                        entry_point: Some("frag"),
-                        compilation_options: Default::default(),
-                        targets: &fragment_targets,
-                    }),
+                    fragment: None,
                     multiview: None,
                     cache: None,
                 })
@@ -835,6 +892,79 @@ impl RenderGraph {
         pass.set_scissor_rect(0, 0, width, height);
     }
 
+    /// Replace a texture resource and rebuild the custom bind groups of every
+    /// pipeline that references it. Needed after a resize destroys and
+    /// recreates a texture (e.g. the scene's depth texture).
+    pub fn update_texture_resource(
+        &mut self,
+        device: &wgpu::Device,
+        name: &str,
+        backing: ResourceBacking,
+    ) {
+        self.resources.insert(name.to_string(), backing);
+        for (_pipeline_name, bound) in self.pipelines.iter_mut() {
+            let mut layout_index = 0usize;
+            for ((slot, def), (_, bind_group)) in bound
+                .config
+                .bind_groups
+                .iter()
+                .zip(bound.bind_groups.iter_mut())
+            {
+                let BindGroupDef::Entries(entries) = def else {
+                    continue;
+                };
+                let layout = &bound._bind_group_layouts[layout_index];
+                layout_index += 1;
+                if !entries.values().any(|resource| resource == name) {
+                    continue;
+                }
+                let wgpu_entries: Vec<wgpu::BindGroupEntry> = entries
+                    .iter()
+                    .flat_map(|(index, resource_id)| {
+                        self.resources
+                            .get(resource_id)
+                            .unwrap()
+                            .get_bind_group_entries(*index as u32)
+                    })
+                    .collect();
+                *bind_group = WmBindGroup::Custom(
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout,
+                        entries: &wgpu_entries,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Draw a debug quad pipeline (e.g. a depth/Hi-Z blit) into a pass. The
+    /// pipeline is looked up by name; its bind groups must be fully declared
+    /// in the graph yaml. `vertex_buffer` holds `vertex_count` clip-space quad
+    /// vertices matching the `@geo_quad` layout.
+    pub fn render_debug_quad_into_pass(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        name: &str,
+        vertex_buffer: &wgpu::Buffer,
+        vertex_count: u32,
+    ) {
+        let Some(bound_pipeline) = self.pipelines.get(name) else {
+            return;
+        };
+        pass.set_pipeline(&bound_pipeline.pipeline);
+        for (index, bind_group) in &bound_pipeline.bind_groups {
+            match bind_group {
+                WmBindGroup::Custom(bind_group) => pass.set_bind_group(*index, bind_group, &[]),
+                WmBindGroup::Resource(resource) => log::warn!(
+                    "debug quad pipeline {name} references resource {resource}; not bound"
+                ),
+            }
+        }
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.draw(0..vertex_count, 0..1);
+    }
+
     fn render_terrain_layer(
         &self,
         _wm: &WmRenderer,
@@ -859,6 +989,25 @@ impl RenderGraph {
         pass.set_scissor_rect(0, 0, width, height);
 
         pass.set_pipeline(&bound_pipeline.pipeline);
+
+        // Mesh-shader pipelines (taskMain/meshMain from slang) don't use the
+        // per-section indexed path: the task shader iterates the section table
+        // itself, driven by one bind group and one draw_mesh_tasks call.
+        if pipeline_config.mesh_shader.is_some() {
+            if let Some(mesh_shader) = &scene.mesh_shader {
+                // One task workgroup per section; the task shader
+                // DispatchMeshes the section's quad groups.
+                log::info!(
+                    "mesh draw {pipeline_name}: {} task groups",
+                    scene.section_table.count()
+                );
+                pass.set_bind_group(0, &mesh_shader.task_shader_bind_group, &[]);
+                pass.draw_mesh_tasks(scene.section_table.count(), 1, 1);
+            } else {
+                log::warn!("mesh pipeline {pipeline_name} but scene.mesh_shader is None");
+            }
+            return;
+        }
 
         // The translucent layer is drawn from the GPU-compacted, GPU-sorted
         // buffers as a single call, so it needs its own bind group and index
