@@ -11,7 +11,7 @@ public struct SectionInfo
 public struct TaskInput
 {
     public StructuredBuffer<uint> previousVisibility;
-    public RWStructuredBuffer<uint> currentVisibility;
+    public RWStructuredBuffer<Atomic<uint>> currentVisibility;
     public RWStructuredBuffer<uint> rejected;
     public RWStructuredBuffer<Atomic<uint>> rejectedIndex;
     public StructuredBuffer<SectionInfo> sections;

@@ -52,8 +52,10 @@ void taskMain(
 
     uint visibilityBit = currentlyVisible ? 1 : 0 ;
     //Set the visibility for the buffer
-    parameters.currentVisibility[slot / 4] = (visibilityBit) << (slot & 31);
+    parameters.currentVisibility[slot / 4].or((visibilityBit) << (slot & 31));
 }
+
+groupshared uint quadCount;
 
 [shader("mesh")]
 [outputtopology("triangle")]
@@ -66,8 +68,31 @@ void meshMain(
     OutputVertices<VertexOut, 4> vertices,
     OutputIndices<uint3, 6> indices)
 {
-    //Do the hi-z test again, this time on a quad basis. emit if the quad passes the hi-z test
-    var quadWordIndex = taskPayload.info.offset + svGroupThreadID.x + (QUADS_PER_MESH_WORKGROUP * svGroupID.x);
+    if (svGroupThreadID.x == 0)
+    {
+        quadCount = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-    QuadOutput quad = QuadOutput::unpack();
+    //Do the hi-z test again, this time on a quad basis. emit if the quad passes the hi-z test
+    var localQuadIndex = svGroupThreadID.x + (QUADS_PER_MESH_WORKGROUP * svGroupID.x);
+    var globalBufferQuadIndex = taskPayload.info.offset + localQuadIndex;
+
+    bool validQuad = localQuadIndex < taskPayload.info.quadCount;
+
+    bool hizPass = false; //agent: fill in
+
+    bool emitQuad = hizPass && validQuad;
+
+    uint quadSlot = 0;
+    if(emitQuad) {
+        InterlockedAdd(quadCount, 1, quadSlot);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    SetMeshOutputCounts(quadCount * 4, quadCount * 2);
+
+    if(emitQuad) {
+        //AGENT: fill in
+    }
 }
