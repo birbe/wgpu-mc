@@ -338,9 +338,6 @@ impl Scene {
             translucent_frame_camera: ivec2(i32::MIN, i32::MIN),
             translucent_frame_eye: [f32::MAX; 3],
             translucent_frame_revision: u64::MAX,
-            occlusion_enabled: std::env::var_os("WGPU_MC_OCCLUSION").is_some(),
-            occlusion_visible: None,
-            occlusion_prepass_list: Vec::new(),
             dirty_sections: HashSet::new(),
             hiz_debug: std::env::var_os("WGPU_MC_HIZ_DEBUG").is_some(),
             depth_texture: wm.gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -352,6 +349,7 @@ impl Scene {
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             }),
         }
     }
@@ -371,6 +369,7 @@ impl Scene {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 }

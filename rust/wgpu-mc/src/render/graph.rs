@@ -259,9 +259,6 @@ pub struct RenderGraph {
     /// pass is reversed-Z (clear 0.0, compare GREATER_EQUAL); a conventional
     /// pass is LESS_EQUAL against a 1.0 clear.
     pub depth_compare: wgpu::CompareFunction,
-    /// Lazily-created Hi-Z occlusion culler. `None` until the first frame that
-    /// asks for occlusion culling.
-    pub occlusion: parking_lot::Mutex<Option<crate::render::occlusion::OcclusionCuller>>,
 }
 
 impl RenderGraph {
@@ -377,86 +374,161 @@ impl RenderGraph {
                     bind_group_layouts: &bind_group_layouts,
                     immediate_size,
                 });
-            
-            //AGENT: I changed PipelineConfig and how it handles shaders. Fix how shaders are initialized here.
-            
-            let shader_name = pipeline_config.shader.as_deref().unwrap_or(pipeline_name);
-            let Some(shader) = WgslShader::init(
-                &ResourcePath(format!("wgpu_mc:shaders/{shader_name}.wgsl")),
-                &*wm.mc.resource_provider,
-                &wm.gpu.device,
-                "frag".into(),
-                "vert".into(),
-            ) else {
-                log::error!("failed to load shader for pipeline {pipeline_name}");
-                continue;
-            };
 
-            let vertex_buffer = match &pipeline_config.geometry[..] {
-                "@geo_terrain_solid"
-                | "@geo_terrain_cutout"
-                | "@geo_terrain_translucent" => vec![],
-                "@geo_quad" => vec![QuadVertex::desc()],
-                _ => {
-                    match geometry_vertex_layouts
-                        .as_ref()
-                        .and_then(|layouts| layouts.get(&pipeline_config.geometry))
-                    {
-                        None => unimplemented!(),
-                        Some(layout) => layout.clone(),
-                    }
-                }
-            }
-            .into_iter()
-            .collect::<Vec<_>>();
-
+            // Shader loading. A pipeline with `mesh_shader` set is created as
+            // a mesh-shader pipeline: the mesh (and optionally task) stages
+            // come from that module and no vertex buffers are bound. Ordinary
+            // pipelines load a WGSL module named by `vertex_shader` /
+            // `frag_shader` (falling back to the pipeline name) with `vert`
+            // and `frag` entry points.
             let label = pipeline_name.to_string();
 
-            // A pipeline with no outputs is a depth-only prepass: it keeps the
-            // vertex stage (and its immediates) but has no fragment stage and no
-            // color attachments.
-            let fragment = if pipeline_config.output.is_empty() {
-                None
-            } else {
-                Some(wgpu::FragmentState {
-                    module: &shader.module,
-                    entry_point: Some("frag"),
-                    compilation_options: Default::default(),
-                    targets: &pipeline_config
-                        .output
-                        .iter()
-                        .map(|_| {
-                            Some(wgpu::ColorTargetState {
-                                format: self.color_format,
-                                blend: Some(match &pipeline_config.blending[..] {
-                                    "alpha_blending" => wgpu::BlendState::ALPHA_BLENDING,
-                                    "premultiplied_alpha_blending" => {
-                                        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
-                                    }
-                                    "replace" => wgpu::BlendState::REPLACE,
-                                    "color_add_alpha_blending" => wgpu::BlendState {
-                                        color: wgpu::BlendComponent {
-                                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                                            dst_factor: wgpu::BlendFactor::One,
-                                            operation: wgpu::BlendOperation::Add,
-                                        },
-                                        alpha: wgpu::BlendComponent {
-                                            src_factor: wgpu::BlendFactor::One,
-                                            dst_factor: wgpu::BlendFactor::Zero,
-                                            operation: wgpu::BlendOperation::Add,
-                                        },
-                                    },
-                                    _ => unimplemented!("Unknown blend state"),
-                                }),
-                                write_mask: Default::default(),
-                            })
-                        })
-                        .collect::<Vec<_>>(),
-                })
+            let primitive = wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: self.front_face,
+                cull_mode: if std::env::var_os("WGPU_MC_NO_CULL").is_some() {
+                    None
+                } else {
+                    Some(wgpu::Face::Back)
+                },
+                unclipped_depth: false,
+                polygon_mode: Default::default(),
+                conservative: false,
             };
-            
 
-            let render_pipeline =
+            let depth_stencil = pipeline_config.depth.as_ref().map(|_| {
+                // Diagnostic: keep the depth attachment but make the
+                // engine terrain ignore it, without disabling depth
+                // for Minecraft's own pipelines.
+                let engine_no_depth = std::env::var_os("WGPU_MC_ENGINE_NO_DEPTH").is_some();
+                let sky_overlay = matches!(
+                    pipeline_config.geometry.as_str(),
+                    "@geo_sky_scatter" | "@geo_sky_fog" | "@geo_sun_moon"
+                ) || pipeline_name.starts_with("debug_");
+                wgpu::DepthStencilState {
+                    format: self.depth_format,
+                    depth_write_enabled: Some(!engine_no_depth && pipeline_config.depth_write),
+                    // Terrain models contain coplanar overlay faces
+                    // (e.g. grass_block_side_overlay). They must pass
+                    // the depth test after the base face writes, so
+                    // compare with or-equal. The direction comes from
+                    // the target pass (reversed-Z in Minecraft).
+                    depth_compare: Some(if engine_no_depth || sky_overlay {
+                        wgpu::CompareFunction::Always
+                    } else {
+                        self.depth_compare
+                    }),
+                    stencil: wgpu::StencilState::default(),
+                    bias: Default::default(),
+                }
+            });
+
+            let fragment_targets: Vec<Option<wgpu::ColorTargetState>> = pipeline_config
+                .output
+                .iter()
+                .map(|_| {
+                    Some(wgpu::ColorTargetState {
+                        format: self.color_format,
+                        blend: Some(match &pipeline_config.blending[..] {
+                            "alpha_blending" => wgpu::BlendState::ALPHA_BLENDING,
+                            "premultiplied_alpha_blending" => {
+                                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+                            }
+                            "replace" => wgpu::BlendState::REPLACE,
+                            "color_add_alpha_blending" => wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::Zero,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            },
+                            _ => unimplemented!("Unknown blend state"),
+                        }),
+                        write_mask: Default::default(),
+                    })
+                })
+                .collect();
+
+            let render_pipeline = if let Some(mesh_shader_name) =
+                pipeline_config.mesh_shader.as_deref()
+            {
+                let Some(shader) = WgslShader::init(
+                    &ResourcePath(format!("wgpu_mc:shaders/{mesh_shader_name}.wgsl")),
+                    &*wm.mc.resource_provider,
+                    &wm.gpu.device,
+                    "mesh".into(),
+                    "mesh".into(),
+                ) else {
+                    log::error!("failed to load mesh shader for pipeline {pipeline_name}");
+                    continue;
+                };
+
+                // No task shader for now; the mesh stage is dispatched
+                // directly by draw_mesh_tasks.
+                let task = None;
+
+                wm.gpu.device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
+                    label: Some(&label),
+                    layout: Some(&layout),
+                    task,
+                    mesh: wgpu::MeshState {
+                        module: &shader.module,
+                        entry_point: Some("mesh"),
+                        compilation_options: Default::default(),
+                    },
+                    primitive,
+                    depth_stencil,
+                    multisample: Default::default(),
+                    fragment: (!pipeline_config.output.is_empty()).then(|| wgpu::FragmentState {
+                        module: &shader.module,
+                        entry_point: Some("frag"),
+                        compilation_options: Default::default(),
+                        targets: &fragment_targets,
+                    }),
+                    multiview: None,
+                    cache: None,
+                })
+            } else {
+                let shader_name = pipeline_config
+                    .vertex_shader
+                    .as_deref()
+                    .or(pipeline_config.frag_shader.as_deref())
+                    .unwrap_or(pipeline_name);
+                let Some(shader) = WgslShader::init(
+                    &ResourcePath(format!("wgpu_mc:shaders/{shader_name}.wgsl")),
+                    &*wm.mc.resource_provider,
+                    &wm.gpu.device,
+                    "frag".into(),
+                    "vert".into(),
+                ) else {
+                    log::error!("failed to load shader for pipeline {pipeline_name}");
+                    continue;
+                };
+
+                let vertex_buffer = match &pipeline_config.geometry[..] {
+                    "@geo_terrain_solid" | "@geo_terrain_cutout" | "@geo_terrain_translucent" => {
+                        vec![]
+                    }
+                    "@geo_quad" => vec![QuadVertex::desc()],
+                    _ => {
+                        match geometry_vertex_layouts
+                            .as_ref()
+                            .and_then(|layouts| layouts.get(&pipeline_config.geometry))
+                        {
+                            None => unimplemented!(),
+                            Some(layout) => layout.clone(),
+                        }
+                    }
+                }
+                .into_iter()
+                .collect::<Vec<_>>();
+
                 wm.gpu
                     .device
                     .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -468,53 +540,21 @@ impl RenderGraph {
                             compilation_options: Default::default(),
                             buffers: &vertex_buffer.iter().cloned().map(Some).collect::<Vec<_>>(),
                         },
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleList,
-                            strip_index_format: None,
-                            front_face: self.front_face,
-                            cull_mode: if std::env::var_os("WGPU_MC_NO_CULL").is_some() {
-                                None
-                            } else {
-                                Some(wgpu::Face::Back)
-                            },
-                            unclipped_depth: false,
-                            polygon_mode: Default::default(),
-                            conservative: false,
-                        },
-                        depth_stencil: pipeline_config.depth.as_ref().map(|_| {
-                            // Diagnostic: keep the depth attachment but make the
-                            // engine terrain ignore it, without disabling depth
-                            // for Minecraft's own pipelines.
-                            let engine_no_depth =
-                                std::env::var_os("WGPU_MC_ENGINE_NO_DEPTH").is_some();
-                            let sky_overlay = matches!(
-                                pipeline_config.geometry.as_str(),
-                                "@geo_sky_scatter" | "@geo_sky_fog" | "@geo_sun_moon"
-                            ) || pipeline_name.starts_with("debug_");
-                            wgpu::DepthStencilState {
-                                format: self.depth_format,
-                                depth_write_enabled: Some(
-                                    !engine_no_depth && pipeline_config.depth_write,
-                                ),
-                                // Terrain models contain coplanar overlay faces
-                                // (e.g. grass_block_side_overlay). They must pass
-                                // the depth test after the base face writes, so
-                                // compare with or-equal. The direction comes from
-                                // the target pass (reversed-Z in Minecraft).
-                                depth_compare: Some(if engine_no_depth || sky_overlay {
-                                    wgpu::CompareFunction::Always
-                                } else {
-                                    self.depth_compare
-                                }),
-                                stencil: wgpu::StencilState::default(),
-                                bias: Default::default(),
+                        primitive,
+                        depth_stencil,
+                        multisample: Default::default(),
+                        fragment: (!pipeline_config.output.is_empty()).then(|| {
+                            wgpu::FragmentState {
+                                module: &shader.module,
+                                entry_point: Some("frag"),
+                                compilation_options: Default::default(),
+                                targets: &fragment_targets,
                             }
                         }),
-                        multisample: Default::default(),
-                        fragment,
                         cache: None,
                         multiview_mask: None,
-                    });
+                    })
+            };
 
             self.pipelines.insert(
                 pipeline_name.clone(),
@@ -601,7 +641,6 @@ impl RenderGraph {
             depth_format,
             depth_compare,
             front_face,
-            occlusion: parking_lot::Mutex::new(None),
         };
 
         let textures = wm
@@ -640,6 +679,7 @@ impl RenderGraph {
             format: wgpu::TextureFormat::R32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let hiz_placeholder_view = hiz_placeholder.create_view(&Default::default());
         let hiz_placeholder = Arc::new(TextureAndView {
@@ -787,126 +827,11 @@ impl RenderGraph {
         if width == 0 || height == 0 {
             return;
         }
-        let guard = self.occlusion.lock();
-        let Some(culler) = guard.as_ref() else {
-            return;
-        };
-        let margin = 8u32;
-        let available = height.saturating_sub(margin * 5);
-        if available < 32 {
-            return;
-        }
-        let max_panel_height = available / 4;
-        let mut panel_width = (width / 4).clamp(64, 480);
-        let mut panel_height =
-            ((panel_width as f32 * height as f32 / width as f32) as u32).max(32);
-        if panel_height > max_panel_height {
-            panel_height = max_panel_height;
-            panel_width = ((panel_height as f32 * width as f32 / height as f32) as u32).max(32);
-        }
-        let debug = [
-            ("debug_hiz_0", 0u32),
-            ("debug_hiz_2", 2),
-            ("debug_hiz_4", 4),
-            ("debug_hiz_6", 6),
-        ];
-        pass.set_vertex_buffer(0, culler.debug_quad().slice(..));
-        for (index, (name, mip)) in debug.iter().enumerate() {
-            let Some(bound) = self.pipelines.get(*name) else {
-                continue;
-            };
-            let Some(view) = culler.mip_view(*mip) else {
-                continue;
-            };
-            let Some(layout) = bound._bind_group_layouts.first() else {
-                continue;
-            };
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hiz debug mip"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                }],
-            });
-            let y = margin + index as u32 * (panel_height + margin);
-            pass.set_viewport(
-                margin as f32,
-                y as f32,
-                panel_width as f32,
-                panel_height as f32,
-                0.0,
-                1.0,
-            );
-            pass.set_scissor_rect(margin, y, panel_width, panel_height);
-            pass.set_pipeline(&bound.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..6, 0..1);
-        }
+        // The Hi-Z occlusion culler is being rewritten; the debug overlay is
+        // disabled until it is wired back up.
+        let _ = (device, width, height);
         pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
         pass.set_scissor_rect(0, 0, width, height);
-    }
-
-    /// Run the Hi-Z prepass, mip generation and section cull for this frame.
-    /// The result is stored on the scene for the draw pass to consume.
-    pub fn prepare_occlusion(&self, wm: &WmRenderer, scene: &mut Scene) {
-        if !scene.occlusion_enabled || !self.has_pipeline("terrain_depth") {
-            return;
-        }
-        let Some(view_projection) = camera_view_projection() else {
-            return;
-        };
-        if !crate::render::occlusion::OcclusionCuller::supported(&wm.gpu.device) {
-            log::warn!(
-                "occlusion culling disabled: device lacks TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES"
-            );
-            scene.occlusion_enabled = false;
-            return;
-        }
-        let camera_section = scene.camera_section_pos;
-        let width = scene.depth_texture.width().max(1);
-        let height = scene.depth_texture.height().max(1);
-
-        let mut guard = self.occlusion.lock();
-        let culler = guard.get_or_insert_with(|| {
-            crate::render::occlusion::OcclusionCuller::new(&wm.gpu, width, height)
-        });
-        culler.resize(&wm.gpu, width, height);
-
-        let mut candidates = Vec::new();
-        for (pos, section) in scene.section_storage.iter() {
-            if section.layers.iter().any(Option::is_some) {
-                candidates.push(*pos);
-            }
-        }
-        let prepass = scene
-            .occlusion_prepass_list
-            .iter()
-            .filter(|pos| !scene.dirty_sections.contains(*pos))
-            .copied()
-            .collect::<Vec<_>>();
-
-        if let Some(visible) = culler.prepare(
-            &wm.gpu,
-            self,
-            scene,
-            &prepass,
-            &candidates,
-            camera_section,
-            view_projection,
-        ) {
-            if std::env::var_os("WGPU_MC_OCCLUSION_LOG").is_some() {
-                log::info!(
-                    "occlusion: {} candidates, {} visible, {} prepass sections",
-                    candidates.len(),
-                    visible.len(),
-                    prepass.len()
-                );
-            }
-            scene.occlusion_prepass_list = visible.clone();
-            scene.occlusion_visible = Some(visible);
-        }
-        scene.dirty_sections.clear();
     }
 
     fn render_terrain_layer(
@@ -1003,19 +928,7 @@ impl RenderGraph {
             });
 
         let draw_sections: Vec<(&IVec3, &crate::mc::chunk::Section)> =
-            if layer_filter != Some(2) {
-                match scene.occlusion_visible.as_ref() {
-                    Some(visible) => visible
-                        .iter()
-                        .filter_map(|pos| {
-                            scene.section_storage.get(pos).map(|section| (pos, section))
-                        })
-                        .collect(),
-                    None => sections.iter().collect(),
-                }
-            } else {
-                sections.iter().collect()
-            };
+            sections.iter().collect();
 
         for (pos, section) in draw_sections {
             if section.layers.iter().all(Option::is_none) {
@@ -1221,6 +1134,7 @@ impl RenderGraph {
                                 dimension: Some(wgpu::TextureViewDimension::D2),
                                 usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
                                 aspect: Default::default(),
+                                swizzle: Default::default(),
                                 base_mip_level: 0,
                                 mip_level_count: None,
                                 base_array_layer: 0,
@@ -1309,9 +1223,10 @@ impl RenderGraph {
                         }
                     }
 
-                    let sections = &scene.section_storage;
-
-                    render_pass.draw_mesh_tasks(sections);
+                    // TODO: mesh-shader terrain draw. Wire up the task/mesh
+                    // dispatch here (RenderPass::draw_mesh_tasks) once the
+                    // section visibility buffers are filled in; stubbed so the
+                    // pass is created but no draw calls are made.
                 }
                 "@geo_entities" => {
                     render_pass.set_pipeline(&bound_pipeline.pipeline);

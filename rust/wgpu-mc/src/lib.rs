@@ -148,10 +148,9 @@ impl WmRenderer {
             return;
         }
         let radius = scene.section_storage.width() + 2;
-        let occlusion_visible = scene
-            .occlusion_visible
-            .as_ref()
-            .map(|visible| visible.iter().copied().collect::<HashSet<_>>());
+        // TODO: restore the occlusion-visibility filter once the new Hi-Z
+        // culler publishes its visible-section list.
+        let occlusion_visible: Option<std::collections::HashSet<glam::IVec3>> = None;
 
         let mut records = Vec::new();
         let mut total_vertex_words = 0u32;

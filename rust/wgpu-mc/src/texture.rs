@@ -69,6 +69,7 @@ impl TextureAndView {
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         if !bytes.is_empty() {
@@ -121,6 +122,7 @@ impl TextureAndView {
             format,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         if !bytes.is_empty() {
@@ -151,6 +153,7 @@ impl TextureAndView {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
             aspect: Default::default(),
+            swizzle: Default::default(),
             base_mip_level: 0,
             mip_level_count: None,
             base_array_layer: 0,
