@@ -16,6 +16,7 @@ use crate::mc::Scene;
 use crate::mc::entity::InstanceVertex;
 use crate::mc::resource::ResourcePath;
 use crate::render::entity::EntityVertex;
+use crate::render::mesh::MeshShaderRenderer;
 use crate::render::pipeline::{BLOCK_TEXTURES, QuadVertex};
 use crate::render::shader::WgslShader;
 use crate::render::shaderpack::{
@@ -1203,18 +1204,15 @@ impl RenderGraph {
 
             match &pipeline_config.geometry[..] {
                 "@geo_terrain" => {
+                    let mesh_renderer: MeshShaderRenderer;
+                    
+                    
+                    
                     render_pass.set_pipeline(&bound_pipeline.pipeline);
 
                     for (index, bind_group) in bound_pipeline.bind_groups.iter() {
                         match bind_group {
                             WmBindGroup::Resource(name) => match &name[..] {
-                                "@bg_ssbo_chunks" => {
-                                    render_pass.set_bind_group(
-                                        *index,
-                                        &scene.chunk_buffer.bind_group,
-                                        &[],
-                                    );
-                                }
                                 _ => unimplemented!(),
                             },
                             WmBindGroup::Custom(bind_group) => {
@@ -1223,10 +1221,7 @@ impl RenderGraph {
                         }
                     }
 
-                    // TODO: mesh-shader terrain draw. Wire up the task/mesh
-                    // dispatch here (RenderPass::draw_mesh_tasks) once the
-                    // section visibility buffers are filled in; stubbed so the
-                    // pass is created but no draw calls are made.
+                    
                 }
                 "@geo_entities" => {
                     render_pass.set_pipeline(&bound_pipeline.pipeline);

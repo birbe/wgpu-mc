@@ -83,7 +83,6 @@ pub struct SectionRanges {
     pub index_range: Range<u32>,
 }
 
-///The struct representing a Chunk section, with various render layers, split into sections
 pub struct SectionStorage {
     storage: HashMap<IVec3, Section>,
     allocator: RangeAllocator<u32>,

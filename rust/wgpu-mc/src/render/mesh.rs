@@ -2,17 +2,20 @@ use std::num::NonZeroU32;
 use bytemuck::Pod;
 use encase::ShaderType;
 use glam::{IVec3, Mat4, UVec2};
-use wgpu::{CommandEncoder, ComputePipeline, RenderPass, RenderPipeline, StorageTextureAccess, TextureFormat};
+use wgpu::{BufferAddress, CommandEncoder, ComputePipeline, RenderPass, RenderPipeline, StorageTextureAccess, TextureFormat};
+use wgpu::TextureFormat::P010;
 use crate::mc::chunk::SectionStorage;
 use crate::texture::{BindableTexture, TextureAndView};
 use crate::{Gpu, WmRenderer};
 use crate::render::texture_array::TextureArray;
 
+const VISIBILITY_BUFFER_SIZE_BYTES: BufferAddress = 8000;
+
 #[repr(C)]
 #[derive(Copy, Clone, ShaderType)]
 //A single element in the contiguous buffer that describes the sections to the task shader
 struct GpuSectionInfo {
-    pos: IVec3,
+    pos: [u32; 3],
     buffer_start: u32,
     //How many quads in this section
     quad_count: u32
@@ -38,7 +41,7 @@ struct HizChain {
 
     pub texture_array_bind_group_layout: wgpu::BindGroupLayout,
     pub depth_texture_array: wgpu::BindGroup,
-    pub depth_mip_levels: Vec<wgpu::Texture>
+    pub depth_mip_levels: Vec<wgpu::TextureView>
 }
 
 impl HizChain {
@@ -98,13 +101,12 @@ impl HizChain {
     }
 
     ///Generates the texture array
-    fn resize(&mut self, gpu: &Gpu, new_size: UVec2) {
+    fn generate_texture_array(gpu: &Gpu, new_size: UVec2, texture_array_bind_group_layout: &wgpu::BindGroupLayout) -> (wgpu::BindGroup, Vec<wgpu::TextureView>) {
 
-        self.depth_size = new_size;
         let dim_size = new_size.max_element();
-        self.mip_count = dim_size.ilog2() + 1;
+        let mip_count = dim_size.ilog2() + 1;
 
-        self.depth_mip_levels = (0..self.mip_count).map(|mip_level| {
+        let depth_mip_levels: Vec<wgpu::Texture> = (0..mip_count).map(|mip_level| {
             let mip_w = new_size.x / 2u32.pow(mip_level);
             let mip_h = new_size.y / 2u32.pow(mip_level);
 
@@ -121,7 +123,7 @@ impl HizChain {
             })
         }).collect();
 
-        let views: Vec<wgpu::TextureView> = self.depth_mip_levels.iter().map(|texture| {
+        let views: Vec<wgpu::TextureView> = depth_mip_levels.iter().map(|texture| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("Hi-z Mip View"),
                 format: Some(TextureFormat::R32Float),
@@ -138,9 +140,9 @@ impl HizChain {
 
         let views_borrowed = views.iter().collect::<Vec<_>>();
 
-        self.depth_texture_array = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        (gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.texture_array_bind_group_layout,
+            layout: &texture_array_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -149,7 +151,7 @@ impl HizChain {
                     ),
                 }
             ]
-        });
+        }), views)
     }
 
     ///size = max(w,h) of the depth texture
@@ -179,15 +181,29 @@ impl HizChain {
 
 }
 
-struct MeshShaderRenderer {
-    pub bind_group: wgpu::BindGroup,
-    pub hiz_chain: wgpu::BindGroup,
+pub struct MeshShaderRenderer {
+    pub task_shader_bind_group: wgpu::BindGroup,
+    pub hiz_chain: HizChain,
 
     pub depth_pass_shader: RenderPipeline,
-    pub depth_view: TextureAndView
+    pub depth_view: TextureAndView,
+
+    pub previous_visibility: wgpu::Buffer,
+    pub current_visibility: wgpu::Buffer,
+    pub rejected_count: wgpu::Buffer
 }
 
 impl MeshShaderRenderer {
+
+    //AGENT: fill in
+    fn new(gpu: &Gpu) -> Self {
+        Self {
+            task_shader_bind_group: (),
+            hiz_chain: HizChain {},
+            depth_pass_shader: (),
+            depth_view: TextureAndView {},
+        }
+    }
 
     fn create_bind_group(gpu: &Gpu) {
         let layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -252,40 +268,42 @@ impl MeshShaderRenderer {
         });
     }
 
-}
+    pub fn depth_pass(&mut self, command_encoder: &mut CommandEncoder, render_pipeline: RenderPipeline, proj: Mat4) {
 
-fn depth_prepass(mesh_render: &mut MeshShaderRenderer, command_encoder: &mut CommandEncoder, section_storage: &SectionStorage, render_pipeline: RenderPipeline, proj: Mat4) {
+        //TODO
+        let last_frame_section_count: u32 = 0;
+        let current_section_count: u32 = 0;
 
-    //TODO
-    let last_frame_section_count: u32 = 0;
-    let current_section_count: u32 = 0;
+        //Depth pre-pass
 
-    //Depth pre-pass
+        let mut depth_render_pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Old visibility pass + section rejection"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(
+                wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view.view,
+                    depth_ops: Some(Default::default()),
+                    stencil_ops: None,
+                }
+            ),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
 
-    let mut depth_render_pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("Old visibility pass + section rejection"),
-        color_attachments: &[],
-        depth_stencil_attachment: Some(
-            wgpu::RenderPassDepthStencilAttachment {
-                view: &mesh_render.depth_view.view,
-                depth_ops: Some(Default::default()),
-                stencil_ops: None,
-            }
-        ),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
+        depth_render_pass.set_pipeline(&self.depth_pass_shader);
+        depth_render_pass.set_bind_group(0, &self.task_shader_bind_group, &[]);
+        //Provide the new projection
+        depth_render_pass.set_immediates(0, bytemuck::bytes_of(&proj.to_cols_array()));
+        depth_render_pass.draw_mesh_tasks(last_frame_section_count, 0, 0);
 
-    depth_render_pass.set_pipeline(&mesh_render.depth_pass_shader);
-    depth_render_pass.set_bind_group(0, &mesh_render.bind_group, &[]);
-    //Provide the new projection
-    depth_render_pass.set_immediates(0, bytemuck::bytes_of(&proj.to_cols_array()));
-    depth_render_pass.draw_mesh_tasks(last_frame_section_count, 0, 0);
+        drop(depth_render_pass);
 
-    drop(depth_render_pass);
+        generate_hiz_chain(self);
 
-    generate_hiz_chain(mesh_render);
+        command_encoder.copy_buffer_to_buffer(&self.current_visibility, 0, &self.previous_visibility, 0, VISIBILITY_BUFFER_SIZE_BYTES);
+        command_encoder.clear_buffer(&self.current_visibility, 0, Some(VISIBILITY_BUFFER_SIZE_BYTES));
+    }
 
 }
 

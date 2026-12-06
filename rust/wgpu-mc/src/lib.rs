@@ -119,10 +119,6 @@ impl WmRenderer {
         let _ = self.mc.texture_manager.textures.set(textures);
     }
 
-    pub fn submit_chunk_updates(&self, scene: &mut Scene) {
-        self.mesher.submit_chunk_updates(self, scene);
-    }
-
     /// Rebuild the GPU translucent draw: compact every visible translucent
     /// section, compute one camera-distance key per face and radix sort the
     /// faces on the GPU. The result is a single vertex/index pair the graph

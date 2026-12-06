@@ -17,6 +17,11 @@ public struct TaskInput
     public StructuredBuffer<SectionInfo> sections;
     public StructuredBuffer<uint> sectionVertices; // 4 words per vertex
     public float4x4 viewProjection;                // camera-relative, reversed-Z
+    // Hi-Z mip chain as a 2D texture array: layer i = mip level i. Texels hold
+    // the max (closest, reversed-Z) depth of their 2^i x 2^i base-pixel block.
+    public Texture2DArray<float> hizChain;
+    public uint2 hizSize; // chain base dimensions in texels (mip 0)
+    public uint hizMipCount;
 }
 
 public struct TaskPayload
