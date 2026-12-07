@@ -663,9 +663,10 @@ impl AppState {
         );
         let occlusion_ok = graph.has_pipeline("occlusion");
         let depth_ok = graph.has_pipeline("terrain_depth");
+        let translucent_ok = graph.has_pipeline("terrain_translucent");
         if !occlusion_ok || !depth_ok {
             self.status = format!(
-                "reload failed: pipelines (terrain_depth={depth_ok}, occlusion={occlusion_ok}); keeping previous graph"
+                "reload failed: pipelines (terrain_depth={depth_ok}, occlusion={occlusion_ok}, terrain_translucent={translucent_ok}); keeping previous graph"
             );
             eprintln!("{}", self.status);
             return;
@@ -731,6 +732,7 @@ impl AppState {
         set_camera_matrix(2, live_view.to_cols_array());
         set_camera_matrix(0, live_projection.to_cols_array());
         self.scene.sync_mesh_shader(&self.wm);
+        self.wm.prepare_translucent(&mut self.scene);
         self.frame += 1;
     }
 
@@ -843,6 +845,13 @@ impl AppState {
                 &mut pass,
                 &self.scene,
                 "occlusion",
+            );
+            self.graph.render_terrain_into_pass_named_layer(
+                &self.wm,
+                &mut pass,
+                &self.scene,
+                "terrain_translucent",
+                Some(2),
             );
         }
         if let Some(mesh_shader) = &self.scene.mesh_shader {

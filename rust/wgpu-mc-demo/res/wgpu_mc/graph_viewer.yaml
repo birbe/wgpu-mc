@@ -32,6 +32,27 @@ pipelines:
         1: "@sampler"
         2: "@texture_lightmap"
         3: "@sampler_lightmap"
+  # Translucent terrain: the engine compacts every visible translucent section
+  # into one vertex/index pair (and draws it in compaction order). This is the
+  # non-mesh WGSL path; group 1 is the compacted geometry bind group.
+  terrain_translucent:
+    vertex_shader: terrain_translucent
+    frag_shader: terrain_translucent
+    geometry: "@geo_terrain_translucent"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: alpha_blending
+    bind_groups:
+      0:
+        0: "@mat4_model"
+        1: "@mat4_view"
+        2: "@mat4_perspective"
+        3: "@texture_block_array"
+        4: "@sampler"
+        5: "@texture_lightmap"
+        6: "@sampler_lightmap"
+      1: "@bg_translucent"
   # Debug: blit the depth prepass result to the framebuffer as a fullscreen
   # quad until the slang mesh shaders grow a fragment stage.
 #  debug_depth:

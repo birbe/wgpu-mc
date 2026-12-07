@@ -453,7 +453,21 @@ impl RenderGraph {
         scene: &Scene,
         pipeline_name: &str,
     ) {
-        self.render_terrain_layer(wm, pass, scene, pipeline_name, None);
+        self.render_terrain_into_pass_named_layer(wm, pass, scene, pipeline_name, None);
+    }
+
+    /// Named terrain draw with an optional render-layer filter. The
+    /// translucent pass uses `Some(2)` so it draws the compacted translucent
+    /// index buffer instead of the per-section list.
+    pub fn render_terrain_into_pass_named_layer(
+        &self,
+        wm: &WmRenderer,
+        pass: &mut wgpu::RenderPass,
+        scene: &Scene,
+        pipeline_name: &str,
+        layer_filter: Option<usize>,
+    ) {
+        self.render_terrain_layer(wm, pass, scene, pipeline_name, layer_filter);
         if scene.hiz_debug {
             let width = scene.depth_texture.width();
             let height = scene.depth_texture.height();
