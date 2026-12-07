@@ -15,7 +15,9 @@ import dev.birb.wm.WM;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 
 public class WgpuMcMod implements ClientModInitializer {
 
@@ -77,7 +79,11 @@ public class WgpuMcMod implements ClientModInitializer {
             LOGGER.warn("wgpu-mc capture: could not create {}", parent);
         }
         byte[] pathBytes = file.getAbsolutePath().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        WM.request_frame_dump_to(MemorySegment.ofArray(pathBytes), pathBytes.length);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment segment = arena.allocate(pathBytes.length);
+            MemorySegment.copy(pathBytes, 0, segment, ValueLayout.JAVA_BYTE, 0, pathBytes.length);
+            WM.request_frame_dump_to(segment, pathBytes.length);
+        }
         LOGGER.info("wgpu-mc capture: requested frame dump to {}", path);
     }
 

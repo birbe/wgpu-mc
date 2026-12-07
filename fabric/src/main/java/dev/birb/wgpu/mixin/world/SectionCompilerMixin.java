@@ -1,7 +1,7 @@
 package dev.birb.wgpu.mixin.world;
 
 import dev.birb.wgpu.backend.WgpuDevice;
-import dev.birb.wm.WM;
+import dev.birb.wgpu.backend.WmNative;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.color.block.BlockTintSource;
@@ -23,7 +23,6 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
@@ -154,12 +153,11 @@ public class SectionCompilerMixin {
         byte[] bytes = new byte[end];
         payload.rewind();
         payload.get(bytes);
-        WM.bake_section_simple(
+        WmNative.bakeSectionSimple(
                 sectionPos.x(),
                 sectionPos.y(),
                 sectionPos.z(),
-                MemorySegment.ofArray(bytes),
-                bytes.length
+                bytes
         );
 
         // The engine owns meshing. Return an empty vanilla result so Minecraft

@@ -24,7 +24,9 @@ import lombok.Getter;
 import org.jetbrains.annotations.Nullable;
 import org.jspecify.annotations.NonNull;
 
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.OptionalDouble;
@@ -48,7 +50,11 @@ public class WgpuDevice implements GpuDeviceBackend {
         dev.birb.wgpu.helper.RegistryCapture.captureAll();
         byte[] states = dev.birb.wgpu.helper.RegistryCapture.payload()
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        WM.register_block_states(MemorySegment.ofArray(states), states.length);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment segment = arena.allocate(states.length);
+            MemorySegment.copy(states, 0, segment, ValueLayout.JAVA_BYTE, 0, states.length);
+            WM.register_block_states(segment, states.length);
+        }
         WM.bake_registry(this.wm);
     }
 
