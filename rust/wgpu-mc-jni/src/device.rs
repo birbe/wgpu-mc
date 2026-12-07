@@ -606,7 +606,131 @@ pub extern "C" fn create_buffer(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn create_staging_belt(wm: &WmRenderer) -> Box<StagingBelt> {
-    Box::new(StagingBelt::new(wm.gpu.device.clone(), 1024))
+    // One belt per frame/encoder. Chunks are suballocated, so per-write
+    // `queue.write_buffer` staging buffers no longer appear in the trace.
+    Box::new(StagingBelt::new(wm.gpu.device.clone(), 512 * 1024))
+}
+
+/// Upload `data` into `buffer` through the staging belt and record the copy in
+/// `encoder`. Falls back to `queue.write_buffer` for unaligned writes or
+/// buffers without COPY_DST, preserving the old behavior for those cases.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn staging_belt_write_buffer(
+    wm: &WmRenderer,
+    belt: &mut StagingBelt,
+    encoder: &mut wgpu::CommandEncoder,
+    buffer: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+    data: *const u8,
+) {
+    if size == 0 {
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(data, size as usize) };
+    let aligned = offset % 4 == 0 && size % 4 == 0;
+    if !aligned || !buffer.usage().contains(wgpu::BufferUsages::COPY_DST) {
+        wm.gpu.queue.write_buffer(buffer, offset, src);
+        return;
+    }
+    let Some(size) = NonZero::new(size) else {
+        return;
+    };
+    let mut view = belt.write_buffer(encoder, buffer, offset, size);
+    view.copy_from_slice(src);
+}
+
+/// Upload a texture through the staging belt. Rows are padded to the 256-byte
+/// requirement and the copy is recorded in `encoder`; no per-upload staging
+/// buffer or command encoder is created.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn staging_belt_write_texture(
+    belt: &mut StagingBelt,
+    encoder: &mut wgpu::CommandEncoder,
+    destination: &wgpu::Texture,
+    source: *const u8,
+    source_size: u64,
+    mip_level: u32,
+    depth_or_layer: u32,
+    dest_x: u32,
+    dest_y: u32,
+    width: u32,
+    height: u32,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let texel_size = destination.format().block_copy_size(None).unwrap();
+    let row_bytes = texel_size * width;
+    let padded_row_bytes = row_bytes.next_multiple_of(256);
+    let total = padded_row_bytes as u64 * height as u64;
+    let Some(size) = NonZero::new(total) else {
+        return;
+    };
+    let slice = belt.allocate(size, NonZero::new(256).unwrap());
+    {
+        let mut view = slice
+            .get_mapped_range_mut()
+            .expect("staging belt slice is mapped");
+        let src = unsafe { std::slice::from_raw_parts(source, source_size as usize) };
+        for row in 0..height as usize {
+            let src_start = row * row_bytes as usize;
+            let src_end = src_start + row_bytes as usize;
+            if src_end > src.len() {
+                break;
+            }
+            let dst_start = row * padded_row_bytes as usize;
+            let mut dst = view.slice(dst_start..dst_start + row_bytes as usize);
+            dst.copy_from_slice(&src[src_start..src_end]);
+        }
+    }
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: slice.buffer(),
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: slice.offset(),
+                bytes_per_row: Some(padded_row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: destination,
+            mip_level,
+            origin: Origin3d {
+                x: dest_x,
+                y: dest_y,
+                z: depth_or_layer,
+            },
+            aspect: Default::default(),
+        },
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+/// Unmap and recycle the belt chunks, scheduling remapping after `encoder` is
+/// submitted. Must be called after all staged writes and before submission.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn staging_belt_finish(belt: &mut StagingBelt, encoder: &wgpu::CommandEncoder) {
+    belt.finish_and_recall_on_submit(encoder);
+}
+
+/// Submit the upload/copy encoder by itself (before the frame's render passes
+/// or prepass), and replace it in place so Java's native pointer stays valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flush_copy_encoder(wm: &WmRenderer, copy: &mut wgpu::CommandEncoder) {
+    let copy = std::mem::replace(
+        copy,
+        wm.gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgpu-mc copy persistent encoder"),
+            }),
+    );
+    wm.gpu.queue.submit([copy.finish()]);
 }
 
 #[unsafe(no_mangle)]

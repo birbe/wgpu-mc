@@ -88,6 +88,7 @@ fn translucent_faces_are_sorted_by_distance() {
         label: Some("translucent sort test"),
         required_features: adapter.features() & wgpu::Features::IMMEDIATES,
         required_limits: adapter.limits(),
+        default_queue: Default::default(),
         experimental_features: Default::default(),
         memory_hints: Default::default(),
         trace: Default::default(),
@@ -186,6 +187,7 @@ fn translucent_faces_are_sorted_by_distance() {
             total_vertex_words,
             total_indices,
             camera,
+            true,
         )
         .expect("frame");
 

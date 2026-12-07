@@ -32,8 +32,7 @@ pub struct TranslucentFrame {
     pub vertices: wgpu::Buffer,
     /// Three words of section position per compacted vertex.
     pub section_positions: wgpu::Buffer,
-    /// Compacted indices before sorting (debug/testing).
-    pub compact_indices: wgpu::Buffer,
+    /// Compacted indices, optionally reordered back-to-front.
     pub indices: wgpu::Buffer,
     pub index_count: u32,
     pub face_count: u32,
@@ -235,8 +234,9 @@ impl TranslucentPipeline {
         }
     }
 
-    /// Compact, sort and reindex every translucent face. `source` is the shared
-    /// section buffer and `records` describe the visible translucent sections.
+    /// Compact every translucent face into one vertex/index pair. Sorting is
+    /// optional: while `sort` is false the geometry is drawn in compaction
+    /// order, which is enough to bring water/ice up without the radix pass.
     pub fn build(
         &self,
         gpu: &Gpu,
@@ -246,6 +246,7 @@ impl TranslucentPipeline {
         total_vertex_words: u32,
         total_indices: u32,
         camera: [f32; 3],
+        sort: bool,
     ) -> Option<TranslucentFrame> {
         let face_count = total_indices / 6;
         if records.is_empty() || face_count == 0 || total_indices == 0 {
@@ -289,56 +290,8 @@ impl TranslucentPipeline {
         let compact_indices = sized(
             "translucent compact indices",
             total_indices as u64 * 4,
-            storage | wgpu::BufferUsages::COPY_SRC,
-        );
-        let out_indices = sized(
-            "translucent sorted indices",
-            total_indices as u64 * 4,
             storage | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
         );
-        let keys_a = sized(
-            "translucent keys a",
-            face_count as u64 * 4,
-            storage | wgpu::BufferUsages::COPY_SRC,
-        );
-        let keys_b = sized(
-            "translucent keys b",
-            face_count as u64 * 4,
-            storage | wgpu::BufferUsages::COPY_SRC,
-        );
-        let values_a = sized(
-            "translucent values a",
-            face_count as u64 * 4,
-            storage | wgpu::BufferUsages::COPY_SRC,
-        );
-        let values_b = sized(
-            "translucent values b",
-            face_count as u64 * 4,
-            storage | wgpu::BufferUsages::COPY_SRC,
-        );
-        let counts = sized(
-            "translucent radix counts",
-            RADIX_BINS as u64 * 4,
-            storage | wgpu::BufferUsages::COPY_DST,
-        );
-        let offsets = sized("translucent radix offsets", RADIX_BINS as u64 * 4, storage);
-        let face_params = init(
-            "translucent face params",
-            bytemuck::cast_slice(&[
-                face_count as u32,
-                camera[0].to_bits(),
-                camera[1].to_bits(),
-                camera[2].to_bits(),
-            ]),
-        );
-        let radix_params = (0..RADIX_PASSES)
-            .map(|pass| {
-                init(
-                    "translucent radix params",
-                    bytemuck::cast_slice(&[face_count, pass * RADIX_BITS]),
-                )
-            })
-            .collect::<Vec<_>>();
 
         let bind = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -372,59 +325,13 @@ impl TranslucentPipeline {
                 },
             ],
         );
-        let key_bind = bind(
-            &self.key_layout,
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: vertices.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: section_positions.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: compact_indices.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: keys_a.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: values_a.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: face_params.as_entire_binding(),
-                },
-            ],
-        );
-        let prefix_bind = bind(
-            &self.prefix_layout,
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: counts.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: offsets.as_entire_binding(),
-                },
-            ],
-        );
 
         let dispatch = face_count.div_ceil(64);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut encode = |encoder: &mut wgpu::CommandEncoder,
                           pipeline: &wgpu::ComputePipeline,
                           bind_group: &wgpu::BindGroup,
-                          workgroups: u32,
-                          clear: Option<&wgpu::Buffer>| {
-            if let Some(buffer) = clear {
-                encoder.clear_buffer(buffer, 0, None);
-            }
+                          workgroups: u32| {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
@@ -436,39 +343,173 @@ impl TranslucentPipeline {
             &self.compact_pipeline,
             &compact_bind,
             records.len() as u32,
-            None,
         );
-        encode(&mut encoder, &self.key_pipeline, &key_bind, dispatch, None);
 
-        let mut keys_read = &keys_a;
-        let mut values_read = &values_a;
-        let mut keys_write = &keys_b;
-        let mut values_write = &values_b;
-        for shift in 0..RADIX_PASSES {
-            let params = &radix_params[shift as usize];
-            let count_bind = bind(
-                &self.count_layout,
+        // The translucent path can draw the compacted index buffer as-is.
+        // Sorting is kept behind `sort` so the geometry can be brought up
+        // without paying for the radix pass yet.
+        let indices = if sort {
+            let out_indices = sized(
+                "translucent sorted indices",
+                total_indices as u64 * 4,
+                storage | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
+            );
+            let keys_a = sized(
+                "translucent keys a",
+                face_count as u64 * 4,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            );
+            let keys_b = sized(
+                "translucent keys b",
+                face_count as u64 * 4,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            );
+            let values_a = sized(
+                "translucent values a",
+                face_count as u64 * 4,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            );
+            let values_b = sized(
+                "translucent values b",
+                face_count as u64 * 4,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            );
+            let radix_groups = face_count.div_ceil(64);
+            let hist_words = radix_groups as u64 * RADIX_BINS as u64;
+            let hist = sized(
+                "translucent radix histograms",
+                hist_words * 4,
+                storage | wgpu::BufferUsages::COPY_DST,
+            );
+            let group_offsets = sized("translucent radix offsets", hist_words * 4, storage);
+            let face_params = init(
+                "translucent face params",
+                bytemuck::cast_slice(&[
+                    face_count,
+                    camera[0].to_bits(),
+                    camera[1].to_bits(),
+                    camera[2].to_bits(),
+                ]),
+            );
+            let radix_params = (0..RADIX_PASSES)
+                .map(|pass| {
+                    init(
+                        "translucent radix params",
+                        bytemuck::cast_slice(&[face_count, pass * RADIX_BITS]),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            let key_bind = bind(
+                &self.key_layout,
                 &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: keys_read.as_entire_binding(),
+                        resource: vertices.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: counts.as_entire_binding(),
+                        resource: section_positions.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: params.as_entire_binding(),
+                        resource: compact_indices.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: keys_a.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: values_a.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: face_params.as_entire_binding(),
                     },
                 ],
             );
-            let scatter_bind = bind(
-                &self.scatter_layout,
+            let prefix_bind = bind(
+                &self.prefix_layout,
                 &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: keys_read.as_entire_binding(),
+                        resource: hist.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: group_offsets.as_entire_binding(),
+                    },
+                ],
+            );
+
+            encode(&mut encoder, &self.key_pipeline, &key_bind, dispatch);
+
+            let mut keys_read = &keys_a;
+            let mut values_read = &values_a;
+            let mut keys_write = &keys_b;
+            let mut values_write = &values_b;
+            for shift in 0..RADIX_PASSES {
+                let params = &radix_params[shift as usize];
+                let count_bind = bind(
+                    &self.count_layout,
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: keys_read.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: hist.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: params.as_entire_binding(),
+                        },
+                    ],
+                );
+                let scatter_bind = bind(
+                    &self.scatter_layout,
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: keys_read.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: values_read.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: keys_write.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: values_write.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: group_offsets.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: params.as_entire_binding(),
+                        },
+                    ],
+                );
+                encode(&mut encoder, &self.count_pipeline, &count_bind, dispatch);
+                encode(&mut encoder, &self.prefix_pipeline, &prefix_bind, 1);
+                encode(&mut encoder, &self.scatter_pipeline, &scatter_bind, dispatch);
+                std::mem::swap(&mut keys_read, &mut keys_write);
+                std::mem::swap(&mut values_read, &mut values_write);
+            }
+
+            let apply_bind = bind(
+                &self.apply_layout,
+                &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: compact_indices.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -476,74 +517,25 @@ impl TranslucentPipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: keys_write.as_entire_binding(),
+                        resource: out_indices.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: values_write.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: offsets.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: params.as_entire_binding(),
+                        resource: face_params.as_entire_binding(),
                     },
                 ],
             );
-            encode(
-                &mut encoder,
-                &self.count_pipeline,
-                &count_bind,
-                dispatch,
-                Some(&counts),
-            );
-            encode(&mut encoder, &self.prefix_pipeline, &prefix_bind, 1, None);
-            encode(
-                &mut encoder,
-                &self.scatter_pipeline,
-                &scatter_bind,
-                dispatch,
-                None,
-            );
-            std::mem::swap(&mut keys_read, &mut keys_write);
-            std::mem::swap(&mut values_read, &mut values_write);
-        }
+            encode(&mut encoder, &self.apply_pipeline, &apply_bind, dispatch);
+            gpu.queue.submit(Some(encoder.finish()));
 
-        let apply_bind = bind(
-            &self.apply_layout,
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: compact_indices.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: values_read.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out_indices.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: face_params.as_entire_binding(),
-                },
-            ],
-        );
-        encode(
-            &mut encoder,
-            &self.apply_pipeline,
-            &apply_bind,
-            dispatch,
-            None,
-        );
-        gpu.queue.submit(Some(encoder.finish()));
-
-        if std::env::var_os("WGPU_MC_VERIFY_TRANSLUCENT").is_some() {
-            verify_sorted(gpu, keys_read, values_read, face_count);
-        }
+            if std::env::var_os("WGPU_MC_VERIFY_TRANSLUCENT").is_some() {
+                verify_sorted(gpu, keys_read, values_read, face_count);
+            }
+            out_indices
+        } else {
+            gpu.queue.submit(Some(encoder.finish()));
+            compact_indices
+        };
 
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("translucent frame"),
@@ -563,8 +555,7 @@ impl TranslucentPipeline {
         Some(TranslucentFrame {
             vertices,
             section_positions,
-            compact_indices,
-            indices: out_indices,
+            indices,
             index_count: total_indices,
             face_count,
             bind_group,

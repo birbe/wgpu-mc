@@ -28,8 +28,10 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
     private static final java.util.concurrent.atomic.AtomicInteger CLEAR_LOGGED = new java.util.concurrent.atomic.AtomicInteger();
 
     private final MemorySegment nativeCommandEncoder;
+    private final MemorySegment nativeCopyEncoder;
     private final WgpuDevice device;
     private final WgpuTransientMemory transientMemory;
+    private boolean copyEncoderUsed;
 
     @Nullable
     private WgpuRenderPass renderPass;
@@ -37,6 +39,7 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
     WgpuCommandEncoder(WgpuDevice device) {
         this.device = device;
         this.nativeCommandEncoder = WM.create_command_encoder(device.getWm());
+        this.nativeCopyEncoder = WM.create_command_encoder(device.getWm());
         this.transientMemory = new WgpuTransientMemory(device, this);
     }
 
@@ -44,9 +47,53 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
         return nativeCommandEncoder;
     }
 
+    public MemorySegment getNativeCopyEncoder() {
+        return nativeCopyEncoder;
+    }
+
+    /**
+     * Record a staged upload into the frame's upload command buffer. This is
+     * the single place transient/buffer writes go through so they don't each
+     * create a wgpu-internal staging buffer and command buffer.
+     */
+    void writeBufferStaged(WgpuBuffer buffer, long offset, MemorySegment data, long size) {
+        if (size <= 0) {
+            return;
+        }
+        WM.staging_belt_write_buffer(
+                device.getWm(),
+                transientMemory.getStagingBelt(),
+                nativeCopyEncoder,
+                buffer.getNativeBuffer(),
+                offset,
+                size,
+                data
+        );
+        this.copyEncoderUsed = true;
+    }
+
+    private void markCopyUsed() {
+        this.copyEncoderUsed = true;
+    }
+
+    /**
+     * Submit any pending uploads/texture copies before the frame's prepass or
+     * render passes. Safe to call when there is nothing to upload.
+     */
+    public void flushUploads() {
+        if (!this.copyEncoderUsed) {
+            return;
+        }
+        WM.staging_belt_finish(transientMemory.getStagingBelt(), nativeCopyEncoder);
+        WM.flush_copy_encoder(device.getWm(), nativeCopyEncoder);
+        this.copyEncoderUsed = false;
+    }
+
     @Override
     public void submit() {
+        flushUploads();
         WM.flush_encoder(device.getWm(), nativeCommandEncoder);
+        this.transientMemory.endFrame();
     }
 
     @Override
@@ -106,16 +153,24 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void writeToBuffer(@NonNull GpuBufferSlice destination, @NonNull ByteBuffer data) {
+        long offset = destination.offset();
+        int length = data.remaining();
+        if (length == 0) {
+            return;
+        }
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment segment = arena.allocate(data.remaining());
+            MemorySegment segment = arena.allocate(length);
             segment.asByteBuffer().put(data.duplicate());
-            WM.write_to_buffer(
+            WM.staging_belt_write_buffer(
                     device.getWm(),
+                    transientMemory.getStagingBelt(),
+                    nativeCopyEncoder,
                     ((WgpuBuffer) destination.buffer()).getNativeBuffer(),
-                    destination.offset(),
-                    data.remaining(),
+                    offset,
+                    length,
                     segment
             );
+            markCopyUsed();
         }
     }
 
@@ -134,11 +189,15 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void writeToTexture(@NonNull GpuTexture destination, @NonNull ByteBuffer source, int mipLevel, int depthOrLayer, int destX, int destY, int width, int height) {
+        if (source.remaining() == 0 || width == 0 || height == 0) {
+            return;
+        }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment segment = arena.allocate(source.remaining());
             segment.asByteBuffer().put(source.duplicate());
-            WM.write_to_texture(
-                    device.getWm(),
+            WM.staging_belt_write_texture(
+                    transientMemory.getStagingBelt(),
+                    nativeCopyEncoder,
                     ((WgpuTexture) destination).texture,
                     segment,
                     source.remaining(),
@@ -149,6 +208,7 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
                     width,
                     height
             );
+            markCopyUsed();
         }
     }
 

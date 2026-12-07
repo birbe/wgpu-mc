@@ -59,6 +59,11 @@ public final class EngineTerrain {
                     minecraft.options.renderDistance().get()
             );
         }
+        // Uploads (matrices/uniforms) must land before the prepass reads them.
+        var encoder = device.getCommandEncoder();
+        if (encoder != null) {
+            encoder.flushUploads();
+        }
         dev.birb.wm.WM.prepare_occlusion(device.getWm(), scene);
     }
 

@@ -120,11 +120,11 @@ impl WmRenderer {
     }
 
     /// Rebuild the GPU translucent draw: compact every visible translucent
-    /// section, compute one camera-distance key per face and radix sort the
-    /// faces on the GPU. The result is a single vertex/index pair the graph
-    /// draws with one call. It is cached until the camera or any section
-    /// changes.
+    /// section into one vertex/index pair and draw it with a single call.
+    /// Until sorting is re-enabled this uses the compaction order directly.
     pub fn prepare_translucent(&self, scene: &mut Scene) {
+        // Geometry first: the radix sort is intentionally bypassed for now.
+        const SORT_TRANSLUCENT: bool = false;
         let camera_section = scene.camera_section_pos;
         let revision = scene.section_storage.revision();
         // The terrain shader works in a frame anchored at the camera section's
@@ -135,7 +135,8 @@ impl WmRenderer {
             camera_section.y as f32 * 16.0,
         ]);
         let eye = scene.translucent_frame_eye;
-        let eye_moved = (0..3).any(|axis| (camera[axis] - eye[axis]).abs() > 0.5);
+        let eye_moved =
+            SORT_TRANSLUCENT && (0..3).any(|axis| (camera[axis] - eye[axis]).abs() > 0.5);
         if scene.translucent_frame.is_some()
             && scene.translucent_frame_camera == camera_section
             && scene.translucent_frame_revision == revision
@@ -208,10 +209,11 @@ impl WmRenderer {
             total_vertex_words,
             total_indices,
             camera,
+            SORT_TRANSLUCENT,
         );
         if let Some(frame) = &scene.translucent_frame {
             log::info!(
-                "translucent GPU sort: {} sections, {} faces at camera {:.1?}",
+                "translucent compact: {} sections, {} faces at camera {:.1?} (sorted: {SORT_TRANSLUCENT})",
                 records.len(),
                 frame.face_count,
                 camera

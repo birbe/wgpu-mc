@@ -39,10 +39,6 @@ struct VertexResult {
     @location(5) light_coords: vec2<f32>,
     @interpolate(flat) @location(6) section: u32,
     @location(7) ao: f32,
-    @interpolate(flat) @location(8) lc1: vec2<f32>,
-    @interpolate(flat) @location(9) lc2: vec2<f32>,
-    @interpolate(flat) @location(10) lc3: vec2<f32>,
-    @interpolate(flat) @location(11) lc4: vec2<f32>,
     @interpolate(flat) @location(12) ao1: f32,
     @interpolate(flat) @location(13) ao2: f32,
     @interpolate(flat) @location(14) ao3: f32,
@@ -76,15 +72,6 @@ fn vert(
     var vert3_v3 = chunk_data[vert1_base + 10u];
     var vert4_v3 = chunk_data[vert1_base + 14u];
 
-    var v1_light = (vert1_v3 >> 16u) & 0xffu;
-    var v2_light = (vert2_v3 >> 16u) & 0xffu;
-    var v3_light = (vert3_v3 >> 16u) & 0xffu;
-    var v4_light = (vert4_v3 >> 16u) & 0xffu;
-
-    var v1_lc = 0.066666666666667 * vec2(f32(v1_light & 15u), f32((v1_light >> 4u) & 15u));
-    var v2_lc = 0.066666666666667 * vec2(f32(v2_light & 15u), f32((v2_light >> 4u) & 15u));
-    var v3_lc = 0.066666666666667 * vec2(f32(v3_light & 15u), f32((v3_light >> 4u) & 15u));
-    var v4_lc = 0.066666666666667 * vec2(f32(v4_light & 15u), f32((v4_light >> 4u) & 15u));
     var v1_ao = f32((vert1_v3 >> 24u) & 0xffu) * 0.333333;
     var v2_ao = f32((vert2_v3 >> 24u) & 0xffu) * 0.333333;
     var v3_ao = f32((vert3_v3 >> 24u) & 0xffu) * 0.333333;
@@ -100,10 +87,6 @@ fn vert(
 
     var vr: VertexResult;
     vr.int = vi & 3;
-    vr.lc1 = v1_lc;
-    vr.lc2 = v2_lc;
-    vr.lc3 = v3_lc;
-    vr.lc4 = v4_lc;
     vr.ao1 = v1_ao;
     vr.ao2 = v2_ao;
     vr.ao3 = v3_ao;
@@ -182,29 +165,42 @@ fn vert(
     return vr;
 }
 
-fn minecraft_sample_lighting(uv: vec2<f32>) -> vec3<f32> {
-    return mix(uv.x * vec3(0.32156, 0.32156, 0.5) * 0.5 + uv.y * 0.5, vec3(1.0, 1.0, 1.0), uv.y);
-}
-
 @fragment
 fn frag(
     in: VertexResult
 ) -> @location(0) vec4<f32> {
-//    var ao: f32 = (in.ao * 0.7) + 0.3;
+    // Minecraft-style corner AO. The packed AO values are 0..3 (3 = open),
+    // matching the 0.4..1.0 curve used by the opaque/cutout terrain shader.
+    var ao = mix(
+        mix(in.ao3, in.ao4, in.light_uv.x),
+        mix(in.ao2, in.ao1, in.light_uv.x),
+        in.light_uv.y,
+    );
+    ao = 0.4 + 0.6 * ao;
 
-    var lc = mix(mix(in.lc3, in.lc4, in.light_uv.x), mix(in.lc2, in.lc1, in.light_uv.x), in.light_uv.y);
-    var ao = 0.6 + 0.4 * mix(mix(in.ao3, in.ao4, in.light_uv.x), mix(in.ao2, in.ao1, in.light_uv.x), in.light_uv.y);
-
-    // Sample Minecraft's own lightmap with the interpolated block/sky coords.
-    // This carries the time-of-day sky colour, ambient light, night vision,
-    // darkness and the brightness slider.
+    // The lightmap is sampled per vertex and interpolated through
+    // `in.light_coords`, exactly like the main terrain shader. It is raw
+    // UNORM data, so it is used without an sRGB conversion.
     let lightmap = textureSample(t_lightmap, t_lightmap_sampler, in.light_coords).rgb;
 
-    let col = in.color * vec4<f32>(lightmap, 1.0) * vec4(in.shade, in.shade, in.shade, 1.0) * vec4(ao, ao, ao, 1.0) * textureSampleBias(t_texture, t_sampler, in.tex_coords, in.sprite_layer, -0.5);
+    let tex = textureSampleBias(
+        t_texture,
+        t_sampler,
+        in.tex_coords,
+        in.sprite_layer,
+        -0.5
+    );
+    if (tex.a < 0.05) {
+        discard;
+    }
 
-//    let light = textureSample(lightmap_texture, lightmap_sampler, vec2(max(in.light_coords.x, in.light_coords.y), 0.0));
+    let col = in.color
+        * vec4<f32>(lightmap, 1.0)
+        * vec4<f32>(in.shade, in.shade, in.shade, 1.0)
+        * vec4<f32>(ao, ao, ao, 1.0)
+        * tex;
 
-    if(col.a == 0.0f){
+    if (col.a == 0.0) {
         discard;
     }
     return col;

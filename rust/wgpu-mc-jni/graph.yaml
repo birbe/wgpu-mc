@@ -30,13 +30,23 @@ pipelines:
         1: "@sampler"
         2: "@texture_lightmap"
         3: "@lightmap_sampler"
-  # Debug: blit the depth prepass result to the framebuffer as a fullscreen
-  # quad until the slang mesh shaders grow a fragment stage.
-#  debug_depth:
-#    vertex_shader: hiz_blit_0
-#    geometry: "@geo_quad"
-#    output: ["@framebuffer_texture"]
-#    blending: replace
-#    bind_groups:
-#      0:
-#        0: "@texture_depth_debug"
+  # Translucent terrain still uses the non-mesh WGSL path: the GPU compaction
+  # and sort produce one sorted index buffer, drawn here with one draw call.
+  terrain_translucent:
+    vertex_shader: terrain_translucent
+    frag_shader: terrain_translucent
+    geometry: "@geo_terrain_translucent"
+    depth: "@texture_depth"
+    depth_write: false
+    output: ["@framebuffer_texture"]
+    blending: alpha_blending
+    bind_groups:
+      0:
+        0: "@mat4_model"
+        1: "@mat4_view"
+        2: "@mat4_perspective"
+        3: "@texture_block_array"
+        4: "@sampler"
+        5: "@texture_lightmap"
+        6: "@lightmap_sampler"
+      1: "@bg_translucent"

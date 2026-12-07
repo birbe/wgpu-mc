@@ -273,8 +273,10 @@ impl ResourceBacking {
         match self {
             ResourceBacking::Buffer(_, buffer_ty) => wgpu::BindGroupLayoutEntry {
                 binding,
-                //TODO
-                visibility: ShaderStages::all(),
+                // Graph buffers are used by the vertex/fragment pipelines. Do
+                // not use `all()`: in wgpu 31 that includes the ray-tracing
+                // stages, which requires a feature we do not enable.
+                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: *buffer_ty,
                     has_dynamic_offset: false,
@@ -284,7 +286,7 @@ impl ResourceBacking {
             },
             ResourceBacking::BufferArray(_buffers) => wgpu::BindGroupLayoutEntry {
                 binding,
-                visibility: ShaderStages::all(),
+                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
@@ -1084,6 +1086,9 @@ impl RenderGraph {
         // prepass. The depth prepass + Hi-Z build happen in
         // `prepare_occlusion_frame`, before the host opens this pass.
         self.render_terrain_layer(wm, pass, scene, "occlusion", None);
+        // The non-mesh translucent pipeline draws the GPU-sorted compacted
+        // index buffer as one call.
+        self.render_terrain_layer(wm, pass, scene, "terrain_translucent", Some(2));
         if scene.hiz_debug {
             let width = scene.depth_texture.width();
             let height = scene.depth_texture.height();
@@ -1430,7 +1435,7 @@ impl RenderGraph {
             let frame_number = TRANSLUCENT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if frame_number % 300 == 0 {
                 log::info!(
-                    "translucent sorted draw: {} faces, {} indices, order verified on GPU",
+                    "translucent draw: {} faces, {} indices (unsorted compaction order)",
                     frame.face_count,
                     frame.index_count
                 );

@@ -87,13 +87,20 @@ public class WgpuBuffer extends BaseGpuBuffer {
                     new GpuBufferSlice(this, offset, length),
                     data,
                     () -> {
-                        WM.write_to_buffer(
-                                device.getWm(),
-                                nativeBuffer,
-                                offset,
-                                length,
-                                MemorySegment.ofAddress(MemoryUtil.memAddress0(data))
-                        );
+                        MemorySegment source =
+                                MemorySegment.ofAddress(MemoryUtil.memAddress0(data));
+                        WgpuCommandEncoder encoder = device.getCommandEncoder();
+                        if (encoder != null) {
+                            encoder.writeBufferStaged(this, offset, source, length);
+                        } else {
+                            WM.write_to_buffer(
+                                    device.getWm(),
+                                    nativeBuffer,
+                                    offset,
+                                    length,
+                                    source
+                            );
+                        }
                         MemoryUtil.memAlignedFree(data);
                     }
             );

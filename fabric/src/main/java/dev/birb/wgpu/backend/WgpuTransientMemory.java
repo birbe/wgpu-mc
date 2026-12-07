@@ -17,12 +17,24 @@ import java.util.List;
 public class WgpuTransientMemory implements TransientMemory, Closeable {
 
     private final WgpuDevice device;
-    private final Arena arena = Arena.ofConfined();
+    private final WgpuCommandEncoder encoder;
+    private Arena arena = Arena.ofConfined();
     private final MemorySegment stagingBelt;
 
     public WgpuTransientMemory(WgpuDevice device, WgpuCommandEncoder encoder) {
         this.device = device;
+        this.encoder = encoder;
         this.stagingBelt = WM.create_staging_belt(device.getWm());
+    }
+
+    public MemorySegment getStagingBelt() {
+        return stagingBelt;
+    }
+
+    /** Release the host arena whose slices backed this frame's CPU allocations. */
+    public void endFrame() {
+        this.arena.close();
+        this.arena = Arena.ofConfined();
     }
 
     @Override
@@ -51,7 +63,7 @@ public class WgpuTransientMemory implements TransientMemory, Closeable {
         return new GpuBufferSlice.MappedView(
                 new GpuBufferSlice(buffer, 0, newSize),
                 cpuBuffer.asByteBuffer(),
-                () -> WM.write_buffer_with(device.getWm(), buffer.getNativeBuffer(), cpuBuffer, newSize)
+                () -> encoder.writeBufferStaged(buffer, 0, cpuBuffer, newSize)
         );
     }
 

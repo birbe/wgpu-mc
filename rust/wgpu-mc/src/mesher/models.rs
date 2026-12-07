@@ -8,13 +8,8 @@ use glam::{IVec3, ivec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Fluids use the same packed face format as blocks. A static 14/16-height
-/// surface is enough for the first pass; it gives water a visible top surface
-/// without needing vanilla's flow-height calculation in the mesher.
 const FLUID_HEIGHT: i32 = 14;
 
-/// Immutable, dense model data built once per resource generation. String and
-/// multipart lookups belong to registration, never to the meshing hot path.
 pub struct BlockModels {
     pub models: Box<[GpuModel]>,
     pub faces: Box<[GpuFace]>,
@@ -305,14 +300,10 @@ impl ChunkMeshInput {
         &self.tints
     }
 
-    /// Interleaved `(state, light)` words for the compact 18^3 halo. This is
-    /// the renderer's GPU upload; `sections()` remains for CPU references.
     pub fn halo_words(&self) -> &[u32] {
         bytemuck::cast_slice(&self.samples)
     }
 
-    /// Materialize the shared algorithm's 3x3x3 section view. All samples
-    /// outside the captured one-block halo are air with full sky light.
     pub fn sections(&self) -> Vec<SectionInput> {
         let mut sections = vec![SectionInput::direct(); 27];
         for y in -1i32..=16 {

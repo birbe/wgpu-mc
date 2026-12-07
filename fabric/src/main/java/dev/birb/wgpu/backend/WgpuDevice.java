@@ -40,6 +40,7 @@ public class WgpuDevice implements GpuDeviceBackend {
     private final MemorySegment wm;
     private MemorySegment scene = MemorySegment.NULL;
     private int lastViewDistance = -1;
+    private WgpuCommandEncoder commandEncoder;
 
     public WgpuDevice(GpuDebugOptions debugOptions) {
         INSTANCE = this;
@@ -85,7 +86,14 @@ public class WgpuDevice implements GpuDeviceBackend {
 
     @Override
     public @NonNull CommandEncoderBackend createCommandEncoder() {
-        return new WgpuCommandEncoder(this);
+        if (this.commandEncoder == null) {
+            this.commandEncoder = new WgpuCommandEncoder(this);
+        }
+        return this.commandEncoder;
+    }
+
+    public WgpuCommandEncoder getCommandEncoder() {
+        return this.commandEncoder;
     }
 
     @Override
