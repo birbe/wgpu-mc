@@ -20,17 +20,35 @@ pub fn load_pipeline_shader(
     }))
 }
 
-/// Load a Slang task+mesh module for a mesh pipeline.
+/// The task/mesh shader modules for a Slang mesh pipeline.
+///
+/// On Metal both entry points live in one MSL module. On Vulkan they are kept
+/// in separate SPIR-V modules: NVIDIA's Vulkan driver reads the task payload
+/// as zero when `taskMain` and `meshMain` are entry points of the same module,
+/// which silently discards every mesh workgroup. Splitting the stages makes
+/// the payload arrive intact.
+#[allow(dead_code)]
+pub enum SlangMeshModules {
+    /// One passthrough module containing both `taskMain` and `meshMain`.
+    Combined(wgpu::ShaderModule),
+    /// Separate task/mesh passthrough modules.
+    Split {
+        task: Option<wgpu::ShaderModule>,
+        mesh: wgpu::ShaderModule,
+    },
+}
+
+/// Load the Slang task/mesh modules for a mesh pipeline.
 ///
 /// `build.rs` compiles `shaders/<name>.slang` to either MSL (Metal) or SPIR-V
-/// and exports the output path through a compile-time environment variable.
+/// and exports the output path(s) through compile-time environment variables.
 /// Both forms are passed straight through to the backend; there is no WGSL
 /// fallback.
-pub fn create_slang_mesh_shader_module(
+pub fn load_slang_mesh_modules(
     device: &wgpu::Device,
     label: &str,
     mesh_shader_name: &str,
-) -> Option<wgpu::ShaderModule> {
+) -> Option<SlangMeshModules> {
     #[cfg(target_os = "macos")]
     {
         let msl_path: Option<&str> = match mesh_shader_name {
@@ -48,7 +66,7 @@ pub fn create_slang_mesh_shader_module(
 
         // SAFETY: the MSL is produced by our own build script from the slang
         // sources in shaders/ and is never user-supplied.
-        Some(unsafe {
+        Some(SlangMeshModules::Combined(unsafe {
             device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: Some(label),
                 entry_points: Cow::Owned(vec![
@@ -65,52 +83,60 @@ pub fn create_slang_mesh_shader_module(
                 msl: Some(msl.into()),
                 ..Default::default()
             })
-        })
+        }))
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let spirv_path: Option<&str> = match mesh_shader_name {
-            "depth_prepass" => Some(env!("WGPUMC_SLANG_SPV_DEPTH_PREPASS")),
-            "occlusion" => Some(env!("WGPUMC_SLANG_SPV_OCCLUSION")),
-            _ => None,
+        let (task_path, mesh_path): (Option<&str>, Option<&str>) = match mesh_shader_name {
+            "depth_prepass" => (
+                option_env!("WGPUMC_SLANG_SPV_TASK_DEPTH_PREPASS"),
+                option_env!("WGPUMC_SLANG_SPV_MESH_DEPTH_PREPASS"),
+            ),
+            "occlusion" => (
+                option_env!("WGPUMC_SLANG_SPV_TASK_OCCLUSION"),
+                option_env!("WGPUMC_SLANG_SPV_MESH_OCCLUSION"),
+            ),
+            _ => (None, None),
         };
-        let Some(bytes) = spirv_path.and_then(|path| std::fs::read(path).ok()) else {
+
+        let load = |path: Option<&str>, entry: &str, size: (u32, u32, u32)| {
+            let path = path?;
+            let bytes = std::fs::read(path).ok()?;
+            if bytes.len() % 4 != 0 {
+                log::error!("slang SPIR-V {path} has an invalid length");
+                return None;
+            }
+            let spirv: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+
+            // SAFETY: the SPIR-V is produced by our own build script from the
+            // slang sources in shaders/ and is never user-supplied.
+            Some(unsafe {
+                device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                    label: Some(label),
+                    entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                        name: entry.into(),
+                        workgroup_size: size,
+                    }]),
+                    spirv: Some(Cow::Owned(spirv)),
+                    ..Default::default()
+                })
+            })
+        };
+
+        let task = load(task_path, "taskMain", (1, 1, 1));
+        let mesh = load(mesh_path, "meshMain", (32, 1, 1));
+        let Some(mesh) = mesh else {
             log::error!(
-                "no slang SPIR-V found for mesh shader {mesh_shader_name}; \
+                "no slang SPIR-V mesh module for mesh shader {mesh_shader_name}; \
                  was slangc available when building?"
             );
             return None;
         };
-        if bytes.len() % 4 != 0 {
-            log::error!("slang SPIR-V for mesh shader {mesh_shader_name} has an invalid length");
-            return None;
-        }
-        let spirv: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-
-        // SAFETY: the SPIR-V is produced by our own build script from the
-        // slang sources in shaders/ and is never user-supplied.
-        Some(unsafe {
-            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-                label: Some(label),
-                entry_points: Cow::Owned(vec![
-                    wgpu::PassthroughShaderEntryPoint {
-                        name: "taskMain".into(),
-                        workgroup_size: (1, 1, 1),
-                    },
-                    wgpu::PassthroughShaderEntryPoint {
-                        name: "meshMain".into(),
-                        // section_common.MESH_THREADS_PER_WORKGROUP
-                        workgroup_size: (32, 1, 1),
-                    },
-                ]),
-                spirv: Some(Cow::Owned(spirv)),
-                ..Default::default()
-            })
-        })
+        Some(SlangMeshModules::Split { task, mesh })
     }
 }
 
@@ -193,7 +219,11 @@ pub fn create_mesh_pipeline(
     primitive: wgpu::PrimitiveState,
     depth_stencil: Option<wgpu::DepthStencilState>,
 ) -> Option<wgpu::RenderPipeline> {
-    let module = create_slang_mesh_shader_module(device, label, mesh_shader_name)?;
+    let modules = load_slang_mesh_modules(device, label, mesh_shader_name)?;
+    let (task_module, mesh_module) = match &modules {
+        SlangMeshModules::Combined(module) => (Some(module), module),
+        SlangMeshModules::Split { task, mesh } => (task.as_ref(), mesh),
+    };
 
     // Mesh pipelines reserve group 0 for the engine's @bg_mesh_intrinsics bind
     // group (TaskInput + Hi-Z). Fragment bind groups start at group 1.
@@ -244,8 +274,8 @@ pub fn create_mesh_pipeline(
 
     // Task+mesh: the task shader culls per section and DispatchMeshes the
     // section's quad groups. The payload-free mesh-only variant never runs.
-    let task = Some(wgpu::TaskState {
-        module: &module,
+    let task = task_module.map(|module| wgpu::TaskState {
+        module,
         entry_point: Some("taskMain"),
         compilation_options: Default::default(),
     });
@@ -255,7 +285,7 @@ pub fn create_mesh_pipeline(
         layout: Some(&layout),
         task,
         mesh: wgpu::MeshState {
-            module: &module,
+            module: mesh_module,
             entry_point: Some("meshMain"),
             compilation_options: Default::default(),
         },
@@ -429,19 +459,40 @@ pub fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
 /// cross-validate the interface; this deliberately skips full validation.
 #[cfg(not(target_os = "macos"))]
 fn wgsl_fragment_to_spirv(source: &str, entry: &str) -> Option<Vec<u32>> {
-    let module = naga::front::wgsl::parse_str(source).ok()?;
-    let info = naga::valid::Validator::new(
+    let module = match naga::front::wgsl::parse_str(source) {
+        Ok(module) => module,
+        Err(err) => {
+            log::error!("WGSL parse error: {err}");
+            return None;
+        }
+    };
+    let info = match naga::valid::Validator::new(
         naga::valid::ValidationFlags::empty(),
         naga::valid::Capabilities::all(),
     )
     .validate(&module)
-    .ok()?;
+    {
+        Ok(info) => info,
+        Err(err) => {
+            log::error!("WGSL validation error: {err:?}");
+            return None;
+        }
+    };
 
     let mut options = naga::back::spv::Options::default();
-    options.fake_missing_bindings = false;
+    // Keep the WGSL @group/@binding decorations: the mesh pipeline layout puts
+    // the fragment's group 1 at Vulkan descriptor set 1 (group 0 is the
+    // task/mesh intrinsics layout), so the numbers must not be compacted.
+    options.fake_missing_bindings = true;
     let pipeline_options = naga::back::spv::PipelineOptions {
         shader_stage: naga::ShaderStage::Fragment,
         entry_point: entry.to_string(),
     };
-    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline_options)).ok()
+    match naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline_options)) {
+        Ok(spirv) => Some(spirv),
+        Err(err) => {
+            log::error!("SPIR-V backend error: {err:?}");
+            None
+        }
+    }
 }

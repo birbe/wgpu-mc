@@ -51,23 +51,62 @@ fn compile_slang_shaders(manifest_dir: &Path, slangc: &Path) {
             .expect("shader source has no file stem")
             .to_string_lossy();
 
-        for (target, extension, env_prefix) in [
-            ("metal", "msl", "WGPUMC_SLANG_MSL"),
-            ("spirv", "spv", "WGPUMC_SLANG_SPV"),
-        ] {
-            let out_path = gen_dir.join(format!("{stem}.{extension}"));
+        // Metal: a single MSL module carrying both taskMain and meshMain.
+        {
+            let out_path = gen_dir.join(format!("{stem}.msl"));
             let output = Command::new(slangc)
                 .arg(src)
-                .args(["-target", target])
+                .args(["-target", "metal"])
                 .args(["-o", &out_path.to_string_lossy()])
                 .output()
-                .unwrap_or_else(|e| {
-                    panic!("failed to run slangc ({}): {}", slangc.display(), e)
-                });
+                .unwrap_or_else(|e| panic!("failed to run slangc ({}): {}", slangc.display(), e));
 
             if !output.status.success() {
                 failures.push(format!(
-                    "slang failed to compile {} for {target}:\n{}",
+                    "slang failed to compile {} for metal:\n{}",
+                    src.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            } else {
+                if !output.stderr.is_empty() {
+                    println!(
+                        "cargo:warning=slangc {} (metal):\n{}",
+                        src.display(),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                println!(
+                    "cargo::rustc-env=WGPUMC_SLANG_MSL_{0}={1}",
+                    stem.to_uppercase(),
+                    out_path.display()
+                );
+            }
+        }
+
+        // SPIR-V: compile the task and mesh entry points into separate
+        // modules. NVIDIA's Vulkan driver does not pass the task payload to
+        // the mesh stage when both live in one module; it arrives as zero,
+        // so every DispatchMesh silently emits nothing.
+        for (stage_attr, entry, suffix) in [
+            ("shader(\"task\")", "taskMain", "task"),
+            ("shader(\"mesh\")", "meshMain", "mesh"),
+        ] {
+            if !source.contains(stage_attr) {
+                continue;
+            }
+            let out_path = gen_dir.join(format!("{stem}.{suffix}.spv"));
+            let output = Command::new(slangc)
+                .arg(src)
+                .args(["-target", "spirv"])
+                .arg("-fvk-use-entrypoint-name")
+                .args(["-entry", entry])
+                .args(["-o", &out_path.to_string_lossy()])
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run slangc ({}): {}", slangc.display(), e));
+
+            if !output.status.success() {
+                failures.push(format!(
+                    "slang failed to compile {} ({entry}) for spirv:\n{}",
                     src.display(),
                     String::from_utf8_lossy(&output.stderr)
                 ));
@@ -76,13 +115,14 @@ fn compile_slang_shaders(manifest_dir: &Path, slangc: &Path) {
 
             if !output.stderr.is_empty() {
                 println!(
-                    "cargo:warning=slangc {} ({target}):\n{}",
+                    "cargo:warning=slangc {} ({entry}):\n{}",
                     src.display(),
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
             println!(
-                "cargo::rustc-env={env_prefix}_{0}={1}",
+                "cargo::rustc-env=WGPUMC_SLANG_SPV_{0}_{1}={2}",
+                suffix.to_uppercase(),
                 stem.to_uppercase(),
                 out_path.display()
             );
