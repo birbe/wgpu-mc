@@ -15,6 +15,7 @@ use wgpu::util::DeviceExt;
 
 use crate::Gpu;
 use crate::mesher::TranslucentCopy;
+use crate::render::texture_array::AnimationBuffers;
 
 const RADIX_BITS: u32 = 4;
 const RADIX_BINS: usize = 1 << RADIX_BITS;
@@ -36,6 +37,9 @@ pub struct TranslucentFrame {
     pub indices: wgpu::Buffer,
     pub index_count: u32,
     pub face_count: u32,
+    /// Game time for the animated water/lava frames (uniform, updated each
+    /// frame without rebuilding the draw).
+    pub animation_time: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
 }
 
@@ -247,6 +251,8 @@ impl TranslucentPipeline {
         total_indices: u32,
         camera: [f32; 3],
         sort: bool,
+        animations: &AnimationBuffers,
+        animation_time: f32,
     ) -> Option<TranslucentFrame> {
         let face_count = total_indices / 6;
         if records.is_empty() || face_count == 0 || total_indices == 0 {
@@ -537,6 +543,18 @@ impl TranslucentPipeline {
             compact_indices
         };
 
+        let animation_time_buffer = sized(
+            "translucent animation time",
+            16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let animation_time_value = [animation_time, 0.0, 0.0, 0.0];
+        gpu.queue.write_buffer(
+            &animation_time_buffer,
+            0,
+            bytemuck::cast_slice(&animation_time_value),
+        );
+
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("translucent frame"),
             layout: section_layout,
@@ -549,6 +567,18 @@ impl TranslucentPipeline {
                     binding: 1,
                     resource: section_positions.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: animations.entries.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: animations.ticks.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: animation_time_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -558,6 +588,7 @@ impl TranslucentPipeline {
             indices,
             index_count: total_indices,
             face_count,
+            animation_time: animation_time_buffer,
             bind_group,
         })
     }

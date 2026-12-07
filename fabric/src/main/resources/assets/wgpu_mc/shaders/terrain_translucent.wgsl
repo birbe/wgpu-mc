@@ -29,6 +29,28 @@ struct ChunkOffset {
 // single draw, so there is no per-section immediate any more.
 @group(1) @binding(1) var<storage> section_positions: array<u32>;
 
+struct AnimationEntry {
+    timeline_offset: u32,
+    cycle_ticks: u32,
+    flags: u32,
+    pad: u32,
+};
+
+struct AnimationTick {
+    layer1: u32,
+    layer2: u32,
+    frame_start: u32,
+    frame_duration: u32,
+};
+
+struct AnimationTime {
+    value: vec4<f32>,
+};
+
+@group(1) @binding(2) var<storage> animation_entries: array<AnimationEntry>;
+@group(1) @binding(3) var<storage> animation_ticks: array<AnimationTick>;
+@group(1) @binding(4) var<uniform> animation_time: AnimationTime;
+
 struct VertexResult {
     @builtin(position) pos: vec4<f32>,
     @location(0) tex_coords: vec2<f32>,
@@ -47,8 +69,45 @@ struct VertexResult {
     @interpolate(flat) @location(17) int: u32,
     @interpolate(flat) @location(18) sprite_layer: i32,
     @location(19) color: vec4<f32>,
-    @interpolate(flat) @location(20) shade: f32
+    @interpolate(flat) @location(20) shade: f32,
+    @interpolate(flat) @location(21) sprite_layer2: i32,
+    @interpolate(flat) @location(22) sprite_blend: f32,
 };
+
+struct ResolvedAnimation {
+    layer1: u32,
+    layer2: u32,
+    blend: f32,
+};
+
+fn resolve_animation(base_layer: u32) -> ResolvedAnimation {
+    var result = ResolvedAnimation(base_layer, base_layer, 0.0);
+    let entry = animation_entries[base_layer];
+    if (entry.cycle_ticks == 0u) {
+        return result;
+    }
+
+    let cycle = f32(entry.cycle_ticks);
+    var time = animation_time.value.x;
+    time = time - floor(time / cycle) * cycle;
+    if (time < 0.0) {
+        time = time + cycle;
+    }
+    let tick_index = u32(floor(time));
+    let tick = animation_ticks[entry.timeline_offset + tick_index];
+    result.layer1 = tick.layer1;
+    result.layer2 = tick.layer2;
+    if ((entry.flags & 1u) != 0u && tick.frame_duration != 0u) {
+        result.blend = clamp(
+            (time - f32(tick.frame_start)) / f32(tick.frame_duration),
+            0.0,
+            1.0,
+        );
+    } else {
+        result.layer2 = result.layer1;
+    }
+    return result;
+}
 
 
 @vertex
@@ -123,6 +182,7 @@ fn vert(
     vr.color = vec4(f32(r) * 0.003921568627451, f32(g) * 0.003921568627451, f32(b) * 0.003921568627451, 1.0);
 
     var sprite_layer_u: u32 = v3 & 0xffffu;
+    var animation = resolve_animation(sprite_layer_u);
     var light_byte = (v3 >> 16u) & 0xffu;
     var ao: f32 = f32((v3 >> 24u) & 0xffu) * 0.33333;
 
@@ -151,7 +211,9 @@ fn vert(
     vr.pos = mat4_persp * mat4_view * mat4_model * vec4(world_pos, 1.0);
     vr.tex_coords = vec2<f32>(u, v);
     vr.tex_coords2 = vec2(0.0, 0.0);
-    vr.sprite_layer = i32(sprite_layer_u);
+    vr.sprite_layer = i32(animation.layer1);
+    vr.sprite_layer2 = i32(animation.layer2);
+    vr.sprite_blend = animation.blend;
     vr.world_pos = world_pos;
     vr.ao = ao;
 
@@ -183,13 +245,21 @@ fn frag(
     // UNORM data, so it is used without an sRGB conversion.
     let lightmap = textureSample(t_lightmap, t_lightmap_sampler, in.light_coords).rgb;
 
-    let tex = textureSampleBias(
+    let tex1 = textureSampleBias(
         t_texture,
         t_sampler,
         in.tex_coords,
         in.sprite_layer,
         -0.5
     );
+    let tex2 = textureSampleBias(
+        t_texture,
+        t_sampler,
+        in.tex_coords,
+        in.sprite_layer2,
+        -0.5
+    );
+    let tex = mix(tex1, tex2, in.sprite_blend);
     if (tex.a < 0.05) {
         discard;
     }

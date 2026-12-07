@@ -135,6 +135,14 @@ impl WmRenderer {
             64.0,
             camera_section.y as f32 * 16.0,
         ]);
+        if let Some(frame) = &scene.translucent_frame {
+            let animation_time = [scene.animation_time, 0.0, 0.0, 0.0];
+            self.gpu.queue.write_buffer(
+                &frame.animation_time,
+                0,
+                bytemuck::cast_slice(&animation_time),
+            );
+        }
         let eye = scene.translucent_frame_eye;
         let eye_moved =
             SORT_TRANSLUCENT && (0..3).any(|axis| (camera[axis] - eye[axis]).abs() > 0.5);
@@ -202,6 +210,16 @@ impl WmRenderer {
             crate::render::translucency::TranslucentPipeline::new(&self.gpu)
         });
         let section_layout = self.bind_group_layouts.get("ssbo_translucent").unwrap();
+        let animations = self
+            .mc
+            .texture_manager
+            .textures
+            .get()
+            .and_then(|textures| textures.get(crate::render::pipeline::BLOCK_TEXTURES))
+            .and_then(|textures| textures.animation_buffers())
+            .unwrap_or_else(|| {
+                crate::render::texture_array::AnimationBuffers::empty(&self.gpu.device)
+            });
         scene.translucent_frame = pipeline.build(
             &self.gpu,
             &scene.chunk_buffer.buffer,
@@ -211,6 +229,8 @@ impl WmRenderer {
             total_indices,
             camera,
             SORT_TRANSLUCENT,
+            &animations,
+            scene.animation_time,
         );
         if let Some(frame) = &scene.translucent_frame {
             log::info!(
