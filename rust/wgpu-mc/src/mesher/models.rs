@@ -88,7 +88,7 @@ impl BlockModels {
                                     face.render_layer as u32,
                                     [0; 4],
                                     [3; 4],
-                                    !mesh.any.is_empty(),
+                                    !face.ambient_occlusion,
                                 )
                                 .expect("invalid GPU face"),
                             );

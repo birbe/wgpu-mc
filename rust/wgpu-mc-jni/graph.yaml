@@ -28,6 +28,8 @@ pipelines:
       1:
         0: "@texture_block_array"
         1: "@sampler"
+        2: "@texture_lightmap"
+        3: "@lightmap_sampler"
   # Debug: blit the depth prepass result to the framebuffer as a fullscreen
   # quad until the slang mesh shaders grow a fragment stage.
 #  debug_depth:

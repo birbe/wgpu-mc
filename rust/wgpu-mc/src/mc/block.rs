@@ -71,6 +71,8 @@ pub struct BlockModelFace {
     pub tint_index: i32,
     pub sprite_layer: u32,
     pub render_layer: RenderLayer,
+    /// Effective `ambientocclusion` of the model this face came from.
+    pub ambient_occlusion: bool,
 }
 
 fn recurse_model_parents(
@@ -248,6 +250,7 @@ impl ModelMesh {
                     .map_err(MeshBakeError::JsonError)?,
                     resource_provider,
                 );
+                let ambient_occlusion = model.ambient_occlusion.unwrap_or(true);
                 if let Some(textures) = model.textures {
                     //Make sure the textures in the model are fully resolved with no references
                     if let Some(reference) = textures
@@ -404,6 +407,7 @@ impl ModelMesh {
                                     tint_index: face.tint_index,
                                     sprite_layer: face.layer as u32,
                                     render_layer: face.render_layer,
+                                    ambient_occlusion,
                                 }));
                             };
 

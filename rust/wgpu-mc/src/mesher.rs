@@ -143,6 +143,18 @@ pub const NORMAL_CODES: [u32; DIR_COUNT] = [
     5, // South (+Z)
 ];
 
+/// Inverse of [`NORMAL_CODES`] for faces that are not bucketed by direction
+/// (partial cubes such as snow layers and slabs). Index 0 means no normal.
+pub const NORMAL_VECTORS: [[i32; 3]; 7] = [
+    [0, 1, 0],  // 0: none
+    [-1, 0, 0], // 1 West
+    [1, 0, 0],  // 2 East
+    [0, 1, 0],  // 3 Up
+    [0, -1, 0], // 4 Down
+    [0, 0, 1],  // 5 South
+    [0, 0, -1], // 6 North
+];
+
 /// CPU `Vertex` equivalent. Only used on the host; see the module docs.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -1128,15 +1140,20 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
             return;
         };
 
-        let dir_vec = if dir < DIR_COUNT as u32 {
-            DIR_VECTORS[dir as usize]
-        } else {
-            [0, 1, 0]
-        };
         let normal_code = if dir < DIR_COUNT as u32 {
             NORMAL_CODES[dir as usize]
         } else {
             face.normal_code()
+        };
+        let dir_vec = if dir < DIR_COUNT as u32 {
+            DIR_VECTORS[dir as usize]
+        } else {
+            let code = normal_code as usize;
+            if code < NORMAL_VECTORS.len() {
+                NORMAL_VECTORS[code]
+            } else {
+                [0, 1, 0]
+            }
         };
         let color = if face.tint_index() != NO_TINT {
             tints.color(block, face.tint_index() as usize, neighborhood.tint_color())
@@ -1153,10 +1170,11 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
             let lp = positions[v];
             let uv = uvs[v];
 
-            let (light, ao) = if dir < DIR_COUNT as u32 && !skip_ao {
+            let (light, ao) = if normal_code != 0 && !skip_ao {
                 light_and_ao(neighborhood, table, pos, lp, dir_vec)
             } else {
-                // Cross/cutout planes use flat light at the block and full AO.
+                // Non-directional (e.g. diagonal) faces use flat light at the
+                // block and full AO, matching the models that disable AO.
                 (neighborhood.light(pos) & 0xff, 3)
             };
 
@@ -1179,9 +1197,25 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
     }
 }
 
-/// CPU-style AO/light for a full-cube face. Mirrors the `model_mesh.any.is_empty()`
-/// branch of `bake_layers`: three diagonal occlusion samples plus the four
-/// light samples at p1/p2/p3 and pos+dir.
+/// One corner cell of vanilla's `LightCoordsUtil.smoothBlend`. The face cell
+/// (`face`) supplies its light when the corner cell is fully dark, or its sky
+/// level when the corner cell has no sky light of its own.
+#[inline]
+fn smooth_light_cell(cell: u32, face: u32) -> u32 {
+    if cell == 0 {
+        face
+    } else if (cell >> 4) & 0xf == 0 {
+        (cell & 0xf) | (face & 0xf0)
+    } else {
+        cell
+    }
+}
+
+/// CPU-style AO/light for a block face. Mirrors vanilla's
+/// `BlockModelLighter` / `LightCoordsUtil.smoothBlend`: three diagonal
+/// occlusion samples plus four light samples around the vertex, with the
+/// face-side correction for dark corners. Partial faces (snow layers, slabs)
+/// use their real normal so they get AO too.
 #[inline]
 fn light_and_ao<N: NeighborhoodView, T: ModelSource>(
     neighborhood: &N,
@@ -1190,11 +1224,28 @@ fn light_and_ao<N: NeighborhoodView, T: ModelSource>(
     lp: [i32; 3],
     dir_vec: [i32; 3],
 ) -> (u32, u32) {
-    let bias = [
-        if lp[0] == 0 { -1 } else { 1 },
-        if lp[1] == 0 { -1 } else { 1 },
-        if lp[2] == 0 { -1 } else { 1 },
-    ];
+    // The normal axis always samples on the face's outward side. For partial
+    // faces the vertex can sit inside the block (e.g. a snow layer top at
+    // 2/16), where the plain `lp == 0` test would pick the wrong side.
+    let normal_axis = if dir_vec[0] != 0 {
+        0
+    } else if dir_vec[1] != 0 {
+        1
+    } else {
+        2
+    };
+    let mut bias = [0i32; 3];
+    let mut i = 0;
+    while i < 3 {
+        bias[i] = if i == normal_axis {
+            dir_vec[i]
+        } else if lp[i] == 0 {
+            -1
+        } else {
+            1
+        };
+        i += 1;
+    }
     let axis = [
         dir_vec[0] - bias[0],
         dir_vec[1] - bias[1],
@@ -1244,14 +1295,27 @@ fn light_and_ao<N: NeighborhoodView, T: ModelSource>(
     let b2 = occludes(neighborhood.occlusion_state(p2));
     let b3 = occludes(neighborhood.occlusion_state(p3));
 
-    let l1 = neighborhood.light(p1);
-    let l2 = neighborhood.light(p2);
-    let l3 = neighborhood.light(p3);
+    let mut l1 = neighborhood.light(p1);
+    let mut l2 = neighborhood.light(p2);
+    let mut l3 = neighborhood.light(p3);
     let l4 = neighborhood.light(p4);
 
-    let sky = ((l1 >> 4) + (l2 >> 4) + (l3 >> 4) + (l4 >> 4)) / 4;
-    let block = ((l1 & 15) + (l2 & 15) + (l3 & 15) + (l4 & 15)) / 4;
-    let light = (sky << 4) | (block & 15);
+    // Vanilla's `LightCoordsUtil.smoothBlend`: when the cell in front of the
+    // face is lit, a fully dark corner cell must not drag the corner down, and
+    // a corner cell with no sky light inherits the face cell's sky light. This
+    // is what keeps smooth lighting soft at block edges; plain averaging makes
+    // the shadows visibly harder/blockier.
+    let face_sky = (l4 >> 4) & 0xf;
+    let face_block = l4 & 0xf;
+    if face_sky > 2 || face_block > 2 {
+        l1 = smooth_light_cell(l1, l4);
+        l2 = smooth_light_cell(l2, l4);
+        l3 = smooth_light_cell(l3, l4);
+    }
+
+    let sky = (((l1 >> 4) & 0xf) + ((l2 >> 4) & 0xf) + ((l3 >> 4) & 0xf) + face_sky) / 4;
+    let block = ((l1 & 0xf) + (l2 & 0xf) + (l3 & 0xf) + face_block) / 4;
+    let light = ((sky & 0xf) << 4) | (block & 0xf);
     let ao = 3 - (b1 + b2 + b3);
     (light & 0xff, ao)
 }

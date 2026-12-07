@@ -97,14 +97,23 @@ pub unsafe extern "C" fn configure_surface(
             .unwrap_or(wgpu::CompositeAlphaMode::Auto)
     };
 
+    let format = preferred_surface_format(&caps);
+    let chosen_present_mode = preferred_present_mode(&caps, requested_present_mode);
+    if std::env::var_os("WGPU_MC_PROFILE").is_some() {
+        eprintln!(
+            "[wgpu-mc] surface format={format:?} present_modes={:?} requested={requested_present_mode:?} using={chosen_present_mode:?}",
+            caps.present_modes
+        );
+    }
+
     surface.configure(
         &wm.gpu.device,
         &wgpu::SurfaceConfiguration {
             usage,
-            format: preferred_surface_format(&caps),
+            format,
             width,
             height,
-            present_mode: preferred_present_mode(&caps, requested_present_mode),
+            present_mode: chosen_present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],

@@ -31,7 +31,7 @@ fn frag(in: VertexOut) -> @location(0) vec4<f32> {
     let block_light = (in.light % 16.0) / 15.0;
     let sky_light = floor(in.light / 16.0) / 15.0;
     let light = max(block_light, sky_light) * 0.7 + 0.3;
-    let ao = 0.6 + 0.4 * (in.ao / 3.0);
+    let ao = 0.4 + 0.6 * (in.ao / 3.0);
 
     // The mesher byte-swaps the tint so the low byte is red.
     let tint = vec3<f32>(

@@ -30,8 +30,11 @@ void taskMain(
     bool frustumPass = frustumVisible(params.viewProjection, mn, mx);
     bool wasVisible = (previousVisibility[slot / 32] & (1u << (slot & 31))) != 0;
 
-    if(section.valid == 1 && frustumPass && wasVisible && section.solidQuadCount + section.cutoutQuadCount > 0) {
-        DispatchMesh((section.solidQuadCount + section.cutoutQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
+    // Solid geometry only: cutout quads are not alpha-tested in this pass, so
+    // they must not contribute occluder depth to the Hi-Z chain. The colour
+    // pass still renders them normally.
+    if(section.valid == 1 && frustumPass && wasVisible && section.solidQuadCount > 0) {
+        DispatchMesh((section.solidQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
     }
 }
 
@@ -50,7 +53,7 @@ void meshMain(
     OutputIndices<uint3, MESH_THREADS_PER_WORKGROUP * 6> indices)
 {
     uint groupQuadBase = QUADS_PER_MESH_WORKGROUP * svGroupID.x;
-    uint totalQuads = taskPayload.info.solidQuadCount + taskPayload.info.cutoutQuadCount;
+    uint totalQuads = taskPayload.info.solidQuadCount;
     // Quads this mesh threadgroup emits. Every thread of the workgroup must
     // call SetMeshOutputCounts with the SAME counts (Metal defaults to zero
     // primitives otherwise), so early returns are guards, not exits.
@@ -63,13 +66,10 @@ void meshMain(
         return;
     }
     uint localQuadIndex = groupQuadBase + tid;
-    bool solid = localQuadIndex < taskPayload.info.solidQuadCount;
-    // Offsets are WORD units (the belt allocator does not align ranges to
-    // quad boundaries); each quad is 4 vertices x 4 words.
-    uint wordBase = (solid
-        ? taskPayload.info.solidOffset + localQuadIndex * 16
-        : taskPayload.info.cutoutOffset
-            + (localQuadIndex - taskPayload.info.solidQuadCount) * 16);
+
+    // Solid quads start at the section's solid offset. Cutout quads are
+    // deliberately not included in the depth prepass.
+    uint wordBase = taskPayload.info.solidOffset + localQuadIndex * 16;
 
     // Positions are section-local in 1/16-block units (pack_vertex_words);
     // only word 0 is needed for the depth prepass.

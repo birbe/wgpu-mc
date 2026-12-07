@@ -69,6 +69,26 @@ fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
             ..Default::default()
         },
     );
+    resources.insert(
+        naga::ResourceBinding {
+            group: 1,
+            binding: 2,
+        },
+        naga::back::msl::BindTarget {
+            texture: Some(1),
+            ..Default::default()
+        },
+    );
+    resources.insert(
+        naga::ResourceBinding {
+            group: 1,
+            binding: 3,
+        },
+        naga::back::msl::BindTarget {
+            sampler: Some(naga::back::msl::BindSamplerTarget::Resource(1)),
+            ..Default::default()
+        },
+    );
     let mut per_entry = naga::back::msl::EntryPointResourceMap::default();
     per_entry.insert(
         entry.to_string(),
@@ -95,7 +115,10 @@ fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
             .replace("user(loc1)", "user(TEXCOORD_1)")
             .replace("user(loc2)", "user(TEXCOORD_2)")
             .replace("user(loc3)", "user(TEXCOORD_3)")
-            .replace("user(loc4)", "user(TEXCOORD_4)"),
+            .replace("user(loc4)", "user(TEXCOORD_4)")
+            .replace("user(loc5)", "user(TEXCOORD_5)")
+            .replace("user(loc6)", "user(TEXCOORD_6)")
+            .replace("user(loc7)", "user(TEXCOORD_7)"),
     )
 }
 

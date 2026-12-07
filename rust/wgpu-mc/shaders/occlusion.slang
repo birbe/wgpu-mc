@@ -11,12 +11,23 @@ struct VertexOut {
     float ao : TEXCOORD2;           // 0..255 ambient occlusion, from word 2
     nointerpolation uint spriteLayer : TEXCOORD3; // texture array layer, from word 2
     nointerpolation uint tint : TEXCOORD4;        // 0x00RRGGBB byte-swapped, from word 3
+    float2 light_coords : TEXCOORD5; // block/sky lightmap coordinates, from word 2
+    // Four corner AO values (2 bits each) and the face normal code (3 bits),
+    // used by the Minecraft-style fragment shader.
+    nointerpolation uint packedAO : TEXCOORD6;
+    // Per-vertex quad UV for interpolating the four corner AO values.
+    float2 lightUV : TEXCOORD7;
 
     /// Unpack one packed vertex (the 4 words emitted by pack_vertex_words).
     /// `origin` is the section's minimum corner in blocks; the vertex words
     /// hold section-local positions in 1/16-block units with flag bits for the
     /// 256 (= section edge) case.
-    static VertexOut unpack(uint4 w, float3 origin, float4x4 viewProjection)
+    static VertexOut unpack(
+        uint4 w,
+        float3 origin,
+        float4x4 viewProjection,
+        uint packedAO,
+        float2 lightUV)
     {
         uint flags = (w[0] >> 24) & 7;
         float3 local = (
@@ -30,6 +41,10 @@ struct VertexOut {
         out.spriteLayer = w[2] & 0xffff;
         out.light = float((w[2] >> 16) & 0xff);
         out.ao = float((w[2] >> 24) & 0xff);
+        uint lightByte = (w[2] >> 16) & 0xff;
+        out.light_coords = (float2(float(lightByte & 15), float((lightByte >> 4) & 15)) + 0.5) * 0.0625;
+        out.packedAO = packedAO;
+        out.lightUV = lightUV;
         out.tint = w[3];
         return out;
     }
@@ -123,7 +138,11 @@ bool hizTest(
     float d11 = hizChain.Load(int4(hi.x, hi.y, mip, 0));
     float hizMin = min(min(d00, d10), min(d01, d11));
 
-    return closestDepth >= hizMin;
+    // Self-occlusion at normal incidence (especially looking straight down at
+    // flat top faces) sits exactly on the depth-precision boundary. A tiny
+    // bias keeps a surface from being culled by its own prepass depth when the
+    // rasterized depth and the vertex-interpolated depth differ by an ulp.
+    return closestDepth + 1.0e-5 >= hizMin;
 }
 
 //Generate draw pass, we can do the fragment shader here and also we construct the section visibility
@@ -327,10 +346,25 @@ void meshMain(
         // Slot among the quads that passed, so vertices/indices are compacted.
         float3 origin = float3(info.pos) - params.cameraSection;
         uint base = quadSlot * 4;
+
+        uint a0 = (vertexWords[0][2] >> 24) & 3;
+        uint a1 = (vertexWords[1][2] >> 24) & 3;
+        uint a2 = (vertexWords[2][2] >> 24) & 3;
+        uint a3 = (vertexWords[3][2] >> 24) & 3;
+        // Bits 0..7: four 2-bit AO corners. Bits 8..10: face normal code for
+        // vanilla's directional shade (1/2 = X, 3/4 = Y, 5/6 = Z).
+        uint normalCode = (vertexWords[0][0] >> 27) & 7;
+        uint packedAO = a0 | (a1 << 2) | (a2 << 4) | (a3 << 6) | (normalCode << 8);
+
         [unroll]
         for (int v = 0; v < 4; v++)
         {
-            vertices[base + v] = VertexOut::unpack(vertexWords[v], origin, params.viewProjection);
+            float2 lightUV = (v == 0) ? float2(1, 1)
+                           : (v == 1) ? float2(0, 1)
+                           : (v == 2) ? float2(0, 0)
+                                      : float2(1, 0);
+            vertices[base + v] = VertexOut::unpack(
+                vertexWords[v], origin, params.viewProjection, packedAO, lightUV);
         }
 
         // Same winding as the mesher: [1, 3, 0, 2, 3, 1].

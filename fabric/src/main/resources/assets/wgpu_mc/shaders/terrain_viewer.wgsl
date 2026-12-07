@@ -1,37 +1,76 @@
-// Fragment shader for the Slang mesh path. The mesh stage (occlusion.slang)
-// emits these five varyings; the fragment stage only samples the block sprite
-// array and applies the packed light/AO/tint.
+// Fragment shader for the Slang mesh path, modelled on Minecraft's terrain
+// shader: per-corner AO, directional face shade, the live 16x16 lightmap,
+// sprite tint and the block texture array.
 //
 // Bind group 0 is reserved for the engine's @bg_mesh_intrinsics (task/mesh
 // inputs and Hi-Z chain). Fragment bind groups are declared by the pipeline in
-// graph_viewer.yaml, starting at group 1.
+// graph.yaml, starting at group 1.
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,                         // sprite pixels
-    @location(1) light: f32,                            // 0..255 packed light
-    @location(2) ao: f32,                               // 0..3
     @interpolate(flat) @location(3) sprite_layer: u32,
     @interpolate(flat) @location(4) tint: u32,
+    @location(5) light_coords: vec2<f32>,               // Minecraft lightmap UV
+    // Bits 0..7: four 2-bit AO corners. Bits 8..10: face normal code.
+    @interpolate(flat) @location(6) packed_ao: u32,
+    @location(7) light_uv: vec2<f32>,                   // quad corner UV
 };
 
 @group(1) @binding(0) var t_texture: texture_2d_array<f32>;
 @group(1) @binding(1) var t_sampler: sampler;
+@group(1) @binding(2) var t_lightmap: texture_2d<f32>;
+@group(1) @binding(3) var t_lightmap_sampler: sampler;
+
+fn ao_corner(value: u32) -> f32 {
+    // Vanilla averages four corner cells whose shade brightness is 0.2 for a
+    // full solid block and 1.0 for open air:
+    //     brightness = (4 - 0.8 * occluders) / 4 = 1.0 - 0.2 * occluders
+    // `value` is 3 - occluders, hence 0.4 + 0.6 * (value / 3).
+    return 0.4 + 0.6 * (f32(value) / 3.0);
+}
+
+fn face_shade(normal_code: u32) -> f32 {
+    // Match vanilla's directional shading.
+    if (normal_code == 4u) {
+        return 0.5;
+    }
+    if (normal_code == 1u || normal_code == 2u) {
+        return 0.6;
+    }
+    if (normal_code == 5u || normal_code == 6u) {
+        return 0.8;
+    }
+    return 1.0;
+}
 
 @fragment
 fn frag(in: VertexOut) -> @location(0) vec4<f32> {
     // The block array stores one edge-extended sprite per 64px layer.
     let uv = in.uv * (1.0 / 64.0);
     let tex = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer), -0.5);
-    if (tex.a == 0.0) {
+    if (tex.a < 0.05) {
         discard;
     }
 
-    // pack_vertex_words: low nibble = block light, high nibble = sky light.
-    let block_light = (in.light % 16.0) / 15.0;
-    let sky_light = floor(in.light / 16.0) / 15.0;
-    let light = max(block_light, sky_light) * 0.7 + 0.3;
-    let ao = 0.6 + 0.4 * (in.ao / 3.0);
+    // Minecraft-style corner AO, interpolated across the quad.
+    let ao0 = ao_corner(in.packed_ao & 3u);
+    let ao1 = ao_corner((in.packed_ao >> 2u) & 3u);
+    let ao2 = ao_corner((in.packed_ao >> 4u) & 3u);
+    let ao3 = ao_corner((in.packed_ao >> 6u) & 3u);
+    let ao = mix(
+        mix(ao2, ao3, in.light_uv.x),
+        mix(ao1, ao0, in.light_uv.x),
+        in.light_uv.y,
+    );
+
+    let shade = face_shade((in.packed_ao >> 8u) & 7u);
+
+    // Minecraft's lightmap and main render target are both RGBA8_UNORM, and
+    // vanilla's terrain/particle shaders multiply texture * colour * lightmap
+    // without any sRGB conversion. Keep the whole terrain path in that same
+    // display space; encoding here would lift shadows by several times.
+    let lightmap = textureSample(t_lightmap, t_lightmap_sampler, in.light_coords).rgb;
 
     // The mesher byte-swaps the tint so the low byte is red.
     let tint = vec3<f32>(
@@ -40,5 +79,14 @@ fn frag(in: VertexOut) -> @location(0) vec4<f32> {
         f32((in.tint >> 16u) & 0xffu),
     ) / 255.0;
 
-    return vec4<f32>(tex.rgb * tint * light * ao, tex.a);
+    let col = vec4<f32>(tint, 1.0)
+        * vec4<f32>(lightmap, 1.0)
+        * vec4<f32>(shade, shade, shade, 1.0)
+        * vec4<f32>(ao, ao, ao, 1.0)
+        * tex;
+
+    if (col.a == 0.0) {
+        discard;
+    }
+    return col;
 }
