@@ -79,7 +79,8 @@ public class SectionCompilerMixin {
                     BlockState state = region.getBlockState(pos);
                     int globalId = net.minecraft.world.level.block.Block.getId(state);
                     FluidState fluid = region.getFluidState(pos);
-                    int fluidKind = wgpu$fluidKind(fluid);
+                    int fluidPacked = wgpu$fluidKind(fluid);
+                    int fluidKind = fluidPacked & 0xF;
                     boolean inside = x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16;
                     int fluidTint = 0xFFFFFF;
                     if (fluidKind == 1 && inside) {
@@ -88,7 +89,7 @@ public class SectionCompilerMixin {
                     int skyLevel = sky.getLightValue(pos);
                     int blockLevel = block.getLightValue(pos);
                     payload.putInt(globalId);
-                    payload.put((byte) fluidKind);
+                    payload.put((byte) fluidPacked);
                     payload.put((byte) ((skyLevel << 4) | blockLevel));
                     payload.putShort((short) 0);
                     payload.putInt(fluidTint);
@@ -161,18 +162,21 @@ public class SectionCompilerMixin {
         cir.cancel();
     }
 
-    /** Small fluid-kind code shared with the Rust halo parser. */
+    /** Fluid kind in the low nibble and amount (0..9) in the high nibble. */
     private static int wgpu$fluidKind(FluidState fluid) {
         if (fluid.isEmpty()) {
             return 0;
         }
         Fluid type = fluid.getType();
+        int kind;
         if (type == Fluids.WATER || type == Fluids.FLOWING_WATER) {
-            return 1;
+            kind = 1;
+        } else if (type == Fluids.LAVA || type == Fluids.FLOWING_LAVA) {
+            kind = 2;
+        } else {
+            return 0;
         }
-        if (type == Fluids.LAVA || type == Fluids.FLOWING_LAVA) {
-            return 2;
-        }
-        return 0;
+        int amount = Math.min(15, fluid.getAmount());
+        return kind | (amount << 4);
     }
 }

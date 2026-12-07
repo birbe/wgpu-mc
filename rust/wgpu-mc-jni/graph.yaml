@@ -1,5 +1,6 @@
 version: "0.0.1"
 support: wgsl
+resources:
 pipelines:
   # Terrain is drawn through the slang task/mesh shader pipeline: the task
   # shader culls the section table against last frame's visibility + Hi-Z and
@@ -15,7 +16,7 @@ pipelines:
   # shader, quad-level in the mesh shader) and the survivors are recorded into
   # the current visibility buffer for next frame's prepass. Group 0 is reserved
   # for the engine's @bg_mesh_intrinsics; fragment bind groups start at 1.
-  terrain_occlusion:
+  occlusion:
     mesh_shader: occlusion
     frag_shader: terrain_viewer
     geometry: "@geo_terrain_solid"

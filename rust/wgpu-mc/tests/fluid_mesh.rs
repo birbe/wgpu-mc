@@ -129,11 +129,12 @@ fn lower_east_neighbor_slopes_the_surface() {
     let mut cells = HashMap::new();
     for z in 4..=6 {
         for x in 4..=6 {
-            cells.insert([x, 5, z], pack_fluid_word(1, 1, 8));
+            cells.insert([x, 5, z], pack_fluid_word(1, 1, 4));
         }
     }
-    // A flowing east neighbour with amount 4 (height 7/16).
-    cells.insert([6, 5, 5], pack_fluid_word(1, 1, 4));
+    // The cell is a mid-flow height (7/16); its east neighbour is nearly dry
+    // (2/16). The east corners should follow the lower neighbour.
+    cells.insert([6, 5, 5], pack_fluid_word(1, 1, 1));
     let neighborhood = TestNeighborhood { cells };
     let mut sink = TestSink::default();
     mesh_fluid(
@@ -145,9 +146,32 @@ fn lower_east_neighbor_slopes_the_surface() {
         2,
     );
     let heights = top_heights(&sink, 5);
-    println!("slope heights: {heights:?}");
-    assert_eq!(heights[0], 14, "north-west corner stays level");
-    assert_eq!(heights[1], 14, "south-west corner stays level");
+    assert_eq!(heights[0], 7, "north-west corner stays at the flowing level");
+    assert_eq!(heights[1], 7, "south-west corner stays at the flowing level");
     assert!(heights[2] < heights[0], "south-east corner slopes down");
     assert!(heights[3] < heights[0], "north-east corner slopes down");
+}
+
+#[test]
+fn fluid_with_matching_fluid_above_is_full_height() {
+    let mut cells = HashMap::new();
+    cells.insert([5, 5, 5], pack_fluid_word(1, 1, 4));
+    cells.insert([5, 6, 5], pack_fluid_word(1, 1, 8));
+    let neighborhood = TestNeighborhood { cells };
+    let mut sink = TestSink::default();
+    mesh_fluid(
+        &neighborhood,
+        &table(),
+        block_index(5, 5, 5),
+        &mut sink,
+        &FlatTint,
+        2,
+    );
+    let full_y = (5 * 16 + 16) & 0xff;
+    assert!(
+        sink.vertices
+            .iter()
+            .any(|words| ((words[0] >> 8) & 0xff) as i32 == full_y),
+        "side faces should reach the top of the block"
+    );
 }

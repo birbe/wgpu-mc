@@ -1413,35 +1413,44 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
         fluid_height(fluid_amount(word))
     };
 
-    let north = fluid_cell_height(neighborhood, table, [pos[0], pos[1], pos[2] - 1], kind);
-    let south = fluid_cell_height(neighborhood, table, [pos[0], pos[1], pos[2] + 1], kind);
-    let east = fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2]], kind);
-    let west = fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2]], kind);
+    // Vanilla `FluidRenderer`: a cell with the same fluid above is part of a
+    // full column and must render as a full 16/16 block; the surface corners
+    // are only averaged otherwise.
+    let (nw, sw, se, ne) = if own >= 16 {
+        (16, 16, 16, 16)
+    } else {
+        let north = fluid_cell_height(neighborhood, table, [pos[0], pos[1], pos[2] - 1], kind);
+        let south = fluid_cell_height(neighborhood, table, [pos[0], pos[1], pos[2] + 1], kind);
+        let east = fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2]], kind);
+        let west = fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2]], kind);
 
-    let nw = average_fluid_corner(
-        own,
-        north,
-        west,
-        fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2] - 1], kind),
-    );
-    let sw = average_fluid_corner(
-        own,
-        south,
-        west,
-        fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2] + 1], kind),
-    );
-    let se = average_fluid_corner(
-        own,
-        south,
-        east,
-        fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2] + 1], kind),
-    );
-    let ne = average_fluid_corner(
-        own,
-        north,
-        east,
-        fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2] - 1], kind),
-    );
+        (
+            average_fluid_corner(
+                own,
+                north,
+                west,
+                fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2] - 1], kind),
+            ),
+            average_fluid_corner(
+                own,
+                south,
+                west,
+                fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2] + 1], kind),
+            ),
+            average_fluid_corner(
+                own,
+                south,
+                east,
+                fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2] + 1], kind),
+            ),
+            average_fluid_corner(
+                own,
+                north,
+                east,
+                fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2] - 1], kind),
+            ),
+        )
+    };
 
     if fluid_neighbor_open(neighborhood, table, pos, [0, 1, 0], kind) {
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {

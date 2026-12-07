@@ -58,7 +58,7 @@ pub fn environment(time_of_day: f32, dimension: Dimension) -> Environment {
             sky_brightness: 0.0,
             sky_color: [0.0; 3],
             block_color: [1.0, 0.72, 0.48],
-            ambient: [0.13, 0.035, 0.02],
+            ambient: [0.17, 0.05, 0.028],
         },
         // The end has sky light but a cold, pale ambient colour and no day
         // cycle.

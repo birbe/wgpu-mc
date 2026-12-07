@@ -13,7 +13,7 @@ mod world;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytemuck::cast_slice;
 use glam::{IVec2, IVec3, Mat4, Vec3, ivec3};
@@ -21,7 +21,6 @@ use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::CursorGrabMode;
 use winit::window::{Window, WindowId};
 
@@ -159,7 +158,17 @@ fn tint_kind(name: &str) -> TintKind {
 impl BlockStateProvider for SectionProvider<'_> {
     fn get_state(&self, local: IVec3) -> ChunkBlockState {
         match self.key(local) {
-            Some(block) => ChunkBlockState::State(BlockstateKey { block, augment: 0 }),
+            Some(block) => {
+                // End rods are the only generated blocks with a directional
+                // variant; the engine otherwise addresses variant 0 (sorted
+                // alphabetically, which is the down-facing rod). Use the
+                // upright model for the placeholder End scene.
+                let augment = match self.block_name(self.section * 16 + local) {
+                    "minecraft:end_rod" => 4,
+                    _ => 0,
+                };
+                ChunkBlockState::State(BlockstateKey { block, augment })
+            }
             None => ChunkBlockState::Air,
         }
     }
@@ -468,6 +477,9 @@ struct AppState {
     focused: bool,
     /// True while the cursor is grabbed and raw mouse motion drives the camera.
     mouse_look: bool,
+    /// Set by `WindowEvent::Occluded`; while true, skip rendering because
+    /// `CAMetalLayer::nextDrawable` can block forever for an occluded window.
+    occluded: bool,
     wm: Arc<WmRenderer>,
     window: Arc<Window>,
     graph: RenderGraph,
@@ -865,7 +877,14 @@ impl AppState {
     }
 
     fn render(&mut self) {
+        let trace = std::env::var_os("WGPU_MC_TRACE").is_some();
+        if trace {
+            eprintln!("render: prepare");
+        }
         self.prepare();
+        if trace {
+            eprintln!("render: acquire");
+        }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -873,13 +892,29 @@ impl AppState {
                 self.surface.configure(&self.wm.gpu.device, &self.config);
                 return;
             }
-            _ => return,
+            other => {
+                if trace {
+                    eprintln!("render: no frame: {other:?}");
+                }
+                return;
+            }
         };
+        if trace {
+            eprintln!("render: acquired");
+        }
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.draw(&view, true);
+        // Debug escape hatch: skip the egui pass to isolate HUD/GPU issues.
+        let with_hud = std::env::var_os("WGPU_MC_NO_HUD").is_none();
+        self.draw(&view, with_hud);
+        if trace {
+            eprintln!("render: drawn");
+        }
         self.wm.gpu.queue.present(frame);
+        if trace {
+            eprintln!("render: presented");
+        }
     }
 
     /// Offscreen one-shot render, used to check the demo without a surface.
@@ -1033,14 +1068,14 @@ impl ApplicationHandler for App {
             backend_options: Default::default(),
             display: None,
         });
-        // `window` is stored in AppState for the lifetime of the surface, so the
-        // raw handles stay valid.
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: Some(window.display_handle().expect("display handle").as_raw()),
-            raw_window_handle: window.window_handle().expect("window handle").as_raw(),
-        };
-        let surface: Arc<wgpu::Surface<'static>> =
-            Arc::new(unsafe { instance.create_surface_unsafe(target) }.expect("surface"));
+        // Use the safe surface target (it owns an `Arc<Window>`), rather than
+        // hand-built raw handles. This keeps the CAMetalLayer tied to the live
+        // NSView for the whole surface lifetime.
+        let surface: Arc<wgpu::Surface<'static>> = Arc::new(
+            instance
+                .create_surface(Arc::clone(&window))
+                .expect("surface"),
+        );
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: Default::default(),
             force_fallback_adapter: false,
@@ -1252,6 +1287,7 @@ impl ApplicationHandler for App {
             keys: HashSet::new(),
             focused: true,
             mouse_look: false,
+            occluded: false,
             last_frame: Instant::now(),
             last_frame_ms: 0.0,
             last_frame_report: Instant::now(),
@@ -1261,6 +1297,9 @@ impl ApplicationHandler for App {
 
         if let Some(state) = &self.state {
             state.window.set_title(&state.caption());
+            // Raise the viewer above an IDE/other game on launch. An occluded
+            // Metal layer can otherwise block in `nextDrawable` forever.
+            state.window.focus_window();
         }
         if let Ok(path) = std::env::var("WGPU_MC_SHOT") {
             if let Some(state) = &mut self.state {
@@ -1330,6 +1369,13 @@ impl ApplicationHandler for App {
                     state.set_mouse_look(false);
                 }
             }
+            WindowEvent::Occluded(occluded) => {
+                eprintln!("window occluded: {occluded}");
+                state.occluded = occluded;
+                if !occluded {
+                    state.window.request_redraw();
+                }
+            }
             _ => {}
         }
     }
@@ -1352,10 +1398,21 @@ impl ApplicationHandler for App {
         state.camera.pitch = state.camera.pitch.clamp(-1.55, 1.55);
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = &mut self.state {
-            state.render();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        // `nextDrawable` blocks indefinitely when the window is occluded
+        // (fully covered/minimized), which was freezing the demo and could
+        // starve other GPU apps. Wait for an `Occluded(false)` event instead.
+        if state.occluded {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
         }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(8),
+        ));
+        state.render();
     }
 }
 

@@ -10,14 +10,14 @@
 //! small [`BiomeTint`] category so the mesher can return vanilla-ish grass /
 //! foliage / water tints without a full biome registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use fastanvil::Region;
 use fastnbt::Value;
-use glam::{IVec2, IVec3, Vec3};
+use glam::{IVec2, IVec3, Vec3, ivec3};
 
 use wgpu_mc::mc::chunk::{FLUID_LAVA, FLUID_NONE, FLUID_WATER};
 
@@ -761,6 +761,471 @@ fn chunk_center(pos: Vec3) -> IVec2 {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Fallback POC dimension generation
+//
+// The bundled demo_world only has overworld region files. When a non-overworld
+// dimension has no region chunks at all we generate a small, deterministic
+// scene with real vanilla blocks, stored light data and the dimension's biome
+// tint. This keeps the HUD buttons useful without adding a dependency on the
+// unrelated (and very large) `fabric/run/saves/occlusion` nether save.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Volume {
+    min: IVec3,
+    size: IVec3,
+}
+
+impl Volume {
+    fn index(&self, pos: IVec3) -> Option<usize> {
+        let local = pos - self.min;
+        if local.x < 0
+            || local.y < 0
+            || local.z < 0
+            || local.x >= self.size.x
+            || local.y >= self.size.y
+            || local.z >= self.size.z
+        {
+            return None;
+        }
+        Some(((local.y * self.size.z + local.z) * self.size.x + local.x) as usize)
+    }
+
+    fn coords(&self, index: usize) -> IVec3 {
+        let x = (index % self.size.x as usize) as i32;
+        let z = ((index / self.size.x as usize) % self.size.z as usize) as i32;
+        let y = (index / (self.size.x * self.size.z) as usize) as i32;
+        self.min + ivec3(x, y, z)
+    }
+}
+
+struct VoxelData {
+    volume: Volume,
+    blocks: Vec<u16>,
+    sky: Vec<u8>,
+    block: Vec<u8>,
+}
+
+impl VoxelData {
+    fn new(min: IVec3, size: IVec3, air: u16) -> Self {
+        let count = (size.x * size.y * size.z) as usize;
+        Self {
+            volume: Volume { min, size },
+            blocks: vec![air; count],
+            sky: vec![0; count],
+            block: vec![0; count],
+        }
+    }
+
+    fn set(&mut self, pos: IVec3, block: u16) {
+        if let Some(index) = self.volume.index(pos) {
+            self.blocks[index] = block;
+        }
+    }
+
+    fn blob(&mut self, center: IVec3, radius: i32, block: u16) {
+        for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx * dx + dy * dy + dz * dz <= radius * radius {
+                        self.set(center + ivec3(dx, dy, dz), block);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flood block light out of non-air sources into adjacent air cells.
+    fn propagate_block_light(&mut self, sources: &[(usize, u8)]) {
+        let mut queue = VecDeque::new();
+        for &(index, level) in sources {
+            if level > self.block[index] {
+                self.block[index] = level;
+                queue.push_back(index);
+            }
+        }
+        while let Some(index) = queue.pop_front() {
+            let level = self.block[index];
+            if level <= 1 {
+                continue;
+            }
+            let pos = self.volume.coords(index);
+            for dir in [
+                ivec3(1, 0, 0),
+                ivec3(-1, 0, 0),
+                ivec3(0, 1, 0),
+                ivec3(0, -1, 0),
+                ivec3(0, 0, 1),
+                ivec3(0, 0, -1),
+            ] {
+                let Some(neighbour) = self.volume.index(pos + dir) else {
+                    continue;
+                };
+                // Light passes through air only; the source cell itself is
+                // lit but opaque.
+                if self.blocks[neighbour] != 0 || self.block[neighbour] + 1 >= level {
+                    continue;
+                }
+                self.block[neighbour] = level - 1;
+                queue.push_back(neighbour);
+            }
+        }
+    }
+
+    /// Vanilla-ish skylight: full sky above the highest solid block in each
+    /// column, dark underneath it.
+    fn apply_sky_light(&mut self) {
+        let width = self.volume.size.x as usize;
+        let depth = self.volume.size.z as usize;
+        let mut top = vec![i32::MIN; width * depth];
+        for (index, &block) in self.blocks.iter().enumerate() {
+            if block == 0 {
+                continue;
+            }
+            let x = index % width;
+            let z = (index / width) % depth;
+            let y = self.volume.coords(index).y;
+            let column = z * width + x;
+            top[column] = top[column].max(y);
+        }
+        for (index, &block) in self.blocks.iter().enumerate() {
+            if block != 0 {
+                continue;
+            }
+            let x = index % width;
+            let z = (index / width) % depth;
+            let y = self.volume.coords(index).y;
+            self.sky[index] = if y > top[z * width + x] { 15 } else { 0 };
+        }
+    }
+}
+
+fn hash3(x: i32, y: i32, z: i32) -> u32 {
+    let mut h = (x as u32)
+        .wrapping_mul(0x9e37_79b1)
+        .wrapping_add((y as u32).wrapping_mul(0x85eb_ca6b))
+        .wrapping_add((z as u32).wrapping_mul(0xc2b2_ae35));
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    h
+}
+
+fn build_nether(world: &mut World) -> VoxelData {
+    let air = 0;
+    let netherrack = world.palette_index("minecraft:netherrack");
+    let blackstone = world.palette_index("minecraft:blackstone");
+    let soul_sand = world.palette_index("minecraft:soul_sand");
+    let soul_soil = world.palette_index("minecraft:soul_soil");
+    let nether_wart = world.palette_index("minecraft:nether_wart_block");
+    let crimson_nylium = world.palette_index("minecraft:crimson_nylium");
+    let magma = world.palette_index("minecraft:magma_block");
+    let glowstone = world.palette_index("minecraft:glowstone");
+    let shroomlight = world.palette_index("minecraft:shroomlight");
+    let basalt = world.palette_index("minecraft:basalt");
+    let nether_bricks = world.palette_index("minecraft:nether_bricks");
+    let lava = world.palette_index("minecraft:lava");
+
+    // A 5x5 chunk cavern around the default nether spawn (8, 70, 8): floor
+    // top at y=68, 15 blocks of headroom, solid netherrack ceiling above.
+    let min = ivec3(-32, 48, -32);
+    let size = ivec3(80, 48, 80);
+    let mut data = VoxelData::new(min, size, air);
+
+    for y in min.y..min.y + size.y {
+        for z in min.z..min.z + size.z {
+            for x in min.x..min.x + size.x {
+                let pos = ivec3(x, y, z);
+                let hash = hash3(x, y, z);
+                let block = if y <= 68 {
+                    let mut block = if hash % 23 == 0 {
+                        blackstone
+                    } else {
+                        netherrack
+                    };
+                    if y == 68 {
+                        block = match hash % 47 {
+                            0 => soul_sand,
+                            1 => soul_soil,
+                            2 => nether_wart,
+                            3 => crimson_nylium,
+                            4 => magma,
+                            _ => block,
+                        };
+                    }
+                    block
+                } else if y >= 84 {
+                    if hash % 19 == 0 {
+                        blackstone
+                    } else {
+                        netherrack
+                    }
+                } else if x == min.x
+                    || x == min.x + size.x - 1
+                    || z == min.z
+                    || z == min.z + size.z - 1
+                {
+                    // Enclose the cavern so the camera does not look into a
+                    // black void at the edge of the generated patch.
+                    if hash % 11 == 0 {
+                        blackstone
+                    } else {
+                        netherrack
+                    }
+                } else {
+                    air
+                };
+                data.set(pos, block);
+            }
+        }
+    }
+
+    // Spawn dais and a short nether-brick path toward the lava pool.
+    for z in 4..=18 {
+        for x in 6..=10 {
+            data.set(ivec3(x, 68, z), nether_bricks);
+        }
+    }
+    for z in 4..=12 {
+        for x in 4..=12 {
+            data.set(ivec3(x, 68, z), nether_bricks);
+        }
+    }
+
+    // A sunken lava pool ahead of the spawn, ringed with magma.
+    for z in 12..=36 {
+        for x in -2..=20 {
+            let dx = (x - 9) as f32 / 11.0;
+            let dz = (z - 24) as f32 / 9.0;
+            let distance = dx * dx + dz * dz;
+            if distance < 1.0 {
+                data.set(ivec3(x, 68, z), lava);
+                data.set(ivec3(x, 67, z), lava);
+                data.set(ivec3(x, 66, z), magma);
+            } else if distance < 1.35 {
+                data.set(ivec3(x, 68, z), magma);
+            }
+        }
+    }
+
+    // Glowing ceiling clusters, a couple of shroomlight patches and basalt
+    // pillars give the scene strong vanilla-style block light.
+    for center in [
+        ivec3(0, 83, 12),
+        ivec3(16, 83, 20),
+        ivec3(-12, 83, 28),
+        ivec3(20, 83, -4),
+    ] {
+        data.blob(center, 2, glowstone);
+    }
+    for center in [ivec3(12, 83, 4), ivec3(-8, 83, -8)] {
+        data.blob(center, 1, shroomlight);
+    }
+    for (x, z, height) in [(-7, 16, 5), (18, 30, 7), (22, 0, 6), (-14, -10, 4)] {
+        for y in 69..=69 + height {
+            data.set(ivec3(x, y, z), basalt);
+        }
+        data.set(ivec3(x, 69 + height, z), blackstone);
+    }
+
+    let mut sources = Vec::new();
+    for (index, &block) in data.blocks.iter().enumerate() {
+        let level = if block == lava || block == glowstone || block == shroomlight {
+            15
+        } else if block == magma {
+            3
+        } else {
+            continue;
+        };
+        sources.push((index, level));
+    }
+    data.propagate_block_light(&sources);
+    data
+}
+
+fn build_end(world: &mut World) -> VoxelData {
+    let air = 0;
+    let end_stone = world.palette_index("minecraft:end_stone");
+    let end_stone_bricks = world.palette_index("minecraft:end_stone_bricks");
+    let purpur = world.palette_index("minecraft:purpur_block");
+    let obsidian = world.palette_index("minecraft:obsidian");
+    let end_rod = world.palette_index("minecraft:end_rod");
+
+    // A floating end-stone island around the default spawn (100, 70, 0), with
+    // obsidian pillars and end-rod lamps.
+    let min = ivec3(64, 48, -32);
+    let size = ivec3(80, 64, 80);
+    let mut data = VoxelData::new(min, size, air);
+    let center_x = 100.0;
+    let center_z = 0.0;
+
+    for x in min.x..min.x + size.x {
+        for z in min.z..min.z + size.z {
+            let dx = x as f32 - center_x;
+            let dz = z as f32 - center_z;
+            let radius = (dx * dx + dz * dz).sqrt();
+            let edge = 25.0 + ((hash3(x, 0, z) % 1000) as f32 / 1000.0 - 0.5) * 6.0;
+            if radius > edge {
+                continue;
+            }
+            let t = (radius / edge).clamp(0.0, 1.0);
+            let top = 68 - (t * 3.0) as i32;
+            let bottom = top - 3 - ((1.0 - t) * 8.0) as i32;
+            for y in bottom..=top {
+                let hash = hash3(x, y, z);
+                let block = if y == top && hash % 13 == 0 {
+                    end_stone_bricks
+                } else if hash % 41 == 0 {
+                    obsidian
+                } else {
+                    end_stone
+                };
+                data.set(ivec3(x, y, z), block);
+            }
+        }
+    }
+
+    // Four obsidian pillars with purpur bases and end-rod caps.
+    for (x, z, height) in [(84, -15, 13), (116, 15, 16), (116, -15, 11), (84, 15, 14)] {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                for y in 68..=68 + height {
+                    data.set(ivec3(x + dx, y, z + dz), obsidian);
+                }
+                data.set(ivec3(x + dx, 68, z + dz), purpur);
+            }
+        }
+        data.set(ivec3(x, 69 + height, z), end_rod);
+        data.set(ivec3(x, 68 + height, z), end_stone_bricks);
+    }
+
+    // A few surface lamps so the island has visible points of interest.
+    for (x, z) in [(100, -10), (92, 8), (108, 8), (100, 12)] {
+        data.set(ivec3(x, 68, z), purpur);
+        data.set(ivec3(x, 69, z), end_rod);
+    }
+
+    // A small purpur dais with an end-rod lamp ahead of the spawn (which
+    // looks west along -X), so the view has a clear focal point.
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            data.set(ivec3(92 + dx, 68, dz), purpur);
+            data.set(ivec3(92 + dx, 69, dz), end_stone_bricks);
+        }
+    }
+    data.set(ivec3(92, 70, 0), end_rod);
+
+    let mut sources = Vec::new();
+    for (index, &block) in data.blocks.iter().enumerate() {
+        if block == end_rod {
+            sources.push((index, 14));
+        }
+    }
+    data.propagate_block_light(&sources);
+    data.apply_sky_light();
+    data
+}
+
+fn volume_into_world(data: &VoxelData, biome: BiomeTint) -> HashMap<IVec2, Chunk> {
+    let min = data.volume.min;
+    let max = min + data.volume.size - IVec3::ONE;
+    let chunk_min = IVec2::new(min.x.div_euclid(16), min.z.div_euclid(16));
+    let chunk_max = IVec2::new(max.x.div_euclid(16), max.z.div_euclid(16));
+    let section_min = min.y.div_euclid(16);
+    let section_max = max.y.div_euclid(16);
+
+    let mut chunks = HashMap::new();
+    for cz in chunk_min.y..=chunk_max.y {
+        for cx in chunk_min.x..=chunk_max.x {
+            let mut sections = HashMap::new();
+            for section_y in section_min..=section_max {
+                sections.insert(
+                    section_y,
+                    Section {
+                        blocks: vec![0; 4096],
+                        sky_light: vec![0; 4096],
+                        block_light: vec![0; 4096],
+                    },
+                );
+            }
+            chunks.insert(
+                IVec2::new(cx, cz),
+                Chunk {
+                    sections,
+                    legacy_biomes: vec![biome; 1024],
+                    section_biomes: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    for (index, &block) in data.blocks.iter().enumerate() {
+        let pos = data.volume.coords(index);
+        let Some(chunk) = chunks.get_mut(&IVec2::new(pos.x.div_euclid(16), pos.z.div_euclid(16)))
+        else {
+            continue;
+        };
+        let Some(section) = chunk.sections.get_mut(&pos.y.div_euclid(16)) else {
+            continue;
+        };
+        let local = section_index(pos.x, pos.y, pos.z);
+        section.blocks[local] = block;
+        section.sky_light[local] = data.sky[index];
+        section.block_light[local] = data.block[index];
+    }
+
+    // Drop entirely air chunks so the HUD counts/loaded radius reflect only
+    // the generated scene.
+    chunks.retain(|_, chunk| {
+        chunk
+            .sections
+            .values()
+            .any(|section| section.blocks.iter().any(|&block| block != 0))
+    });
+    chunks
+}
+
+fn generate_placeholder(dimension: Dimension) -> Option<(World, Spawn)> {
+    if dimension == Dimension::Overworld {
+        return None;
+    }
+    let mut world = World::new();
+    let biome = match dimension {
+        Dimension::Nether => BiomeTint::Nether,
+        Dimension::End => BiomeTint::End,
+        Dimension::Overworld => unreachable!(),
+    };
+    let data = match dimension {
+        Dimension::Nether => build_nether(&mut world),
+        Dimension::End => build_end(&mut world),
+        Dimension::Overworld => unreachable!(),
+    };
+    let chunks = volume_into_world(&data, biome);
+    world.chunks = chunks;
+
+    let base = dimension.fallback_spawn();
+    let spawn = match dimension {
+        // The nether scene has a solid ceiling above the spawn; a top-down
+        // surface scan would put the camera on the roof. The spawn dais is
+        // guaranteed at y=68, so place the eye one block above it.
+        Dimension::Nether => Spawn {
+            pos: Vec3::new(8.5, 70.62, 8.5),
+            ..base
+        },
+        _ => surface_spawn(&world, base).unwrap_or(base),
+    };
+    eprintln!(
+        "{}: generated placeholder scene ({} chunks, {} block names)",
+        dimension.name(),
+        world.chunks.len(),
+        world.palette.len()
+    );
+    Some((world, spawn))
+}
+
 /// Load all chunks within `radius` chunks of the dimension spawn.
 pub fn load_world(
     save: &Path,
@@ -791,6 +1256,9 @@ pub fn load_world(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        if let Some((world, spawn)) = generate_placeholder(dimension) {
+            return Ok((world, spawn));
+        }
         return Ok((world, spawn));
     };
 
@@ -838,6 +1306,12 @@ pub fn load_world(
                 world.chunks.insert(IVec2::new(cx, cz), chunk);
             }
         }
+    }
+
+    if world.chunks.is_empty()
+        && let Some(generated) = generate_placeholder(dimension)
+    {
+        return Ok(generated);
     }
 
     if dimension != Dimension::Overworld
