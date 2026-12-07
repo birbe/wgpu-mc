@@ -82,7 +82,7 @@ pub fn reloadEngine(_env: JNIEnv, _class: JClass) -> jboolean {
 
     let available = crate::RENDER_GRAPH
         .get()
-        .map(|graph| graph.lock().has_pipeline("terrain"))
+        .map(|graph| graph.lock().has_pipeline("occlusion"))
         .unwrap_or(false);
     log::info!("engine terrain pipeline available after reload: {available}");
     available as jboolean

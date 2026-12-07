@@ -1938,7 +1938,7 @@ pub extern "C" fn min_uniform_offset_alignment(wm: &WmRenderer) -> u32 {
 pub extern "C" fn engine_terrain_available() -> bool {
     crate::RENDER_GRAPH
         .get()
-        .map(|graph| graph.lock().has_pipeline("terrain"))
+        .map(|graph| graph.lock().has_pipeline("occlusion"))
         .unwrap_or(false)
 }
 
@@ -1954,14 +1954,17 @@ pub extern "C" fn render_engine_into_pass(
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
     wm.mesher.submit_chunk_updates(wm, scene);
+    // Geometry may have been installed after the prepass; keep the section
+    // table (and its task-shader bind group) in step with the buffer.
+    scene.sync_mesh_shader(wm);
     wm.prepare_translucent(scene);
     if let Some(graph) = crate::RENDER_GRAPH.get() {
         graph.lock().render_terrain_into_pass(wm, pass, scene);
     }
 }
 
-/// Build the Hi-Z chain and cull sections for the frame that is about to be
-/// recorded. Called before Minecraft opens its main render pass.
+/// Build the Hi-Z chain from the depth prepass for the frame that is about to
+/// be recorded. Called before Minecraft opens its main render pass.
 #[unsafe(no_mangle)]
 pub extern "C" fn prepare_occlusion(wm: &WmRenderer, scene: *mut std::ffi::c_void) {
     if scene.is_null() {
@@ -1969,9 +1972,15 @@ pub extern "C" fn prepare_occlusion(wm: &WmRenderer, scene: *mut std::ffi::c_voi
     }
     let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
     wm.mesher.submit_chunk_updates(wm, scene);
-    // The Hi-Z occlusion culler is being rewritten; the graph no longer drives
-    // it from here. Section bookkeeping still needs the per-submit sync.
+    // New sections must be in the section table before the prepass draws it;
+    // the occlusion pass that follows re-syncs after any late updates.
     scene.sync_mesh_shader(wm);
+    if let Some(graph) = crate::RENDER_GRAPH.get() {
+        // Depth prepass (last frame's visible sections) + Hi-Z build. Runs in
+        // its own command buffer, before Minecraft opens the main pass that
+        // the occlusion pipeline draws into.
+        graph.lock().prepare_occlusion_frame(wm, scene);
+    }
 }
 
 /// Read back the installed section meshes and log each one's world-space

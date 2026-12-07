@@ -35,6 +35,7 @@ static CAMERA_VIEW: parking_lot::Mutex<Option<[f32; 16]>> = parking_lot::Mutex::
 /// Translate a WGSL fragment entry point to MSL for the passthrough Metal
 /// pipeline. The mesh stage is passthrough MSL as well, so wgpu cannot reflect
 /// either stage's interface; this deliberately skips full validation.
+#[cfg(target_os = "macos")]
 fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
     let module = naga::front::wgsl::parse_str(source).ok()?;
     let info = naga::valid::Validator::new(
@@ -96,6 +97,28 @@ fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
             .replace("user(loc3)", "user(TEXCOORD_3)")
             .replace("user(loc4)", "user(TEXCOORD_4)"),
     )
+}
+
+/// Translate a WGSL fragment entry point to SPIR-V for the passthrough Vulkan
+/// pipeline. Like the MSL path, the mesh stage is passthrough, so wgpu cannot
+/// cross-validate the interface; this deliberately skips full validation.
+#[cfg(not(target_os = "macos"))]
+fn wgsl_fragment_to_spirv(source: &str, entry: &str) -> Option<Vec<u32>> {
+    let module = naga::front::wgsl::parse_str(source).ok()?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::empty(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .ok()?;
+
+    let mut options = naga::back::spv::Options::default();
+    options.fake_missing_bindings = false;
+    let pipeline_options = naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Fragment,
+        entry_point: entry.to_string(),
+    };
+    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline_options)).ok()
 }
 
 /// `id` matches the host's matrix ids: 0 = projection, 2 = view.
@@ -539,42 +562,99 @@ impl RenderGraph {
                 // loaded separately below.
                 // The path is baked in at compile time by build.rs; build-script
                 // env vars are invisible to std::env::var at runtime.
-                let msl_path: Option<&str> = match mesh_shader_name {
-                    "depth_prepass" => Some(env!("WGPUMC_SLANG_MSL_DEPTH_PREPASS")),
-                    "occlusion" => Some(env!("WGPUMC_SLANG_MSL_OCCLUSION")),
-                    _ => None,
-                };
-                let Some(msl) = msl_path.and_then(|path| std::fs::read_to_string(path).ok()) else {
-                    log::error!(
-                        "no slang MSL found for mesh shader {mesh_shader_name}; \
-                         was slangc available when building?"
-                    );
-                    continue;
+                #[cfg(target_os = "macos")]
+                let module = {
+                    let msl_path: Option<&str> = match mesh_shader_name {
+                        "depth_prepass" => Some(env!("WGPUMC_SLANG_MSL_DEPTH_PREPASS")),
+                        "occlusion" => Some(env!("WGPUMC_SLANG_MSL_OCCLUSION")),
+                        _ => None,
+                    };
+                    let Some(msl) =
+                        msl_path.and_then(|path| std::fs::read_to_string(path).ok())
+                    else {
+                        log::error!(
+                            "no slang MSL found for mesh shader {mesh_shader_name}; \
+                             was slangc available when building?"
+                        );
+                        continue;
+                    };
+
+                    // SAFETY: the MSL is produced by our own build script from
+                    // the slang sources in shaders/ and is never user-supplied.
+                    unsafe {
+                        wm.gpu
+                            .device
+                            .create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(&label),
+                                    entry_points: std::borrow::Cow::Owned(vec![
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "taskMain".into(),
+                                            workgroup_size: (1, 1, 1),
+                                        },
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "meshMain".into(),
+                                            // section_common.MESH_THREADS_PER_WORKGROUP
+                                            workgroup_size: (32, 1, 1),
+                                        },
+                                    ]),
+                                    msl: Some(msl.into()),
+                                    ..Default::default()
+                                },
+                            )
+                    }
                 };
 
-                // SAFETY: the MSL is produced by our own build script from the
-                // slang sources in shaders/ and is never user-supplied.
-                let module = unsafe {
-                    wm.gpu
-                        .device
-                        .create_shader_module_passthrough(
-                            wgpu::ShaderModuleDescriptorPassthrough {
-                                label: Some(&label),
-                                entry_points: std::borrow::Cow::Owned(vec![
-                                    wgpu::PassthroughShaderEntryPoint {
-                                        name: "taskMain".into(),
-                                        workgroup_size: (1, 1, 1),
-                                    },
-                                    wgpu::PassthroughShaderEntryPoint {
-                                        name: "meshMain".into(),
-                                        // section_common.MESH_THREADS_PER_WORKGROUP
-                                        workgroup_size: (32, 1, 1),
-                                    },
-                                ]),
-                                msl: Some(msl.into()),
-                                ..Default::default()
-                            },
-                        )
+                #[cfg(not(target_os = "macos"))]
+                let module = {
+                    let spirv_path: Option<&str> = match mesh_shader_name {
+                        "depth_prepass" => Some(env!("WGPUMC_SLANG_SPV_DEPTH_PREPASS")),
+                        "occlusion" => Some(env!("WGPUMC_SLANG_SPV_OCCLUSION")),
+                        _ => None,
+                    };
+                    let Some(bytes) = spirv_path.and_then(|path| std::fs::read(path).ok()) else {
+                        log::error!(
+                            "no slang SPIR-V found for mesh shader {mesh_shader_name}; \
+                             was slangc available when building?"
+                        );
+                        continue;
+                    };
+                    if bytes.len() % 4 != 0 {
+                        log::error!(
+                            "slang SPIR-V for mesh shader {mesh_shader_name} has an invalid length"
+                        );
+                        continue;
+                    }
+                    let spirv: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+                        .collect();
+
+                    // SAFETY: the SPIR-V is produced by our own build script
+                    // from the slang sources in shaders/ and is never
+                    // user-supplied.
+                    unsafe {
+                        wm.gpu
+                            .device
+                            .create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(&label),
+                                    entry_points: std::borrow::Cow::Owned(vec![
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "taskMain".into(),
+                                            workgroup_size: (1, 1, 1),
+                                        },
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "meshMain".into(),
+                                            // section_common.MESH_THREADS_PER_WORKGROUP
+                                            workgroup_size: (32, 1, 1),
+                                        },
+                                    ]),
+                                    spirv: Some(std::borrow::Cow::Owned(spirv)),
+                                    ..Default::default()
+                                },
+                            )
+                    }
                 };
 
                 // Mesh pipelines reserve group 0 for the engine's
@@ -588,9 +668,11 @@ impl RenderGraph {
                     continue;
                 }
 
-                // The fragment stage is authored in WGSL and compiled to MSL
-                // here. Both stages are passthrough MSL, so wgpu does not try to
-                // cross-validate their interfaces (the mesh stage exposes none).
+                // The fragment stage is authored in WGSL and compiled to the
+                // platform's passthrough form. Both stages are passthrough, so
+                // wgpu does not try to cross-validate their interfaces (the
+                // mesh stage exposes none).
+                #[cfg(target_os = "macos")]
                 let fragment_module = if pipeline_config.output.is_empty() {
                     None
                 } else {
@@ -632,6 +714,53 @@ impl RenderGraph {
                                         },
                                     ]),
                                     msl: Some(msl.into()),
+                                    ..Default::default()
+                                },
+                            )
+                    })
+                };
+                #[cfg(not(target_os = "macos"))]
+                let fragment_module = if pipeline_config.output.is_empty() {
+                    None
+                } else {
+                    let frag_name = pipeline_config
+                        .frag_shader
+                        .as_deref()
+                        .unwrap_or("terrain_viewer");
+                    let path = ResourcePath(format!("wgpu_mc:shaders/{frag_name}.wgsl"));
+                    let Some(source) = wm.mc.resource_provider.get_bytes(&path) else {
+                        log::error!(
+                            "failed to load fragment shader for mesh pipeline {pipeline_name}"
+                        );
+                        continue;
+                    };
+                    let Ok(source) = std::str::from_utf8(&source) else {
+                        log::error!(
+                            "fragment shader for mesh pipeline {pipeline_name} is not UTF-8"
+                        );
+                        continue;
+                    };
+                    let Some(spirv) = wgsl_fragment_to_spirv(source, "frag") else {
+                        log::error!(
+                            "failed to compile fragment shader for mesh pipeline {pipeline_name}"
+                        );
+                        continue;
+                    };
+                    // SAFETY: the SPIR-V is generated by naga from our own WGSL
+                    // shader and is never user-supplied.
+                    Some(unsafe {
+                        wm.gpu
+                            .device
+                            .create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(&label),
+                                    entry_points: std::borrow::Cow::Owned(vec![
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "frag".into(),
+                                            workgroup_size: (0, 0, 0),
+                                        },
+                                    ]),
+                                    spirv: Some(std::borrow::Cow::Owned(spirv)),
                                     ..Default::default()
                                 },
                             )
@@ -917,10 +1046,9 @@ impl RenderGraph {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             log::info!(
-                "engine terrain layers: solid={} cutout={} translucent={}",
-                self.has_pipeline("terrain_solid"),
-                self.has_pipeline("terrain_cutout"),
-                self.has_pipeline("terrain_translucent"),
+                "engine terrain pipelines: depth_prepass={} occlusion={}",
+                self.has_pipeline("terrain_depth"),
+                self.has_pipeline("occlusion"),
             );
         }
         // Let Minecraft own the sky for now. The engine sky shaders are kept
@@ -928,9 +1056,11 @@ impl RenderGraph {
         if std::env::var_os("WGPU_MC_ENGINE_SKY").is_some() {
             self.render_sky_into_pass(wm, pass, scene);
         }
-        self.render_terrain_layer(wm, pass, scene, "terrain_solid", Some(0));
-        self.render_terrain_layer(wm, pass, scene, "terrain_cutout", Some(1));
-        self.render_terrain_layer(wm, pass, scene, "terrain_translucent", Some(2));
+        // The occlusion task shader redraws every visible section (solid and
+        // cutout quads) and records this frame's visibility for the next
+        // prepass. The depth prepass + Hi-Z build happen in
+        // `prepare_occlusion_frame`, before the host opens this pass.
+        self.render_terrain_layer(wm, pass, scene, "occlusion", None);
         if scene.hiz_debug {
             let width = scene.depth_texture.width();
             let height = scene.depth_texture.height();
@@ -951,6 +1081,82 @@ impl RenderGraph {
             let height = scene.depth_texture.height();
             self.render_hiz_debug(&wm.gpu.device, pass, width, height);
         }
+    }
+
+    /// Build the occlusion prepass for the frame the host is about to record.
+    ///
+    /// This is the host-side half of the task/mesh terrain path, mirroring the
+    /// demo's frame sequence: depth prepass (last frame's visible sections) ->
+    /// Hi-Z build -> promote this frame's visibility. It must run *before* the
+    /// host opens the render pass that [`Self::render_terrain_into_pass`] draws
+    /// the `occlusion` pipeline into, because the prepass is submitted as its
+    /// own command buffer.
+    pub fn prepare_occlusion_frame(&self, wm: &WmRenderer, scene: &mut Scene) {
+        if !self.has_pipeline("terrain_depth") || scene.mesh_shader.is_none() {
+            return;
+        }
+        // The task/mesh shaders consume a single world->clip matrix; without
+        // uploaded matrices there is nothing meaningful to rasterise.
+        let Some(view_projection) = camera_view_projection() else {
+            return;
+        };
+
+        {
+            let mesh_shader = scene.mesh_shader.as_mut().unwrap();
+            mesh_shader.sync_hiz_to(&wm.gpu, &scene.depth_texture);
+            let groups_per_section = scene.section_table.max_quads().div_ceil(32).max(1);
+            mesh_shader.write_frame_params(
+                &wm.gpu.queue,
+                view_projection,
+                scene.camera_section_pos,
+                groups_per_section,
+            );
+            mesh_shader.clear_rejected(&wm.gpu.queue);
+        }
+
+        let depth_view = scene
+            .depth_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder =
+            wm.gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("engine terrain depth prepass + hi-z"),
+                });
+
+        // The prepass reads last frame's visibility; promote it before the pass
+        // and clear the buffer that the upcoming occlusion pass writes into.
+        if let Some(mesh_shader) = scene.mesh_shader.as_ref() {
+            mesh_shader.finish_frame(&mut encoder);
+        }
+        {
+            // Depth-only pass: the slang task/mesh shader rasterises the
+            // sections that were visible last frame into the scene depth
+            // texture. Minecraft's reversed-Z convention clears to 0.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("engine terrain depth prepass (mesh tasks)"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.render_terrain_into_pass_named(wm, &mut pass, scene, "terrain_depth");
+        }
+        if let Some(mesh_shader) = scene.mesh_shader.as_ref() {
+            mesh_shader.build_hiz(&wm.gpu, &mut encoder);
+        }
+        // Submit the prepass separately so the occlusion pass (recorded into
+        // the host's command buffer) cannot be scheduled before the Hi-Z chain
+        // is written.
+        wm.gpu.queue.submit([encoder.finish()]);
     }
 
     /// Draw the previously-visible solid sections into the Hi-Z prepass depth

@@ -35,9 +35,9 @@ public final class EngineTerrain {
     }
 
     /**
-     * Run the Hi-Z depth prepass and section cull for the frame that is about
-     * to be recorded. Must be called before Minecraft opens its main render
-     * pass; {@code executeSolid} is too late.
+     * Run the Hi-Z depth prepass for the frame that is about to be recorded.
+     * Must be called before Minecraft opens its main render pass;
+     * {@code executeSolid} is too late.
      */
     public static void prepareOcclusion() {
         WgpuDevice device = WgpuDevice.getInstance();
@@ -47,6 +47,17 @@ public final class EngineTerrain {
         var scene = device.getScene();
         if (scene == null || scene.address() == 0L) {
             return;
+        }
+        // The prepass must use the same camera section as the matrices that
+        // were just uploaded; `renderIfEnabled` used to be the first place
+        // that pushed this, which is a frame too late for the prepass.
+        if (haveCameraSection) {
+            Minecraft minecraft = Minecraft.getInstance();
+            device.updateScene(
+                    cameraSectionX,
+                    cameraSectionZ,
+                    minecraft.options.renderDistance().get()
+            );
         }
         dev.birb.wm.WM.prepare_occlusion(device.getWm(), scene);
     }

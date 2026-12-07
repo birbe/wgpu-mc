@@ -3,8 +3,11 @@ use std::process::Command;
 
 use cargo_lock::Lockfile;
 
-/// Compiles every `.slang` file in `shaders/` to Metal Shading Language in
-/// `shaders/gen/` using the slang compiler (`slangc -target metal`).
+/// Compiles every `.slang` file in `shaders/` to both Metal Shading Language
+/// and SPIR-V in `shaders/gen/` using the slang compiler.
+///
+/// Outgoing platform selection happens in `graph.rs` via `cfg!(target_os)`:
+/// macOS uses the `.msl` output, other platforms use the `.spv` output.
 ///
 /// slangc is located in this order:
 /// 1. the `SLANGC` environment variable
@@ -24,48 +27,61 @@ fn compile_slang_shaders(manifest_dir: &Path, slangc: &Path) {
         return;
     }
 
-    // Only watch the sources: generated .msl output lives in the same tree and
+    // Only watch the sources: generated outputs live in the same tree and
     // would otherwise trigger a rebuild on every compile.
     for src in &slang_files {
         println!("cargo:rerun-if-changed={}", src.display());
     }
 
-    let mut source_args = Vec::with_capacity(slang_files.len());
-    for src in &slang_files {
-        source_args.push(src.as_os_str().to_owned());
-    }
-
     let mut failures = Vec::new();
     for src in &slang_files {
+        // Import-only modules (section_common.slang) have no entry points and
+        // cannot be compiled standalone.
+        let Ok(source) = std::fs::read_to_string(src) else {
+            failures.push(format!("failed to read shader source {}", src.display()));
+            continue;
+        };
+        if !source.contains("[shader(") {
+            continue;
+        }
+
         let stem = src
             .file_stem()
             .expect("shader source has no file stem")
             .to_string_lossy();
-        let out_path = gen_dir.join(format!("{}.msl", stem));
 
-        let output = Command::new(slangc)
-            .arg(src)
-            .args(["-target", "metal"])
-            .args(["-o", &out_path.to_string_lossy()])
-            .output()
-            .unwrap_or_else(|e| panic!("failed to run slangc ({}): {}", slangc.display(), e));
+        for (target, extension, env_prefix) in [
+            ("metal", "msl", "WGPUMC_SLANG_MSL"),
+            ("spirv", "spv", "WGPUMC_SLANG_SPV"),
+        ] {
+            let out_path = gen_dir.join(format!("{stem}.{extension}"));
+            let output = Command::new(slangc)
+                .arg(src)
+                .args(["-target", target])
+                .args(["-o", &out_path.to_string_lossy()])
+                .output()
+                .unwrap_or_else(|e| {
+                    panic!("failed to run slangc ({}): {}", slangc.display(), e)
+                });
 
-        if !output.status.success() {
-            failures.push(format!(
-                "slang failed to compile {}:\n{}",
-                src.display(),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        } else {
+            if !output.status.success() {
+                failures.push(format!(
+                    "slang failed to compile {} for {target}:\n{}",
+                    src.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+                continue;
+            }
+
             if !output.stderr.is_empty() {
                 println!(
-                    "cargo:warning=slangc {}:\n{}",
+                    "cargo:warning=slangc {} ({target}):\n{}",
                     src.display(),
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
             println!(
-                "cargo::rustc-env=WGPUMC_SLANG_MSL_{0}={1}",
+                "cargo::rustc-env={env_prefix}_{0}={1}",
                 stem.to_uppercase(),
                 out_path.display()
             );

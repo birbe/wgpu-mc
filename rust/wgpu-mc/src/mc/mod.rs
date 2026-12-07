@@ -400,7 +400,12 @@ impl Scene {
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
-        })
+        });
+        // The Hi-Z copy bind group points at the old depth view; point it at
+        // the recreated texture even if the new size happens to be identical.
+        if let Some(mesh_shader) = &mut self.mesh_shader {
+            mesh_shader.refresh_hiz_source(&wm.gpu, &self.depth_texture);
+        }
     }
 }
 

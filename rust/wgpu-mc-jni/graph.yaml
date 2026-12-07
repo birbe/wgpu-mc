@@ -1,184 +1,40 @@
 version: "0.0.1"
 support: wgsl
 resources:
-  texture_sky_sun:
-    type: texture_2d
-    src: "minecraft:textures/environment/sun.png"
-  texture_sky_moon:
-    type: texture_2d
-    src: "minecraft:textures/environment/moon_phases.png"
 pipelines:
-  sky_scatter:
-    depth: "@texture_depth"
-    depth_write: false
-    shader: sky_scatter
-    geometry: "@geo_sky_scatter"
-    output: ["@framebuffer_texture"]
-    blending: replace
-    bind_groups:
-      0:
-        0: "@mat4_perspective"
-        1: "@mat4_view"
-        2: "@mat4_model"
-    immediates:
-      0: "@pc_environment_data"
-  sky_fog:
-    depth: "@texture_depth"
-    depth_write: false
-    shader: sky_fog
-    geometry: "@geo_sky_fog"
-    output: ["@framebuffer_texture"]
-    blending: alpha_blending
-    bind_groups:
-      0:
-        0: "@mat4_perspective"
-        1: "@mat4_view"
-        2: "@mat4_model"
-    immediates:
-      0: "@pc_environment_data"
-  sun_moon_cycle:
-    depth: "@texture_depth"
-    depth_write: false
-    shader: sun_moon_cycle
-    geometry: "@geo_sun_moon"
-    output: ["@framebuffer_texture"]
-    blending: color_add_alpha_blending
-    bind_groups:
-      0:
-        0: "@mat4_perspective"
-        1: "@mat4_view"
-        2: "@mat4_model"
-        3: "texture_sky_sun"
-        4: "texture_sky_moon"
-        5: "@sampler"
-    immediates:
-      0: "@pc_environment_data"
-  terrain:
-    shader: terrain
-    geometry: "@geo_terrain"
-    depth: "@texture_depth"
-    output: ["@framebuffer_texture"]
-    blending: premultiplied_alpha_blending
-    bind_groups:
-      0:
-        0: "@mat4_model"
-        1: "@mat4_view"
-        2: "@mat4_perspective"
-        3: "@texture_block_array"
-        4: "@sampler"
-        5: "@texture_lightmap"
-        6: "@lightmap_sampler"
-      1: "@bg_ssbo_chunks"
-    immediates:
-      0: "@pc_section_position"
-  terrain_solid:
-    shader: terrain
-    geometry: "@geo_terrain_solid"
-    depth: "@texture_depth"
-    output: ["@framebuffer_texture"]
-    blending: replace
-    bind_groups:
-      0:
-        0: "@mat4_model"
-        1: "@mat4_view"
-        2: "@mat4_perspective"
-        3: "@texture_block_array"
-        4: "@sampler"
-        5: "@texture_lightmap"
-        6: "@lightmap_sampler"
-      1: "@bg_ssbo_chunks"
-    immediates:
-      0: "@pc_section_position"
-  terrain_cutout:
-    shader: terrain
-    geometry: "@geo_terrain_cutout"
-    depth: "@texture_depth"
-    output: ["@framebuffer_texture"]
-    blending: replace
-    bind_groups:
-      0:
-        0: "@mat4_model"
-        1: "@mat4_view"
-        2: "@mat4_perspective"
-        3: "@texture_block_array"
-        4: "@sampler"
-        5: "@texture_lightmap"
-        6: "@lightmap_sampler"
-      1: "@bg_ssbo_chunks"
-    immediates:
-      0: "@pc_section_position"
+  # Terrain is drawn through the slang task/mesh shader pipeline: the task
+  # shader culls the section table against last frame's visibility + Hi-Z and
+  # the mesh stage rasterises position-only into the depth attachment. Bind
+  # groups come from the scene's MeshShaderRenderer (TaskInput layout), so the
+  # yaml declares none.
   terrain_depth:
-    shader: terrain
+    mesh_shader: depth_prepass
     geometry: "@geo_terrain_solid"
     depth: "@texture_depth"
     depth_write: true
-    bind_groups:
-      0:
-        0: "@mat4_model"
-        1: "@mat4_view"
-        2: "@mat4_perspective"
-        3: "@texture_block_array"
-        4: "@sampler"
-        5: "@texture_lightmap"
-        6: "@lightmap_sampler"
-      1: "@bg_ssbo_chunks"
-    immediates:
-      0: "@pc_section_position"
-  terrain_translucent:
-    shader: terrain_translucent
-    geometry: "@geo_terrain_translucent"
+  # Full redraw: every section is Hi-Z tested (section-level in the task
+  # shader, quad-level in the mesh shader) and the survivors are recorded into
+  # the current visibility buffer for next frame's prepass. Group 0 is reserved
+  # for the engine's @bg_mesh_intrinsics; fragment bind groups start at 1.
+  occlusion:
+    mesh_shader: occlusion
+    frag_shader: terrain_viewer
+    geometry: "@geo_terrain_solid"
     depth: "@texture_depth"
-    depth_write: false
-    output: ["@framebuffer_texture"]
-    blending: premultiplied_alpha_blending
-    bind_groups:
-      0:
-        0: "@mat4_model"
-        1: "@mat4_view"
-        2: "@mat4_perspective"
-        3: "@texture_block_array"
-        4: "@sampler"
-        5: "@texture_lightmap"
-        6: "@lightmap_sampler"
-      1: "@bg_translucent"
-
-  debug_hiz_0:
-    shader: hiz_blit_0
-    geometry: "@geo_quad"
-    depth: "@texture_depth"
-    depth_write: false
+    depth_write: true
     output: ["@framebuffer_texture"]
     blending: replace
     bind_groups:
-      0:
-        0: "@texture_hiz_mip_0"
-  debug_hiz_2:
-    shader: hiz_blit_2
-    geometry: "@geo_quad"
-    depth: "@texture_depth"
-    depth_write: false
-    output: ["@framebuffer_texture"]
-    blending: replace
-    bind_groups:
-      0:
-        0: "@texture_hiz_mip_2"
-  debug_hiz_4:
-    shader: hiz_blit_4
-    geometry: "@geo_quad"
-    depth: "@texture_depth"
-    depth_write: false
-    output: ["@framebuffer_texture"]
-    blending: replace
-    bind_groups:
-      0:
-        0: "@texture_hiz_mip_4"
-  debug_hiz_6:
-    shader: hiz_blit_6
-    geometry: "@geo_quad"
-    depth: "@texture_depth"
-    depth_write: false
-    output: ["@framebuffer_texture"]
-    blending: replace
-    bind_groups:
-      0:
-        0: "@texture_hiz_mip_6"
+      1:
+        0: "@texture_block_array"
+        1: "@sampler"
+  # Debug: blit the depth prepass result to the framebuffer as a fullscreen
+  # quad until the slang mesh shaders grow a fragment stage.
+#  debug_depth:
+#    vertex_shader: hiz_blit_0
+#    geometry: "@geo_quad"
+#    output: ["@framebuffer_texture"]
+#    blending: replace
+#    bind_groups:
+#      0:
+#        0: "@texture_depth_debug"
