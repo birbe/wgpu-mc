@@ -32,6 +32,72 @@ use crate::texture::TextureAndView;
 static CAMERA_PROJECTION: parking_lot::Mutex<Option<[f32; 16]>> = parking_lot::Mutex::new(None);
 static CAMERA_VIEW: parking_lot::Mutex<Option<[f32; 16]>> = parking_lot::Mutex::new(None);
 
+/// Translate a WGSL fragment entry point to MSL for the passthrough Metal
+/// pipeline. The mesh stage is passthrough MSL as well, so wgpu cannot reflect
+/// either stage's interface; this deliberately skips full validation.
+fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
+    let module = naga::front::wgsl::parse_str(source).ok()?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::empty(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .ok()?;
+
+    // wgpu-hal counts native resource slots per shader stage. Group 0 is the
+    // task/mesh intrinsics layout (not visible to the fragment stage), so the
+    // fragment's own group 1 bindings start at native slot 0.
+    let mut resources = naga::back::msl::BindingMap::default();
+    resources.insert(
+        naga::ResourceBinding {
+            group: 1,
+            binding: 0,
+        },
+        naga::back::msl::BindTarget {
+            texture: Some(0),
+            ..Default::default()
+        },
+    );
+    resources.insert(
+        naga::ResourceBinding {
+            group: 1,
+            binding: 1,
+        },
+        naga::back::msl::BindTarget {
+            sampler: Some(naga::back::msl::BindSamplerTarget::Resource(0)),
+            ..Default::default()
+        },
+    );
+    let mut per_entry = naga::back::msl::EntryPointResourceMap::default();
+    per_entry.insert(
+        entry.to_string(),
+        naga::back::msl::EntryPointResources {
+            resources,
+            ..Default::default()
+        },
+    );
+    let options = naga::back::msl::Options {
+        per_entry_point_map: per_entry,
+        ..Default::default()
+    };
+    let pipeline_options = naga::back::msl::PipelineOptions {
+        entry_point: Some((naga::ShaderStage::Fragment, entry.to_string())),
+        ..Default::default()
+    };
+    let (msl, _) =
+        naga::back::msl::write_string(&module, &info, &options, &pipeline_options).ok()?;
+
+    // Slang emits TEXCOORD/TEXCOORD_n for the mesh varyings; naga emits
+    // user(locN) for fragment inputs. Align the names so Metal links them.
+    Some(
+        msl.replace("user(loc0)", "user(TEXCOORD)")
+            .replace("user(loc1)", "user(TEXCOORD_1)")
+            .replace("user(loc2)", "user(TEXCOORD_2)")
+            .replace("user(loc3)", "user(TEXCOORD_3)")
+            .replace("user(loc4)", "user(TEXCOORD_4)"),
+    )
+}
+
 /// `id` matches the host's matrix ids: 0 = projection, 2 = view.
 pub fn set_camera_matrix(id: u32, matrix: [f32; 16]) {
     match id {
@@ -301,36 +367,40 @@ impl RenderGraph {
             }
 
             let mut owned_layouts_iter = owned_bind_group_layouts.iter();
-            let bind_group_layouts = pipeline_config
+            let max_slot = pipeline_config
                 .bind_groups
-                .iter()
-                .map(|(_slot, def)| match def {
-                    BindGroupDef::Entries(_) => Some(owned_layouts_iter.next().unwrap()),
-                    BindGroupDef::Resource(resource) => {
-                        Some(match (&resource[..], &custom_bind_groups) {
-                            ("@bg_ssbo_chunks", _) => wm.bind_group_layouts.get("ssbo").unwrap(),
-                            ("@bg_translucent", _) => {
-                                wm.bind_group_layouts.get("ssbo_translucent").unwrap()
+                .keys()
+                .copied()
+                .max()
+                .unwrap_or(0) as usize;
+            let mut bind_group_layouts: Vec<Option<&wgpu::BindGroupLayout>> =
+                vec![None; max_slot + 1];
+            for (slot, def) in &pipeline_config.bind_groups {
+                let layout = match def {
+                    BindGroupDef::Entries(_) => owned_layouts_iter.next().unwrap(),
+                    BindGroupDef::Resource(resource) => match (&resource[..], &custom_bind_groups) {
+                        ("@bg_ssbo_chunks", _) => wm.bind_group_layouts.get("ssbo").unwrap(),
+                        ("@bg_translucent", _) => {
+                            wm.bind_group_layouts.get("ssbo_translucent").unwrap()
+                        }
+                        ("@bg_entity", _) => wm.bind_group_layouts.get("entity").unwrap(),
+                        (_, Some(custom)) => {
+                            if let Some(entry) = custom.get(resource) {
+                                entry
+                            } else {
+                                unimplemented!("{}", resource)
                             }
-                            ("@bg_entity", _) => wm.bind_group_layouts.get("entity").unwrap(),
-                            (_, Some(custom)) => {
-                                if let Some(entry) = custom.get(resource) {
-                                    entry
-                                } else {
-                                    unimplemented!("{}", resource)
-                                }
-                            }
-                            (_, None) => unimplemented!(),
-                        })
-                    }
-                })
-                .collect::<Vec<Option<&wgpu::BindGroupLayout>>>();
+                        }
+                        (_, None) => unimplemented!(),
+                    },
+                };
+                bind_group_layouts[*slot as usize] = Some(layout);
+            }
 
             let wm_bind_groups = pipeline_config
                 .bind_groups
                 .iter()
-                .enumerate()
-                .map(|(vec_index, (slot, def))| match def {
+                .map(|(slot, def)| match def {
                     BindGroupDef::Entries(entries) => {
                         let entries = entries
                             .iter()
@@ -343,7 +413,7 @@ impl RenderGraph {
                         let bind_group =
                             wm.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: None,
-                                layout: bind_group_layouts[vec_index].as_ref().unwrap(),
+                                layout: bind_group_layouts[*slot as usize].as_ref().unwrap(),
                                 entries: &entries,
                             });
 
@@ -465,14 +535,8 @@ impl RenderGraph {
                 // shaders/<name>.slang to shaders/gen/<name>.msl and exports
                 // the path as WGPUMC_SLANG_MSL_<STEM>. The raw MSL is passed
                 // straight through to the Metal backend; there is no WGSL
-                // fallback.
-                if !pipeline_config.output.is_empty() {
-                    log::error!(
-                        "mesh pipeline {pipeline_name} declares color outputs; \
-                         slang mesh shaders are depth-only for now"
-                    );
-                    continue;
-                }
+                // fallback. The colour fragment stage stays in WGSL and is
+                // loaded separately below.
                 // The path is baked in at compile time by build.rs; build-script
                 // env vars are invisible to std::env::var at runtime.
                 let msl_path: Option<&str> = match mesh_shader_name {
@@ -513,15 +577,87 @@ impl RenderGraph {
                         )
                 };
 
-                // Mesh pipelines bind the slang TaskInput layout directly —
-                // the yaml bind_groups are ignored. The bind group itself is
-                // supplied by the scene's MeshShaderRenderer at draw time.
+                // Mesh pipelines reserve group 0 for the engine's
+                // @bg_mesh_intrinsics bind group (TaskInput + Hi-Z). Fragment
+                // bind groups are declared by the pipeline config starting at
+                // group 1.
+                if bind_group_layouts.first().and_then(|layout| *layout).is_some() {
+                    log::error!(
+                        "mesh pipeline {pipeline_name}: bind group 0 is reserved for @bg_mesh_intrinsics"
+                    );
+                    continue;
+                }
+
+                // The fragment stage is authored in WGSL and compiled to MSL
+                // here. Both stages are passthrough MSL, so wgpu does not try to
+                // cross-validate their interfaces (the mesh stage exposes none).
+                let fragment_module = if pipeline_config.output.is_empty() {
+                    None
+                } else {
+                    let frag_name = pipeline_config
+                        .frag_shader
+                        .as_deref()
+                        .unwrap_or("terrain_viewer");
+                    let path = ResourcePath(format!("wgpu_mc:shaders/{frag_name}.wgsl"));
+                    let Some(source) = wm.mc.resource_provider.get_bytes(&path) else {
+                        log::error!(
+                            "failed to load fragment shader for mesh pipeline {pipeline_name}"
+                        );
+                        continue;
+                    };
+                    let Ok(source) = std::str::from_utf8(&source) else {
+                        log::error!(
+                            "fragment shader for mesh pipeline {pipeline_name} is not UTF-8"
+                        );
+                        continue;
+                    };
+                    let Some(msl) = wgsl_fragment_to_msl(source, "frag") else {
+                        log::error!(
+                            "failed to compile fragment shader for mesh pipeline {pipeline_name}"
+                        );
+                        continue;
+                    };
+                    // SAFETY: the MSL is generated by naga from our own WGSL
+                    // shader and is never user-supplied.
+                    Some(unsafe {
+                        wm.gpu
+                            .device
+                            .create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(&label),
+                                    entry_points: std::borrow::Cow::Owned(vec![
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "frag".into(),
+                                            workgroup_size: (0, 0, 0),
+                                        },
+                                    ]),
+                                    msl: Some(msl.into()),
+                                    ..Default::default()
+                                },
+                            )
+                    })
+                };
+                let fragment = fragment_module
+                    .as_ref()
+                    .map(|module| wgpu::FragmentState {
+                        module,
+                        entry_point: Some("frag"),
+                        compilation_options: Default::default(),
+                        targets: &fragment_targets,
+                    });
+
+                // Group 0 is the mesh intrinsics layout; the yaml bind groups
+                // follow at their declared slots (starting at 1).
                 let task_layout =
                     crate::render::mesh::task_shader_bind_group_layout(&wm.gpu.device);
+                let mut mesh_layouts: Vec<Option<&wgpu::BindGroupLayout>> =
+                    Vec::with_capacity(bind_group_layouts.len() + 1);
+                mesh_layouts.push(Some(&task_layout));
+                mesh_layouts.extend_from_slice(&bind_group_layouts[1..]);
                 let layout = wm.gpu.device.create_pipeline_layout(
                     &wgpu::PipelineLayoutDescriptor {
-                        label: Some("mesh task input layout"),
-                        bind_group_layouts: &[Some(&task_layout)],
+                        label: Some("mesh intrinsics + fragment layout"),
+                        bind_group_layouts: &mesh_layouts,
                         immediate_size: 0,
                     },
                 );
@@ -548,7 +684,7 @@ impl RenderGraph {
                     primitive,
                     depth_stencil,
                     multisample: Default::default(),
-                    fragment: None,
+                    fragment,
                     multiview: None,
                     cache: None,
                 })
@@ -1002,6 +1138,26 @@ impl RenderGraph {
                     scene.section_table.count()
                 );
                 pass.set_bind_group(0, &mesh_shader.task_shader_bind_group, &[]);
+                // Fragment bind groups are user-declared in the pipeline config
+                // and must not overlap group 0 (mesh intrinsics).
+                for (index, bind_group) in &bound_pipeline.bind_groups {
+                    if *index == 0 {
+                        continue;
+                    }
+                    match bind_group {
+                        WmBindGroup::Custom(bind_group) => {
+                            pass.set_bind_group(*index, bind_group, &[])
+                        }
+                        WmBindGroup::Resource(name) => match &name[..] {
+                            "@bg_ssbo_chunks" => {
+                                pass.set_bind_group(*index, &scene.chunk_buffer.bind_group, &[]);
+                            }
+                            _ => log::warn!(
+                                "mesh pipeline {pipeline_name} references resource {name}; not bound"
+                            ),
+                        },
+                    }
+                }
                 pass.draw_mesh_tasks(scene.section_table.count(), 1, 1);
             } else {
                 log::warn!("mesh pipeline {pipeline_name} but scene.mesh_shader is None");

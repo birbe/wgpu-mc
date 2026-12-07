@@ -181,9 +181,9 @@ struct AppState {
     saved_camera: Option<Camera>,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
+    /// When the last "previous frame time" line was printed to the console.
+    last_frame_report: Instant,
     frame: u64,
-    /// Fullscreen quad (clip-space) for the debug depth blit.
-    quad_buffer: wgpu::Buffer,
 }
 
 impl AppState {
@@ -226,8 +226,13 @@ impl AppState {
 
     fn prepare(&mut self) {
         let now = Instant::now();
+        let frame_ms = (now - self.last_frame).as_secs_f64() * 1000.0;
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
+        if now.duration_since(self.last_frame_report).as_secs_f32() >= 1.0 {
+            self.last_frame_report = now;
+            println!("frame time: {frame_ms:.2} ms");
+        }
         self.update_camera(dt);
 
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
@@ -328,10 +333,25 @@ impl AppState {
                 label: Some("occlusion pass + depth debug"),
             });
         {
-            // Occlusion pass: Hi-Z test every section and record visibility.
+            // Occlusion pass: Hi-Z test every section, record visibility for
+            // next frame, and draw the surviving solid/cutout geometry with
+            // the WGSL fragment stage.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("occlusion pass"),
-                color_attachments: &[],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.55,
+                            g: 0.72,
+                            b: 0.92,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
@@ -349,37 +369,6 @@ impl AppState {
         }
         if let Some(mesh_shader) = &self.scene.mesh_shader {
             mesh_shader.finish_frame(&mut encoder);
-        }
-        {
-            // Color pass: visualise the depth buffer until the slang mesh
-            // shaders grow a fragment stage.
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("depth debug blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.55,
-                            g: 0.72,
-                            b: 0.92,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.graph.render_debug_quad_into_pass(
-                &mut pass,
-                "debug_depth",
-                &self.quad_buffer,
-                6,
-            );
         }
         self.wm.gpu.queue.submit([encoder.finish()]);
     }
@@ -598,7 +587,7 @@ impl ApplicationHandler for App {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
             alpha_mode: caps.alpha_modes[0],
             color_space: wgpu::SurfaceColorSpace::Auto,
             view_formats: vec![],
@@ -712,19 +701,6 @@ impl ApplicationHandler for App {
                 ResourceBacking::Buffer(Arc::new(buffer), BufferBindingType::Uniform),
             );
         }
-        // The scene's depth texture, bound so the debug blit can display what
-        // the mesh-shader prepass wrote.
-        resources.insert(
-            "@texture_depth_debug".to_string(),
-            ResourceBacking::Texture2D(Arc::new(wgpu_mc::texture::TextureAndView {
-                view: scene
-                    .depth_texture
-                    .create_view(&wgpu::TextureViewDescriptor::default()),
-                texture: scene.depth_texture.clone(),
-                format: wgpu::TextureFormat::Depth32Float,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            })),
-        );
         let graph = RenderGraph::new(
             &wm,
             shader_pack,
@@ -741,30 +717,6 @@ impl ApplicationHandler for App {
             "terrain_depth pipeline: {}",
             graph.has_pipeline("terrain_depth")
         );
-        // Fullscreen quad in clip space (two CCW triangles).
-        let quad_verts: [[f32; 2]; 6] = [
-            [-1.0, -1.0],
-            [1.0, -1.0],
-            [-1.0, 1.0],
-            [1.0, -1.0],
-            [1.0, 1.0],
-            [-1.0, 1.0],
-        ];
-        let quad_buffer = wm
-            .gpu
-            .device
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: Some("debug quad"),
-                size: std::mem::size_of_val(&quad_verts) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: true,
-            });
-        quad_buffer
-            .slice(..)
-            .get_mapped_range_mut()
-            .expect("quad buffer map")
-            .copy_from_slice(bytemuck::cast_slice(&quad_verts));
-        quad_buffer.unmap();
         let camera = Camera::from_spawn(&spawn);
         eprintln!(
             "spawn at {:?} yaw={} pitch={} (world: {})",
@@ -787,8 +739,8 @@ impl ApplicationHandler for App {
             keys: HashSet::new(),
             focused: false,
             last_frame: Instant::now(),
+            last_frame_report: Instant::now(),
             frame: 0,
-            quad_buffer,
         });
         if let Some(state) = &self.state {
             state.window.set_title(&state.caption());
@@ -818,23 +770,6 @@ impl ApplicationHandler for App {
                     if let Some(mesh_shader) = &mut state.scene.mesh_shader {
                         mesh_shader.refresh_hiz_source(&state.wm.gpu, &state.scene.depth_texture);
                     }
-                    // The old depth texture was destroyed; rebind the debug
-                    // blit to the new one.
-                    state.graph.update_texture_resource(
-                        &state.wm.gpu.device,
-                        "@texture_depth_debug",
-                        ResourceBacking::Texture2D(Arc::new(
-                            wgpu_mc::texture::TextureAndView {
-                                view: state
-                                    .scene
-                                    .depth_texture
-                                    .create_view(&wgpu::TextureViewDescriptor::default()),
-                                texture: state.scene.depth_texture.clone(),
-                                format: wgpu::TextureFormat::Depth32Float,
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                            },
-                        )),
-                    );
                 }
             }
             WindowEvent::KeyboardInput {

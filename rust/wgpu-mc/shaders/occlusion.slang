@@ -45,6 +45,10 @@ struct ProjectedBounds
     uint2 minPx;
     uint2 maxPx;
     float closest;
+    /// Number of AABB corners behind the eye plane. A non-zero, non-eight
+    /// count means the projected front corners do not bound the visible
+    /// portion, so Hi-Z must not reject the section.
+    int behind;
 }
 
 ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx)
@@ -53,6 +57,7 @@ ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx)
     b.minPx = uint2(0xFFFFFFFF, 0xFFFFFFFF);
     b.maxPx = uint2(0, 0);
     b.closest = 0.0;
+    b.behind = 0;
 
     [unroll]
     for (int c = 0; c < 8; c++)
@@ -72,6 +77,10 @@ ProjectedBounds projectAABB(float4x4 mvp, float3 mn, float3 mx)
             b.minPx = min(b.minPx, px);
             b.maxPx = max(b.maxPx, px);
             b.closest = max(b.closest, clip.z / clip.w);
+        }
+        else
+        {
+            b.behind++;
         }
     }
     return b;
@@ -135,17 +144,26 @@ void taskMain(
         bool frustumCheck = frustumVisible(params.viewProjection, mn, mx);
         if(frustumCheck) {
             ProjectedBounds aabb = projectAABB(params.viewProjection, mn, mx);
-            currentlyVisible = hizTest(hizChain, aabb.minPx, aabb.maxPx, aabb.closest);
+            if(aabb.behind == 8) {
+                // Entirely behind the eye; the frustum test should normally
+                // catch this, but keep it explicit.
+                currentlyVisible = false;
+            } else if(aabb.behind > 0) {
+                // The box crosses the eye/near plane. Its front corners do not
+                // bound the visible portion's nearest depth, so do not let the
+                // section Hi-Z test reject it against its own geometry.
+                currentlyVisible = true;
+            } else {
+                currentlyVisible = hizTest(hizChain, aabb.minPx, aabb.maxPx, aabb.closest);
+            }
         }
+        //Set the visibility for the buffer
         if(currentlyVisible && section.solidQuadCount + section.cutoutQuadCount > 0) {
+            currentVisibility[slot / 32].or(1 << (slot & 31));
             gPayload.info = section;
             DispatchMesh((section.solidQuadCount + section.cutoutQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
         }
     }
-
-    uint visibilityBit = currentlyVisible ? 1 : 0 ;
-    //Set the visibility for the buffer
-    currentVisibility[slot / 32].or((visibilityBit) << (slot & 31));
 }
 
 groupshared uint quadCount;
@@ -191,6 +209,16 @@ void meshMain(
     // projection below; track how many so the degenerate cases can be
     // handled explicitly instead of testing a meaningless rect.
     uint behind = 0;
+    // Per-quad frustum test, using the same homogeneous clip planes as the
+    // section-level test. The AABB test can't help here because each mesh
+    // thread has one quad, so accumulate the four vertex signs directly.
+    bool anyFront = false;
+    bool allLeft = true;
+    bool allRight = true;
+    bool allBottom = true;
+    bool allTop = true;
+    bool allNear = true;
+    bool allFar = true;
 
     if (validQuad)
     {
@@ -222,6 +250,13 @@ void meshMain(
                 + float3(flags & 1, (flags >> 1) & 1, (flags >> 2) & 1) * 256.0
             ) * (1.0 / 16.0);
             float4 clip = mul(params.viewProjection, float4(origin + local, 1.0));
+            anyFront = anyFront || clip.w > 0.0;
+            allLeft = allLeft && (clip.x + clip.w < 0.0);
+            allRight = allRight && (clip.w - clip.x < 0.0);
+            allBottom = allBottom && (clip.y + clip.w < 0.0);
+            allTop = allTop && (clip.w - clip.y < 0.0);
+            allFar = allFar && (clip.z < 0.0);
+            allNear = allNear && (clip.w - clip.z < 0.0);
             if (clip.w > 1.0e-6)
             {
                 float2 ndc = clip.xy / clip.w;
@@ -239,13 +274,16 @@ void meshMain(
         }
     }
 
+    bool frustumPass = validQuad && anyFront
+        && !(allLeft || allRight || allBottom || allTop || allNear || allFar);
+
     // The Hi-Z rect is only meaningful when every vertex projects. Quads
     // entirely behind the eye are invisible (the sentinel bounds would
     // otherwise wrap into a trivially-passing hizTest). Quads straddling the
     // near plane project to a distorted footprint, so pass them without a
     // test — they sit at the eye and are effectively never occluded.
     bool hizPass = false;
-    if (validQuad)
+    if (frustumPass)
     {
         if (behind == 4)
         {

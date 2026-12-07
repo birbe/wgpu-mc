@@ -27,10 +27,9 @@ void taskMain(
     // bring-up. (Rejections are recorded by the occlusion pass, which tests
     // every section — recording here too would double-count.)
     bool frustumPass = frustumVisible(params.viewProjection, mn, mx);
-    bool wasVisible = (previousVisibility[slot / 32] >> (slot & 31)) == 1;
+    bool wasVisible = (previousVisibility[slot / 32] & (1u << (slot & 31))) != 0;
 
-    //if(section.valid == 1 && frustumPass && wasVisible && section.solidQuadCount + section.cutoutQuadCount > 0) {
-    if(true) {
+    if(section.valid == 1 && frustumPass && wasVisible && section.solidQuadCount + section.cutoutQuadCount > 0) {
         DispatchMesh((section.solidQuadCount + section.cutoutQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
     }
 }

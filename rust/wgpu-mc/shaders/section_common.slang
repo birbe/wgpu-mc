@@ -65,9 +65,17 @@ public static const uint QUADS_PER_MESH_WORKGROUP = MESH_THREADS_PER_WORKGROUP *
 // corner is behind the eye plane or the projected bounds miss the viewport.
 public bool frustumVisible(float4x4 mvp, float3 mn, float3 mx)
 {
-    float3 ndcMin = float3(1e30, 1e30, 1e30);
-    float3 ndcMax = float3(-1e30, -1e30, -1e30);
-    int behind = 0;
+    // Homogeneous clip-space plane tests. Reject only when every corner is
+    // outside the same plane, so a box that contains the eye or crosses the
+    // near plane is kept. (The old version divided by w and dropped corners
+    // with w <= 0, which could reject the box containing the camera.)
+    bool anyFront = false;
+    bool allLeft = true;
+    bool allRight = true;
+    bool allBottom = true;
+    bool allTop = true;
+    bool allNear = true;
+    bool allFar = true;
     [unroll]
     for (int c = 0; c < 8; c++)
     {
@@ -76,20 +84,21 @@ public bool frustumVisible(float4x4 mvp, float3 mn, float3 mx)
             (c & 2) != 0 ? mx.y : mn.y,
             (c & 4) != 0 ? mx.z : mn.z);
         float4 clip = mul(mvp, float4(corner, 1.0));
-        if (clip.w > 1.0e-6)
-        {
-            float3 ndc = clip.xyz / clip.w;
-            ndcMin = min(ndcMin, ndc);
-            ndcMax = max(ndcMax, ndc);
-        }
-        else
-        {
-            behind++;
-        }
+
+        anyFront = anyFront || clip.w > 0.0;
+        allLeft = allLeft && (clip.x + clip.w < 0.0);
+        allRight = allRight && (clip.w - clip.x < 0.0);
+        allBottom = allBottom && (clip.y + clip.w < 0.0);
+        allTop = allTop && (clip.w - clip.y < 0.0);
+        // WebGPU clip volume is 0 <= z <= w (the projection's reversed-Z
+        // mapping only swaps near/far, not the volume).
+        allFar = allFar && (clip.z < 0.0);
+        allNear = allNear && (clip.w - clip.z < 0.0);
     }
-    if (behind == 8)
+
+    if (!anyFront)
     {
         return false;
     }
-    return !(ndcMax.x < -1.0 || ndcMin.x > 1.0 || ndcMax.y < -1.0 || ndcMin.y > 1.0);
+    return !(allLeft || allRight || allBottom || allTop || allNear || allFar);
 }

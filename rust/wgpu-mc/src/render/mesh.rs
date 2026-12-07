@@ -1013,8 +1013,6 @@ impl MeshShaderRenderer {
             VISIBILITY_BUFFER_SIZE_BYTES,
         );
 
-        
-
         command_encoder.clear_buffer(
             &self.current_visibility,
             0,

@@ -14,21 +14,20 @@ pipelines:
     depth_write: true
   # Full redraw: every section is Hi-Z tested (section-level in the task
   # shader, quad-level in the mesh shader) and the survivors are recorded into
-  # the current visibility buffer for next frame's prepass. Depth-only, no
-  # color attachment, no fragment stage.
+  # the current visibility buffer for next frame's prepass. Group 0 is reserved
+  # for the engine's @bg_mesh_intrinsics; fragment bind groups start at 1.
   occlusion:
     mesh_shader: occlusion
-    frag_shader: terrain
+    frag_shader: terrain_viewer
     geometry: "@geo_terrain_solid"
     depth: "@texture_depth"
-    depth_write: false
+    depth_write: true
+    output: ["@framebuffer_texture"]
+    blending: replace
     bind_groups:
-      0:
-        0: "@mat4_model"
-        1: "@mat4_view"
-        2: "@mat4_perspective"
-        3: "@texture_block_array"
-        4: "@sampler"
+      1:
+        0: "@texture_block_array"
+        1: "@sampler"
   # Debug: blit the depth prepass result to the framebuffer as a fullscreen
   # quad until the slang mesh shaders grow a fragment stage.
 #  debug_depth:
