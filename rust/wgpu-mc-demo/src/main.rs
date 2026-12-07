@@ -732,6 +732,7 @@ impl AppState {
         set_camera_matrix(2, live_view.to_cols_array());
         set_camera_matrix(0, live_projection.to_cols_array());
         self.scene.sync_mesh_shader(&self.wm);
+        self.scene.animation_time = self.animation_time;
         self.wm.prepare_translucent(&mut self.scene);
         self.frame += 1;
     }
@@ -1301,7 +1302,10 @@ impl ApplicationHandler for App {
             mouse_look: false,
             occluded: false,
             last_frame: Instant::now(),
-            animation_time: 0.0,
+            animation_time: std::env::var("WGPU_MC_ANIMATION_TIME")
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(0.0),
             last_frame_ms: 0.0,
             last_frame_report: Instant::now(),
             frame: 0,
