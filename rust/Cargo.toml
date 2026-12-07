@@ -12,3 +12,16 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
+
+# `rustc_codegen_spirv` is pulled in as a build dependency of `spirv-builder`.
+# Cargo compiles build dependencies with the build-override defaults, which are
+# `opt-level = 0` even in a release build. On Windows that unoptimized backend
+# is extremely slow and can appear to hang while compiling shaders. Build it
+# optimized; the codegen-unit count can stay high here.
+[profile.dev.build-override]
+opt-level = 3
+codegen-units = 256
+
+[profile.release.build-override]
+opt-level = 3
+codegen-units = 256
