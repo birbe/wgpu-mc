@@ -438,6 +438,7 @@ impl Scene {
         }
         self.section_table.flush(&wm.gpu.queue);
         if let Some(mesh_shader) = &mut self.mesh_shader {
+            mesh_shader.sync_animation_buffers(wm);
             mesh_shader.max_quads = Some(self.section_table.max_quads());
         }
     }

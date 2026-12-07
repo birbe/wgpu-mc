@@ -385,6 +385,7 @@ impl GpuFace {
         _light: [u8; 4],
         _ao: [u8; 4],
         skip_ao: bool,
+        depth_bias: bool,
     ) -> Option<Self> {
         let p = |v: usize| -> [u32; 3] {
             [
@@ -457,8 +458,16 @@ impl GpuFace {
             | (((cull_face as u32) & 7) << 2)
             | (((normal_code as u32) & 7) << 5)
             | ((skip_ao as u32) << 8)
-            | (((render_layer as u32) & 3) << 9);
+            | (((render_layer as u32) & 3) << 9)
+            | ((depth_bias as u32) << 11);
         Some(Self { w0, w1, w2, w3 })
+    }
+
+    /// Detail faces whose 1/16-block position was rounded onto a block
+    /// boundary. The shaders pull these slightly toward the camera to avoid
+    /// z-fighting with the full block face underneath them.
+    pub fn depth_bias(self) -> bool {
+        self.w3 & (1 << 11) != 0
     }
 
     pub fn positions(self) -> [[i32; 3]; 4] {
@@ -1126,6 +1135,7 @@ pub fn pack_vertex_words(
     ao: u32,
     color: u32,
     flow: u32,
+    depth_bias: bool,
 ) -> [u32; VERTEX_WORDS] {
     let sx = block_pos[0] * 16 + local_pos[0];
     let sy = block_pos[1] * 16 + local_pos[1];
@@ -1145,7 +1155,7 @@ pub fn pack_vertex_words(
     let w0 = (sx & 0xff) as u32
         | ((sy & 0xff) as u32) << 8
         | ((sz & 0xff) as u32) << 16
-        | ((flags | (normal_code << 3)) << 24);
+        | ((flags | (normal_code << 3) | ((depth_bias as u32) << 6)) << 24);
     let w1 = (uv[0] & 0xffff) | ((uv[1] & 0xffff) << 16);
     let w2 = (sprite_layer & 0xffff) | ((light & 0xff) << 16) | ((ao & 0xff) << 24);
     // The tint is 0x00RRGGBB; the shader reads the four bytes as RGBA, so
@@ -1247,7 +1257,7 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
             };
 
             let words = pack_vertex_words(
-                pos, lp, normal_code, uv, sprite_layer, light, ao, color, 255,
+                pos, lp, normal_code, uv, sprite_layer, light, ao, color, 255, face.depth_bias(),
             );
             sink.write_vertex(vertex_base + v as u32, words, face.render_layer());
             v += 1;
@@ -1419,6 +1429,7 @@ fn emit_fluid_face<S: MeshSink, T: ModelSource, N: NeighborhoodView>(
             ao,
             color,
             flow,
+            false,
         );
         sink.write_vertex(vertex_base + v as u32, words, render_layer);
         v += 1;

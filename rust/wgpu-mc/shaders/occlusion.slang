@@ -79,6 +79,13 @@ struct VertexOut {
 
         VertexOut out;
         out.position = mul(viewProjection, float4(origin + local, 1.0));
+        // Detail faces that collapsed onto a block boundary during the
+        // 1/16-block position quantisation get a tiny bias toward the camera
+        // so they win the depth test against the block face underneath.
+        if ((w[0] & 0x40000000u) != 0u)
+        {
+            out.position.z *= 1.00001;
+        }
         out.uv = float2(w[1] & 0xffff, (w[1] >> 16) & 0xffff);
         uint baseLayer = w[2] & 0xffff;
         resolveAnimation(baseLayer, out.spriteLayer1, out.spriteLayer2, out.spriteBlend);

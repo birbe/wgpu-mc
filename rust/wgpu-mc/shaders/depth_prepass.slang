@@ -94,6 +94,10 @@ void meshMain(
 
         VertexOut out;
         out.position = mul(params.viewProjection, float4(origin + local, 1.0));
+        if ((w & 0x40000000u) != 0u)
+        {
+            out.position.z *= 1.00001;
+        }
         out.uv = float2(w1 & 0xffff, (w1 >> 16) & 0xffff);
         out.spriteLayer = w2 & 0xffff;
         vertices[base + v] = out;

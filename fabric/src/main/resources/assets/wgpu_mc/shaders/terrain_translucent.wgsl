@@ -214,6 +214,11 @@ fn vert(
     var world_pos = pos + vec3<f32>(f32(section_pos.x) * 16.0, f32(section_pos.y) * 16.0, f32(section_pos.z) * 16.0);
 
     vr.pos = mat4_persp * mat4_view * mat4_model * vec4(world_pos, 1.0);
+    // Detail faces rounded onto a block boundary: nudge depth toward the
+    // camera so they do not z-fight the full block face underneath.
+    if ((v1 & 0x40000000u) != 0u) {
+        vr.pos.z *= 1.00001;
+    }
     vr.tex_coords = vec2<f32>(u, v);
     vr.tex_coords2 = vec2(0.0, 0.0);
     vr.sprite_layer = i32(animation.layer1);

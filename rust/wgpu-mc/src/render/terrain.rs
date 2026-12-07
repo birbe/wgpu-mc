@@ -390,6 +390,30 @@ impl MeshShaderRenderer {
         );
     }
 
+    /// Point the task/mesh bind group at the current resource generation's
+    /// animation tables. The renderer is created lazily on the first chunk
+    /// update, which can happen before Minecraft's resources are loaded; the
+    /// fallback one-entry table must be replaced as soon as real textures
+    /// exist, or every animated/statically-indexed sprite reads out of bounds
+    /// (which shows up as temporal texture flicker or wrong sprites).
+    pub fn sync_animation_buffers(&mut self, wm: &WmRenderer) {
+        let Some(current) = wm
+            .mc
+            .texture_manager
+            .textures
+            .get()
+            .and_then(|textures| textures.get(BLOCK_TEXTURES))
+            .and_then(|textures| textures.animation_buffers())
+        else {
+            return;
+        };
+        if Arc::ptr_eq(&current, &self.animation_buffers) {
+            return;
+        }
+        self.animation_buffers = current;
+        self.rebuild_task_bind_group(&wm.gpu);
+    }
+
     /// Resize the depth prepass target (and thereby the Hi-Z chain).
     pub fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) {
         if self.depth_view.texture.width() == width && self.depth_view.texture.height() == height {

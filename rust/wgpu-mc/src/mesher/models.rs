@@ -69,6 +69,39 @@ impl BlockModels {
                                 [0.0, 0.0, 1.0] => 5,
                                 _ => 0,
                             };
+                            // Positions are packed at 1/16-block precision. Detail
+                            // geometry that sits a fraction of that above a block
+                            // boundary (leaf litter at 0.25 model units, for
+                            // example) collapses onto the boundary plane and
+                            // z-fights the block face underneath it. Flag those
+                            // faces so the shaders can nudge their depth toward
+                            // the camera.
+                            let depth_bias = {
+                                let axis = if face.normal.x.abs() > 0.9 {
+                                    Some(0)
+                                } else if face.normal.y.abs() > 0.9 {
+                                    Some(1)
+                                } else if face.normal.z.abs() > 0.9 {
+                                    Some(2)
+                                } else {
+                                    None
+                                };
+                                axis.is_some_and(|axis| {
+                                    let mut on_boundary = true;
+                                    let mut off_grid = false;
+                                    for vertex in &face.vertices {
+                                        let scaled = vertex.position[axis] * 16.0;
+                                        let snapped = scaled.round();
+                                        if snapped != 0.0 && snapped != 16.0 {
+                                            on_boundary = false;
+                                        }
+                                        if (scaled - snapped).abs() > 0.05 {
+                                            off_grid = true;
+                                        }
+                                    }
+                                    on_boundary && off_grid
+                                })
+                            };
                             faces.push(
                                 GpuFace::pack(
                                     positions,
@@ -81,6 +114,7 @@ impl BlockModels {
                                     [0; 4],
                                     [3; 4],
                                     !face.ambient_occlusion,
+                                    depth_bias,
                                 )
                                 .expect("invalid GPU face"),
                             );
