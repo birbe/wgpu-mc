@@ -12,7 +12,8 @@ use cargo_lock::Lockfile;
 /// slangc is located in this order:
 /// 1. the `SLANGC` environment variable
 /// 2. `PATH`
-/// 3. `~/.slang/*/bin/slangc` (highest version wins)
+/// 3. the winget shim directory (`%LOCALAPPDATA%\Microsoft\WinGet\Links`)
+/// 4. `~/.slang/*/bin/slangc` (highest version wins)
 fn compile_slang_shaders(manifest_dir: &Path, slangc: &Path) {
     let shader_dir = manifest_dir.join("shaders");
     let gen_dir = shader_dir.join("gen");
@@ -113,31 +114,62 @@ fn collect_slang_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn find_slangc() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("SLANGC") {
+    // Windows installers name the binary `slangc.exe`; Unix uses `slangc`.
+    // Accept both so the lookup also works from e.g. an MSYS shell.
+    let names = [
+        format!("slangc{}", std::env::consts::EXE_SUFFIX),
+        "slangc".to_string(),
+    ];
+
+    if let Some(path) = std::env::var_os("SLANGC") {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Some(path);
         }
-    }
-
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("slangc");
-            if candidate.is_file() {
-                return Some(candidate);
+        // Allow SLANGC to point at the containing directory.
+        if path.is_dir() {
+            if let Some(found) = find_in_dir(&path, &names) {
+                return Some(found);
             }
         }
     }
 
-    // Fall back to compilers installed under ~/.slang/<version>/bin.
-    let home = std::env::var("HOME").ok()?;
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path_var| std::env::split_paths(&path_var).collect())
+        .unwrap_or_default();
+
+    // winget installs zip packages under its own directory and exposes the
+    // executable through a shim in WinGet\Links. That shim is normally on
+    // PATH, but IDEs started before the install keep a stale environment.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Microsoft/WinGet/Links"));
+    }
+
+    for dir in &dirs {
+        if let Some(found) = find_in_dir(dir, &names) {
+            return Some(found);
+        }
+    }
+
+    // Fall back to the official installer's per-user directory.
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let mut versions: Vec<PathBuf> = std::fs::read_dir(PathBuf::from(home).join(".slang"))
         .ok()?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|dir| dir.join("bin/slangc").is_file())
+        .filter(|dir| dir.join("bin").is_dir())
         .collect();
     versions.sort();
-    versions.pop().map(|dir| dir.join("bin/slangc"))
+    versions
+        .into_iter()
+        .rev()
+        .find_map(|dir| find_in_dir(&dir.join("bin"), &names))
+}
+
+fn find_in_dir(dir: &Path, names: &[String]) -> Option<PathBuf> {
+    names
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 fn main() {
