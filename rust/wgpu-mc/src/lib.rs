@@ -59,6 +59,7 @@ pub mod mesher;
 pub mod render;
 pub mod texture;
 pub mod util;
+pub mod graph;
 
 pub use treeculler::Frustum;
 
@@ -129,7 +130,7 @@ impl WmRenderer {
         let revision = scene.section_storage.revision();
         // The terrain shader works in a frame anchored at the camera section's
         // origin, so the sort camera is the eye position in that same frame.
-        let camera = crate::render::graph::camera_world_position().unwrap_or([
+        let camera = graph::camera_world_position().unwrap_or([
             camera_section.x as f32 * 16.0,
             64.0,
             camera_section.y as f32 * 16.0,

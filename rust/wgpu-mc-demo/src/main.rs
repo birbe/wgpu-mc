@@ -1,11 +1,13 @@
-//! Interactive occlusion test viewer.
+//! Minecraft-style terrain shader playground.
 //!
-//! Loads the `occlusion` world save (a large quartz wall), meshes the sections
-//! around the player, and lets you fly around. Press `P` to pin the camera used
-//! by the Hi-Z occlusion pass: you can then keep flying with the live camera
-//! while the prepass / cull keeps using the pinned viewpoint, which makes it
-//! easy to see what the occlusion pass is removing.
+//! Loads the bundled POC world (all three dimensions), meshes the sections
+//! around the spawn, and renders terrain through the engine's task/mesh
+//! pipeline. An egui HUD switches dimensions, scrubs the time of day (which
+//! regenerates the lightmap) and hot-reloads `graph_viewer.yaml` plus the WGSL
+//! fragment shaders.
 
+mod hud;
+mod lightmap;
 mod world;
 
 use std::collections::{HashMap, HashSet};
@@ -16,25 +18,27 @@ use std::time::Instant;
 use bytemuck::cast_slice;
 use glam::{IVec2, IVec3, Mat4, Vec3, ivec3};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
-use winit::window::CursorGrabMode;
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use winit::window::CursorGrabMode;
 use winit::window::{Window, WindowId};
 
+use wgpu_mc::graph::pack_config::ShaderPackConfig;
+use wgpu_mc::graph::{RenderGraph, ResourceBacking, set_camera_matrix};
 use wgpu_mc::mc::Scene;
 use wgpu_mc::mc::block::{BlockstateKey, ChunkBlockState};
-use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, bake_section};
+use wgpu_mc::mc::chunk::{BlockStateProvider, FLUID_NONE, LightLevel, bake_section};
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
-use wgpu_mc::render::graph::{RenderGraph, ResourceBacking, set_camera_matrix};
-use wgpu_mc::render::shaderpack::ShaderPackConfig;
 use wgpu_mc::wgpu::{self, BufferBindingType};
 use wgpu_mc::{Gpu, WmRenderer};
 
-use world::{Spawn, World};
+use hud::Hud;
+use world::{Dimension, Spawn, World};
 
-const DEFAULT_SAVE: &str = "../../fabric/run/saves/occlusion";
+const DEMO_WORLD: &str = "res/demo_world";
+const DEFAULT_TIME_OF_DAY: f32 = 6000.0;
 
 struct DemoResources;
 
@@ -81,6 +85,75 @@ impl SectionProvider<'_> {
             .iter()
             .any(|index| self.keys.get(*index as usize).copied().flatten().is_some())
     }
+
+    fn block_name(&self, pos: IVec3) -> &str {
+        self.world.block_name_at(pos).unwrap_or("minecraft:air")
+    }
+}
+
+fn parse_dimension(name: &str) -> Option<Dimension> {
+    match name.to_ascii_lowercase().as_str() {
+        "nether" | "the_nether" => Some(Dimension::Nether),
+        "end" | "the_end" => Some(Dimension::End),
+        "overworld" => Some(Dimension::Overworld),
+        _ => None,
+    }
+}
+
+fn is_air_block(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "minecraft:structure_void"
+    )
+}
+
+/// Which vanilla tint slot a block uses. The engine only passes the model's
+/// `tintindex`, so the block name is resolved here to distinguish grass from
+/// leaves and water.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TintKind {
+    Grass,
+    Foliage,
+    Water,
+    None,
+}
+
+fn tint_kind(name: &str) -> TintKind {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    if name.contains("leaves") || name == "vine" || name == "lily_pad" {
+        TintKind::Foliage
+    } else if matches!(
+        name,
+        "grass_block"
+            | "grass"
+            | "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "sugar_cane"
+            | "potted_fern"
+            | "oak_sapling"
+            | "spruce_sapling"
+            | "birch_sapling"
+            | "jungle_sapling"
+            | "acacia_sapling"
+            | "dark_oak_sapling"
+    ) {
+        TintKind::Grass
+    } else if matches!(
+        name,
+        "water"
+            | "flowing_water"
+            | "bubble_column"
+            | "seagrass"
+            | "tall_seagrass"
+            | "kelp"
+            | "kelp_plant"
+    ) {
+        TintKind::Water
+    } else {
+        TintKind::None
+    }
 }
 
 impl BlockStateProvider for SectionProvider<'_> {
@@ -91,16 +164,40 @@ impl BlockStateProvider for SectionProvider<'_> {
         }
     }
 
-    fn get_light_level(&self, _pos: IVec3) -> LightLevel {
-        LightLevel::from_sky_and_block(15, 0)
+    fn get_light_level(&self, local: IVec3) -> LightLevel {
+        let pos = self.section * 16 + local;
+        match self.world.light_at(pos) {
+            Some((sky, block)) => LightLevel::from_sky_and_block(sky, block),
+            // Missing neighbour: match the engine halo default (air + full sky).
+            None => LightLevel::from_sky_and_block(15, 0),
+        }
     }
 
     fn is_section_empty(&self, _rel_pos: IVec3) -> bool {
         !self.non_empty()
     }
 
-    fn get_block_color(&self, _pos: IVec3, _tint_index: i32) -> u32 {
-        0xffff_ffff
+    fn get_block_color(&self, pos: IVec3, _tint_index: i32) -> u32 {
+        let kind = tint_kind(self.block_name(pos));
+        let biome = self.world.biome_tint(pos);
+        match kind {
+            TintKind::Grass => biome.grass_color(),
+            TintKind::Foliage => biome.foliage_color(),
+            TintKind::Water => biome.water_color(),
+            TintKind::None => 0x00ff_ffff,
+        }
+    }
+
+    fn get_fluid(&self, local: IVec3) -> u8 {
+        self.world.fluid_at(self.section * 16 + local)
+    }
+
+    fn get_fluid_tint(&self, local: IVec3) -> u32 {
+        let pos = self.section * 16 + local;
+        match self.world.fluid_at(pos) {
+            FLUID_NONE => 0x00ff_ffff,
+            _ => self.world.biome_tint(pos).water_color(),
+        }
     }
 }
 
@@ -142,7 +239,10 @@ impl Camera {
             self.pos.z - (section.y * 16) as f32,
         );
         let view = Mat4::look_to_rh(eye, self.forward(), Vec3::Y);
-        (view, reversed_perspective(70f32.to_radians(), aspect, 0.05, 512.0))
+        (
+            view,
+            reversed_perspective(70f32.to_radians(), aspect, 0.05, 512.0),
+        )
     }
 }
 
@@ -167,10 +267,207 @@ fn write_matrix(graph: &RenderGraph, wm: &WmRenderer, name: &str, matrix: &Mat4)
     }
 }
 
+/// Mesh every non-empty section of a dimension into the scene. Switching
+/// dimensions clears the scene first and replaces the mesh-shader renderer so
+/// the visibility buffers start fresh.
+fn mesh_dimension(
+    wm: &WmRenderer,
+    scene: &mut Scene,
+    loaded: &LoadedDimension,
+    radius: i32,
+) -> usize {
+    scene.mesh_shader = None;
+    scene.section_storage.clear();
+    scene.section_storage.set_width(radius);
+
+    let mut sections = Vec::new();
+    for (chunk_pos, chunk) in &loaded.world.chunks {
+        for &section_y in chunk.sections.keys() {
+            let pos = ivec3(chunk_pos.x, section_y, chunk_pos.y);
+            let provider = SectionProvider {
+                world: &loaded.world,
+                keys: &loaded.keys,
+                section: pos,
+            };
+            if provider.non_empty() {
+                sections.push(pos);
+            }
+        }
+    }
+
+    let start = Instant::now();
+    for pos in &sections {
+        let provider = SectionProvider {
+            world: &loaded.world,
+            keys: &loaded.keys,
+            section: *pos,
+        };
+        bake_section(*pos, wm, &provider);
+    }
+    wm.finish_chunk_updates(scene);
+    eprintln!(
+        "{}: meshed {} sections in {:?}",
+        loaded.dimension.name(),
+        sections.len(),
+        start.elapsed()
+    );
+    sections.len()
+}
+
+/// Resources the demo supplies to `RenderGraph`. The engine adds the block
+/// texture array and its sampler itself; we add the matrices the graph YAML
+/// references plus the lightmap pair.
+fn graph_resources(
+    gpu: &Gpu,
+    time_of_day: f32,
+    dimension: Dimension,
+) -> HashMap<String, ResourceBacking> {
+    let mut resources = HashMap::new();
+    for name in ["@mat4_model", "@mat4_view", "@mat4_perspective"] {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(name),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        resources.insert(
+            name.to_string(),
+            ResourceBacking::Buffer(Arc::new(buffer), BufferBindingType::Uniform),
+        );
+    }
+
+    let lightmap_sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("lightmap sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 0.0,
+        compare: None,
+        anisotropy_clamp: 1,
+        border_color: None,
+    });
+    resources.insert(
+        "@sampler_lightmap".to_string(),
+        ResourceBacking::Sampler(Arc::new(lightmap_sampler)),
+    );
+    resources.insert(
+        "@texture_lightmap".to_string(),
+        ResourceBacking::Texture2D(Arc::new(lightmap::create(gpu, time_of_day, dimension))),
+    );
+    resources
+}
+
+struct HudInfo {
+    dimension: Dimension,
+    time_of_day: f32,
+    chunks: usize,
+    mesh_sections: usize,
+    frame_ms: f64,
+    radius: i32,
+    status: String,
+}
+
+struct HudAction {
+    dimension: Option<Dimension>,
+    reload: bool,
+    time_of_day: f32,
+}
+
+fn hud_ui(ctx: &egui::Context, info: &HudInfo) -> HudAction {
+    let mut action = HudAction {
+        dimension: None,
+        reload: false,
+        time_of_day: info.time_of_day,
+    };
+    egui::Window::new("Terrain shader playground")
+        .default_pos([12.0, 12.0])
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.horizontal(|ui| {
+                for dimension in Dimension::ALL {
+                    let selected = info.dimension == dimension;
+                    if ui.selectable_label(selected, dimension.name()).clicked() {
+                        action.dimension = Some(dimension);
+                    }
+                }
+            });
+            ui.separator();
+
+            ui.label("Time of day");
+            let mut time = info.time_of_day;
+            ui.add(
+                egui::Slider::new(&mut time, 0.0..=24000.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            let clock = {
+                let hours = (time / 1000.0 + 6.0).rem_euclid(24.0);
+                let hour = hours.floor() as u32;
+                let minute = ((hours - hour as f32) * 60.0).floor() as u32;
+                format!("{hour:02}:{minute:02}")
+            };
+            let phase = if time < 1000.0 || time >= 23000.0 {
+                "sunrise"
+            } else if time < 5000.0 {
+                "morning"
+            } else if time < 7000.0 {
+                "noon"
+            } else if time < 11500.0 {
+                "afternoon"
+            } else if time < 13000.0 {
+                "sunset"
+            } else if time < 18000.0 {
+                "evening"
+            } else {
+                "night"
+            };
+            ui.label(format!("{clock} ({phase})"));
+            action.time_of_day = time;
+
+            if ui.button("Reload graph + shaders").clicked() {
+                action.reload = true;
+            }
+            ui.separator();
+
+            ui.label(format!(
+                "{}: {} chunks, {} mesh sections",
+                info.dimension.name(),
+                info.chunks,
+                info.mesh_sections
+            ));
+            ui.label(format!(
+                "View distance {} chunks · {:.2} ms/frame",
+                info.radius, info.frame_ms
+            ));
+            if !info.status.is_empty() {
+                ui.colored_label(egui::Color32::LIGHT_BLUE, &info.status);
+            }
+            ui.separator();
+            ui.label("Click the terrain to lock the mouse; Esc releases it.");
+            ui.label("WASD / Space / Ctrl move · Shift fast · arrows look");
+        });
+    action
+}
+
+struct LoadedDimension {
+    dimension: Dimension,
+    world: World,
+    spawn: Spawn,
+    keys: Vec<Option<u16>>,
+}
+
 struct AppState {
     /// Whether the window currently has focus (raw mouse deltas apply only
     /// while focused, since device events arrive window-independent).
     focused: bool,
+    /// True while the cursor is grabbed and raw mouse motion drives the camera.
+    mouse_look: bool,
     wm: Arc<WmRenderer>,
     window: Arc<Window>,
     graph: RenderGraph,
@@ -178,23 +475,30 @@ struct AppState {
     surface: Arc<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     camera: Camera,
-    saved_camera: Option<Camera>,
+    dimensions: Vec<LoadedDimension>,
+    active_dimension: Dimension,
+    mesh_sections: usize,
+    time_of_day: f32,
+    lightmap_time: f32,
+    lightmap_dirty: bool,
+    pending_dimension: Option<Dimension>,
+    pending_reload: bool,
+    status: String,
+    hud: Hud,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
+    last_frame_ms: f64,
     /// When the last "previous frame time" line was printed to the console.
     last_frame_report: Instant,
     frame: u64,
+    radius: i32,
 }
 
 impl AppState {
     fn caption(&self) -> String {
-        let mode = if self.saved_camera.is_some() {
-            "occlusion camera PINNED (P to update)"
-        } else {
-            "occlusion camera = live (P to pin)"
-        };
         format!(
-            "wgpu-mc occlusion test — {mode} — WASD move, mouse look, Space/Ctrl up/down"
+            "wgpu-mc terrain playground — {} — click terrain for mouse look, Esc to release",
+            self.active_dimension.name()
         )
     }
 
@@ -222,50 +526,201 @@ impl AppState {
         if self.keys.contains(&KeyCode::ControlLeft) {
             self.camera.pos.y -= speed;
         }
+        let look_speed = 1.6 * dt;
+        if self.keys.contains(&KeyCode::ArrowLeft) {
+            self.camera.yaw -= look_speed;
+        }
+        if self.keys.contains(&KeyCode::ArrowRight) {
+            self.camera.yaw += look_speed;
+        }
+        if self.keys.contains(&KeyCode::ArrowUp) {
+            self.camera.pitch = (self.camera.pitch + look_speed).clamp(-1.55, 1.55);
+        }
+        if self.keys.contains(&KeyCode::ArrowDown) {
+            self.camera.pitch = (self.camera.pitch - look_speed).clamp(-1.55, 1.55);
+        }
+    }
+
+    fn set_mouse_look(&mut self, enabled: bool) {
+        self.mouse_look = enabled;
+        if enabled {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::Locked);
+            self.window.set_cursor_visible(false);
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.keys.clear();
+        }
+    }
+
+    fn apply_pending_actions(&mut self) {
+        if let Some(dimension) = self.pending_dimension.take() {
+            self.switch_dimension(dimension);
+        }
+        if self.pending_reload {
+            self.pending_reload = false;
+            self.reload_graph();
+        }
+        if self.lightmap_dirty {
+            self.refresh_lightmap();
+        }
+    }
+
+    fn switch_dimension(&mut self, dimension: Dimension) {
+        if dimension == self.active_dimension {
+            return;
+        }
+        let index = dimension.index();
+        let wm = Arc::clone(&self.wm);
+        let sections = mesh_dimension(&wm, &mut self.scene, &self.dimensions[index], self.radius);
+        self.mesh_sections = sections;
+        self.active_dimension = dimension;
+        self.camera = Camera::from_spawn(&self.dimensions[index].spawn);
+        self.lightmap_dirty = true;
+        let chunks = self.dimensions[index].world.chunks.len();
+        self.status = if chunks == 0 {
+            format!(
+                "{}: no region data in the bundled save (empty scene)",
+                dimension.name()
+            )
+        } else {
+            format!(
+                "switched to {}: {} chunks, {} mesh sections",
+                dimension.name(),
+                chunks,
+                sections
+            )
+        };
+        eprintln!(
+            "switched to {}: spawn {:?}",
+            dimension.name(),
+            self.camera.pos
+        );
+        self.window.set_title(&self.caption());
+    }
+
+    fn refresh_lightmap(&mut self) {
+        let texture = Arc::new(lightmap::create(
+            &self.wm.gpu,
+            self.time_of_day,
+            self.active_dimension,
+        ));
+        self.graph.update_texture_resource(
+            &self.wm.gpu.device,
+            "@texture_lightmap",
+            ResourceBacking::Texture2D(texture),
+        );
+        self.lightmap_time = self.time_of_day;
+        self.lightmap_dirty = false;
+    }
+
+    fn reload_graph(&mut self) {
+        let manifest_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("res/wgpu_mc/graph_viewer.yaml");
+        let manifest = match std::fs::read_to_string(&manifest_path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.status = format!(
+                    "reload failed: cannot read {}: {error}",
+                    manifest_path.display()
+                );
+                eprintln!("{}", self.status);
+                return;
+            }
+        };
+        let shader_pack: ShaderPackConfig = match serde_yaml::from_str(&manifest) {
+            Ok(config) => config,
+            Err(error) => {
+                self.status = format!("reload failed: graph_viewer.yaml: {error}");
+                eprintln!("{}", self.status);
+                return;
+            }
+        };
+        let resources = graph_resources(&self.wm.gpu, self.time_of_day, self.active_dimension);
+        let graph = RenderGraph::new(
+            &self.wm,
+            shader_pack,
+            resources,
+            None,
+            None,
+            self.config.format,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::CompareFunction::GreaterEqual,
+            wgpu::FrontFace::Ccw,
+        );
+        let occlusion_ok = graph.has_pipeline("occlusion");
+        let depth_ok = graph.has_pipeline("terrain_depth");
+        if !occlusion_ok || !depth_ok {
+            self.status = format!(
+                "reload failed: pipelines (terrain_depth={depth_ok}, occlusion={occlusion_ok}); keeping previous graph"
+            );
+            eprintln!("{}", self.status);
+            return;
+        }
+        self.graph = graph;
+        self.status = "reloaded graph_viewer.yaml + WGSL shaders".to_string();
+        eprintln!("{}", self.status);
     }
 
     fn prepare(&mut self) {
         let now = Instant::now();
-        let frame_ms = (now - self.last_frame).as_secs_f64() * 1000.0;
+        self.last_frame_ms = (now - self.last_frame).as_secs_f64() * 1000.0;
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         if now.duration_since(self.last_frame_report).as_secs_f32() >= 1.0 {
             self.last_frame_report = now;
-            println!("frame time: {frame_ms:.2} ms");
+            println!("frame time: {:.2} ms", self.last_frame_ms);
         }
+
+        self.apply_pending_actions();
         self.update_camera(dt);
+
+        let info = HudInfo {
+            dimension: self.active_dimension,
+            time_of_day: self.time_of_day,
+            chunks: self.dimensions[self.active_dimension.index()]
+                .world
+                .chunks
+                .len(),
+            mesh_sections: self.mesh_sections,
+            frame_ms: self.last_frame_ms,
+            radius: self.radius,
+            status: self.status.clone(),
+        };
+        let action = self.hud.run(
+            &self.window,
+            &self.wm.gpu.device,
+            &self.wm.gpu.queue,
+            [self.config.width, self.config.height],
+            |ctx| hud_ui(ctx, &info),
+        );
+        if let Some(dimension) = action.dimension {
+            self.pending_dimension = Some(dimension);
+        }
+        if action.reload {
+            self.pending_reload = true;
+        }
+        if (action.time_of_day - self.time_of_day).abs() > 0.25 {
+            self.time_of_day = action.time_of_day.rem_euclid(24000.0);
+            self.lightmap_dirty = true;
+        }
 
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         let (live_view, live_projection) = self.camera.matrices(aspect);
         let live_section = self.camera.section();
 
-        // The occlusion pass can use a pinned camera. Both the global culling
-        // matrices and the graph's uniform matrices must describe that camera,
-        // because the prepass rasterises with the graph pipeline.
-        let occlusion_camera = self.saved_camera.unwrap_or(self.camera);
-        let (occ_view, occ_projection) = match self.saved_camera {
-            Some(camera) => camera.matrices(aspect),
-            None => (live_view, live_projection),
-        };
-        let occ_section = occlusion_camera.section();
-        self.scene.camera_section_pos = occ_section;
-        write_matrix(&self.graph, &self.wm, "@mat4_view", &occ_view);
-        write_matrix(&self.graph, &self.wm, "@mat4_perspective", &occ_projection);
-        set_camera_matrix(2, occ_view.to_cols_array());
-        set_camera_matrix(0, occ_projection.to_cols_array());
-        self.scene.sync_mesh_shader(&self.wm);
-        self.frame += 1;
-
-        // Restore the live camera for the actual draw.
+        // The graph's own pipelines render with the live camera.
         self.scene.camera_section_pos = live_section;
         write_matrix(&self.graph, &self.wm, "@mat4_view", &live_view);
         write_matrix(&self.graph, &self.wm, "@mat4_perspective", &live_projection);
         write_matrix(&self.graph, &self.wm, "@mat4_model", &Mat4::IDENTITY);
         set_camera_matrix(2, live_view.to_cols_array());
         set_camera_matrix(0, live_projection.to_cols_array());
+        self.scene.sync_mesh_shader(&self.wm);
+        self.frame += 1;
     }
 
-    fn draw(&mut self, view: &wgpu::TextureView) {
+    fn draw(&mut self, view: &wgpu::TextureView, with_hud: bool) {
         let depth = self
             .scene
             .depth_texture
@@ -290,13 +745,13 @@ impl AppState {
             );
             mesh_shader.clear_rejected(&self.wm.gpu.queue);
         }
-        let mut encoder = self
-            .wm
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("depth prepass + hi-z build"),
-            });
+        let mut encoder =
+            self.wm
+                .gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("depth prepass + hi-z build"),
+                });
         {
             // Depth-only pass: the slang task/mesh shader rasterises the
             // sections that were visible last frame into the depth attachment.
@@ -315,8 +770,12 @@ impl AppState {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.graph
-                .render_terrain_into_pass_named(&self.wm, &mut pass, &self.scene, "terrain_depth");
+            self.graph.render_terrain_into_pass_named(
+                &self.wm,
+                &mut pass,
+                &self.scene,
+                "terrain_depth",
+            );
         }
         if let Some(mesh_shader) = &self.scene.mesh_shader {
             mesh_shader.build_hiz(&self.wm.gpu, &mut encoder);
@@ -325,13 +784,13 @@ impl AppState {
         // occlusion pass cannot be scheduled before the chain is written.
         self.wm.gpu.queue.submit([encoder.finish()]);
 
-        let mut encoder = self
-            .wm
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("occlusion pass + depth debug"),
-            });
+        let mut encoder =
+            self.wm
+                .gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("occlusion pass + depth debug"),
+                });
         {
             // Occlusion pass: Hi-Z test every section, record visibility for
             // next frame, and draw the surviving solid/cutout geometry with
@@ -344,9 +803,9 @@ impl AppState {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.55,
-                            g: 0.72,
-                            b: 0.92,
+                            r: 0.012,
+                            g: 0.014,
+                            b: 0.022,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -364,11 +823,43 @@ impl AppState {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.graph
-                .render_terrain_into_pass_named(&self.wm, &mut pass, &self.scene, "occlusion");
+            self.graph.render_terrain_into_pass_named(
+                &self.wm,
+                &mut pass,
+                &self.scene,
+                "occlusion",
+            );
         }
         if let Some(mesh_shader) = &self.scene.mesh_shader {
             mesh_shader.finish_frame(&mut encoder);
+        }
+        if with_hud {
+            // The egui renderer needs its buffers uploaded before the pass.
+            let command_buffers =
+                self.hud
+                    .update_buffers(&self.wm.gpu.device, &self.wm.gpu.queue, &mut encoder);
+            self.wm.gpu.queue.submit(command_buffers);
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("egui HUD"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    })
+                    .forget_lifetime();
+                self.hud.render(&mut pass);
+            }
         }
         self.wm.gpu.queue.submit([encoder.finish()]);
     }
@@ -387,12 +878,28 @@ impl AppState {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.draw(&view);
+        self.draw(&view, true);
         self.wm.gpu.queue.present(frame);
     }
 
     /// Offscreen one-shot render, used to check the demo without a surface.
     fn shot(&mut self, path: &std::path::Path) {
+        // Automated hooks that exercise the runtime reload/switch paths.
+        if let Ok(dimension) = std::env::var("WGPU_MC_SWITCH_DIMENSION")
+            && let Some(dimension) = parse_dimension(&dimension)
+        {
+            self.pending_dimension = Some(dimension);
+        }
+        if std::env::var_os("WGPU_MC_RELOAD_GRAPH").is_some() {
+            self.pending_reload = true;
+        }
+        if let Ok(shift) = std::env::var("WGPU_MC_TIME_SHIFT")
+            && let Ok(shift) = shift.parse::<f32>()
+        {
+            self.time_of_day = (self.time_of_day + shift * 1000.0).rem_euclid(24000.0);
+            self.lightmap_dirty = true;
+        }
+        self.apply_pending_actions();
         if let Ok(back) = std::env::var("WGPU_MC_SHOT_BACK") {
             let back: f32 = back.parse().unwrap_or(0.0);
             self.camera.pos.z -= back;
@@ -422,10 +929,12 @@ impl AppState {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         // Frame 1 has no previous visibility (everything rejected); frames 2-3
-        // exercise the occlusion pass -> prepass cycle.
-        self.draw(&view);
-        self.draw(&view);
-        self.draw(&view);
+        // exercise the occlusion pass -> prepass cycle. `WGPU_MC_SHOT_HUD=1`
+        // includes the egui overlay in the captured image.
+        let with_hud = std::env::var_os("WGPU_MC_SHOT_HUD").is_some();
+        self.draw(&view, false);
+        self.draw(&view, false);
+        self.draw(&view, with_hud);
 
         let padded = (width * 4).div_ceil(256) * 256;
         let readback = self.wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -479,7 +988,7 @@ impl AppState {
             for x in 0..width {
                 let p = &row[(x * 4) as usize..];
                 let (b, g, r) = (p[0], p[1], p[2]);
-                if !(b == 235 && g == 184 && r == 140) {
+                if r as u32 + g as u32 + b as u32 > 24 {
                     lit += 1;
                 }
                 ppm.extend_from_slice(&[r, g, b]);
@@ -489,7 +998,7 @@ impl AppState {
         readback.unmap();
         std::fs::write(path, &ppm).expect("write shot");
         eprintln!(
-            "wrote {} ({lit} non-sky pixels of {})",
+            "wrote {} ({lit} lit pixels of {})",
             path.display(),
             width * height
         );
@@ -511,7 +1020,7 @@ impl ApplicationHandler for App {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_title("wgpu-mc occlusion test")
+                        .with_title("wgpu-mc terrain playground")
                         .with_inner_size(winit::dpi::LogicalSize::new(1280, 720)),
                 )
                 .expect("window"),
@@ -527,17 +1036,11 @@ impl ApplicationHandler for App {
         // `window` is stored in AppState for the lifetime of the surface, so the
         // raw handles stay valid.
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: Some(
-                window
-                    .display_handle()
-                    .expect("display handle")
-                    .as_raw(),
-            ),
+            raw_display_handle: Some(window.display_handle().expect("display handle").as_raw()),
             raw_window_handle: window.window_handle().expect("window handle").as_raw(),
         };
-        let surface: Arc<wgpu::Surface<'static>> = Arc::new(
-            unsafe { instance.create_surface_unsafe(target) }.expect("surface"),
-        );
+        let surface: Arc<wgpu::Surface<'static>> =
+            Arc::new(unsafe { instance.create_surface_unsafe(target) }.expect("surface"));
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: Default::default(),
             force_fallback_adapter: false,
@@ -554,7 +1057,9 @@ impl ApplicationHandler for App {
         {
             features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         } else {
-            eprintln!("warning: adapter lacks read-write storage textures; occlusion will be disabled");
+            eprintln!(
+                "warning: adapter lacks read-write storage textures; occlusion will be disabled"
+            );
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("wgpu-mc occlusion demo"),
@@ -575,12 +1080,14 @@ impl ApplicationHandler for App {
             .iter()
             .copied()
             .find(|format| *format == wgpu::TextureFormat::Bgra8Unorm)
-            .or_else(|| caps.formats.iter().copied().find(|f| {
-                !matches!(
-                    f,
-                    wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
-                )
-            }))
+            .or_else(|| {
+                caps.formats.iter().copied().find(|f| {
+                    !matches!(
+                        f,
+                        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                    )
+                })
+            })
             .unwrap_or(caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -606,11 +1113,33 @@ impl ApplicationHandler for App {
         wm.init();
 
         eprintln!("loading world from {}", self.save.display());
-        let (world, spawn) = world::load_world(&self.save, self.radius).expect("world load");
+        let mut dimensions = Vec::new();
+        for dimension in Dimension::ALL {
+            let (world, spawn) =
+                world::load_world(&self.save, dimension, self.radius).expect("world load");
+            eprintln!(
+                "{} spawn at {:?} yaw={} pitch={}",
+                dimension.name(),
+                spawn.pos,
+                spawn.yaw,
+                spawn.pitch
+            );
+            dimensions.push(LoadedDimension {
+                dimension,
+                world,
+                spawn,
+                keys: Vec::new(),
+            });
+        }
+
+        // Register the union of every dimension's block palette once, then
+        // resolve each dimension's local palette to engine block indices.
         let mut names = Vec::new();
-        for name in &world.palette {
-            if name != "minecraft:air" && !names.contains(name) {
-                names.push(name.clone());
+        for loaded in &dimensions {
+            for name in &loaded.world.palette {
+                if !is_air_block(name) && !names.contains(name) {
+                    names.push(name.clone());
+                }
             }
         }
         let paths = names
@@ -622,22 +1151,22 @@ impl ApplicationHandler for App {
             .collect::<Vec<_>>();
         let manager = wm.mc.build_blocks(
             &wm,
-            names
-                .iter()
-                .map(|name| name.as_str())
-                .zip(paths.iter()),
+            names.iter().map(|name| name.as_str()).zip(paths.iter()),
         );
-        let keys = world
-            .palette
-            .iter()
-            .map(|name| match name.as_str() {
-                "minecraft:air"
-                | "minecraft:cave_air"
-                | "minecraft:void_air"
-                | "minecraft:structure_void" => None,
-                _ => manager.block_index(name),
-            })
-            .collect::<Vec<_>>();
+        for loaded in &mut dimensions {
+            loaded.keys = loaded
+                .world
+                .palette
+                .iter()
+                .map(|name| {
+                    if is_air_block(name) {
+                        None
+                    } else {
+                        manager.block_index(name)
+                    }
+                })
+                .collect();
+        }
         wm.mc.set_block_manager(manager);
 
         let mut scene = Scene::new(
@@ -649,58 +1178,28 @@ impl ApplicationHandler for App {
             },
         );
         scene.section_storage.set_width(self.radius);
-        scene.hiz_debug = true;
+        scene.hiz_debug = false;
 
-        let mut sections = Vec::new();
-        for (chunk_pos, chunk) in &world.chunks {
-            for &section_y in chunk.sections.keys() {
-                let pos = ivec3(chunk_pos.x, section_y, chunk_pos.y);
-                let provider = SectionProvider {
-                    world: &world,
-                    keys: &keys,
-                    section: pos,
-                };
-                if provider.non_empty() {
-                    sections.push(pos);
-                }
-            }
-        }
-        eprintln!("meshing {} sections", sections.len());
-        let bake_start = Instant::now();
-        for pos in &sections {
-            let provider = SectionProvider {
-                world: &world,
-                keys: &keys,
-                section: *pos,
-            };
-            bake_section(*pos, &wm, &provider);
-        }
-        wm.finish_chunk_updates(&mut scene);
-        eprintln!(
-            "meshed {} sections in {:?}",
-            sections.len(),
-            bake_start.elapsed()
-        );
+        let active_dimension = std::env::var("WGPU_MC_DIMENSION")
+            .ok()
+            .as_deref()
+            .and_then(parse_dimension)
+            .unwrap_or(Dimension::Overworld);
+        let time_of_day = std::env::var("WGPU_MC_TIME")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(DEFAULT_TIME_OF_DAY)
+            .rem_euclid(24000.0);
+        let active = &dimensions[active_dimension.index()];
+        let mesh_sections = mesh_dimension(&wm, &mut scene, active, self.radius);
 
-        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("res/wgpu_mc/graph_viewer.yaml");
+        let manifest_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("res/wgpu_mc/graph_viewer.yaml");
         let manifest = std::fs::read_to_string(&manifest_path)
             .unwrap_or_else(|_| panic!("{} is missing", manifest_path.display()));
         let shader_pack: ShaderPackConfig =
             serde_yaml::from_str(&manifest).expect("graph_viewer.yaml");
-        let mut resources = HashMap::new();
-        for name in ["@mat4_model", "@mat4_view", "@mat4_perspective"] {
-            let buffer = wm.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(name),
-                size: 64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            resources.insert(
-                name.to_string(),
-                ResourceBacking::Buffer(Arc::new(buffer), BufferBindingType::Uniform),
-            );
-        }
+        let resources = graph_resources(&wm.gpu, time_of_day, active_dimension);
         let graph = RenderGraph::new(
             &wm,
             shader_pack,
@@ -714,10 +1213,11 @@ impl ApplicationHandler for App {
         );
 
         eprintln!(
-            "terrain_depth pipeline: {}",
-            graph.has_pipeline("terrain_depth")
+            "pipelines: terrain_depth={} occlusion={}",
+            graph.has_pipeline("terrain_depth"),
+            graph.has_pipeline("occlusion")
         );
-        let camera = Camera::from_spawn(&spawn);
+        let camera = Camera::from_spawn(&active.spawn);
         eprintln!(
             "spawn at {:?} yaw={} pitch={} (world: {})",
             camera.pos,
@@ -725,7 +1225,11 @@ impl ApplicationHandler for App {
             camera.pitch.to_degrees(),
             self.save.display()
         );
-        eprintln!("controls: WASD move, arrows look, Space/Ctrl up/down, P pin occlusion camera");
+        eprintln!(
+            "controls: WASD move, arrows look, Space/Ctrl up/down, click terrain for mouse look, Esc releases"
+        );
+
+        let hud = Hud::new(&window, &wm.gpu.device, config.format);
 
         self.state = Some(AppState {
             wm,
@@ -735,13 +1239,26 @@ impl ApplicationHandler for App {
             surface,
             config,
             camera,
-            saved_camera: None,
+            dimensions,
+            active_dimension,
+            mesh_sections,
+            time_of_day,
+            lightmap_time: time_of_day,
+            lightmap_dirty: false,
+            pending_dimension: None,
+            pending_reload: false,
+            status: "loaded bundled demo world".to_string(),
+            hud,
             keys: HashSet::new(),
-            focused: false,
+            focused: true,
+            mouse_look: false,
             last_frame: Instant::now(),
+            last_frame_ms: 0.0,
             last_frame_report: Instant::now(),
             frame: 0,
+            radius: self.radius,
         });
+
         if let Some(state) = &self.state {
             state.window.set_title(&state.caption());
         }
@@ -757,6 +1274,7 @@ impl ApplicationHandler for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        let egui_response = state.hud.on_window_event(&state.window, &event);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -783,57 +1301,40 @@ impl ApplicationHandler for App {
             } => match element {
                 ElementState::Pressed => {
                     if code == KeyCode::Escape {
-                        // Toggle the mouse-look grab so the cursor can be
-                        // used again (press Esc once more to re-grab).
-                        if state.focused {
-                            let _ = state.window.set_cursor_grab(CursorGrabMode::None);
-                            state.window.set_cursor_visible(true);
-                            state.focused = false;
-                        } else {
-                            let _ = state.window.set_cursor_grab(CursorGrabMode::Locked);
-                            state.window.set_cursor_visible(false);
-                            state.focused = true;
-                        }
+                        // Toggle mouse-look so the HUD can be used while the
+                        // cursor is released.
+                        let enabled = !state.mouse_look;
+                        state.set_mouse_look(enabled);
+                    } else if !egui_response.consumed {
+                        state.keys.insert(code);
                     }
-                    if code == KeyCode::KeyP {
-                        state.saved_camera = Some(state.camera);
-                        eprintln!(
-                            "pinned occlusion camera at {:?} (yaw {} pitch {})",
-                            state.camera.pos,
-                            state.camera.yaw.to_degrees(),
-                            state.camera.pitch.to_degrees()
-                        );
-                        state.window.set_title(&state.caption());
-                    }
-                    state.keys.insert(code);
                 }
                 ElementState::Released => {
                     state.keys.remove(&code);
                 }
             },
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                // Clicking the terrain re-enters mouse-look; clicks on egui
+                // widgets are consumed by egui and never reach this branch.
+                if !egui_response.consumed && !state.mouse_look {
+                    state.set_mouse_look(true);
+                }
+            }
             WindowEvent::Focused(focused) => {
-                // While focused, raw device mouse deltas drive the camera and
-                // the cursor is hidden + dissociated (winit's Locked grab) so
-                // it can't wander into other apps.
                 state.focused = focused;
-                if focused {
-                    let _ = state.window.set_cursor_grab(CursorGrabMode::Locked);
-                    state.window.set_cursor_visible(false);
-                } else {
-                    let _ = state.window.set_cursor_grab(CursorGrabMode::None);
-                    state.window.set_cursor_visible(true);
+                if !focused {
+                    state.set_mouse_look(false);
                 }
             }
             _ => {}
         }
     }
 
-    fn device_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _id: DeviceId,
-        event: DeviceEvent,
-    ) {
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         // Raw mouse motion: independent of cursor position, window bounds and
         // the pointer-association grab, so it never stalls the way
         // CursorMoved does once the hidden CG cursor leaves the window.
@@ -842,7 +1343,7 @@ impl ApplicationHandler for App {
         else {
             return;
         };
-        if !state.focused {
+        if !state.focused || !state.mouse_look {
             return;
         }
         const SENSITIVITY: f32 = 0.0025;
@@ -862,9 +1363,7 @@ fn main() {
     env_logger::init();
     let save = std::env::var_os("WGPU_MC_WORLD")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_SAVE)
-        });
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(DEMO_WORLD));
     let radius = std::env::var("WGPU_MC_VIEW_DISTANCE")
         .ok()
         .and_then(|value| value.parse().ok())

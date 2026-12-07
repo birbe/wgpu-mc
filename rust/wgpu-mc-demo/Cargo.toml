@@ -19,6 +19,12 @@ pollster = "0.4"
 flate2 = "1"
 glam = "0.29"
 parking_lot = "0.12.1"
+# egui / egui-winit 0.38 target winit 0.30 and egui 0.38.
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-winit = { version = "0.38", default-features = false }
+# Upstream egui-wgpu 0.38 pins wgpu 30; the engine uses wgpu 31. This vendored
+# copy of the released 0.38 source has only the wgpu-31 API renames applied.
+egui-wgpu = { path = "vendor/egui-wgpu", default-features = false }
 
 
 [build-dependencies]

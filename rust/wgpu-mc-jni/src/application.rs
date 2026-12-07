@@ -11,10 +11,8 @@ use wgpu_mc::{
 
 use crate::RENDER_GRAPH;
 use std::collections::HashMap;
-use wgpu_mc::render::{
-    graph::{RenderGraph, ResourceBacking},
-    shaderpack::ShaderPackConfig,
-};
+use wgpu_mc::graph::pack_config::ShaderPackConfig;
+use wgpu_mc::graph::{RenderGraph, ResourceBacking};
 use wgpu_mc::texture::TextureAndView;
 
 pub fn load_shaders(

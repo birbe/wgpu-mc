@@ -9,7 +9,7 @@ use glam::{IVec2, IVec3, ivec2};
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::multipart::StateValue;
 
-use crate::mc::entity::BundledEntityInstances;
+use crate::render::entity::BundledEntityInstances;
 use crate::mc::resource::ResourceProvider;
 use crate::render::pipeline::BLOCK_TEXTURES;
 use crate::render::texture_array::{Sprite, TextureArray, TextureManager};
@@ -22,7 +22,6 @@ use self::resource::ResourcePath;
 pub mod block;
 pub mod chunk;
 pub mod direction;
-pub mod entity;
 pub mod resource;
 /// Take in a block name (not a [ResourcePath]!) and optionally a variant state key, e.g. "facing=north" and format it some way
 /// for example, `minecraft:anvil[facing=north]` or `Block{minecraft:anvil}[facing=north]`
@@ -274,9 +273,9 @@ pub struct Scene {
 
     /// Slot-stable GPU mirror of [`Self::section_storage`] for the task/mesh
     /// shaders (`sections[]` in section_common.slang).
-    pub section_table: crate::render::mesh::SectionTable,
+    pub section_table: crate::render::terrain::SectionTable,
     /// Task/mesh shader renderer; `None` until first used.
-    pub mesh_shader: Option<crate::render::mesh::MeshShaderRenderer>,
+    pub mesh_shader: Option<crate::render::terrain::MeshShaderRenderer>,
 
     pub indirect_buffer: Arc<wgpu::Buffer>,
 
@@ -310,7 +309,7 @@ impl Scene {
         if self.mesh_shader.is_none() {
             let chunk_buffer = Arc::clone(&self.chunk_buffer);
             let section_table = &mut self.section_table;
-            self.mesh_shader = Some(crate::render::mesh::MeshShaderRenderer::new(
+            self.mesh_shader = Some(crate::render::terrain::MeshShaderRenderer::new(
                 wm,
                 section_table,
                 chunk_buffer,
@@ -355,7 +354,7 @@ impl Scene {
                     | wgpu::BufferUsages::INDEX,
                 "ssbo",
             )),
-            section_table: crate::render::mesh::SectionTable::new(&wm.gpu),
+            section_table: crate::render::terrain::SectionTable::new(&wm.gpu),
             mesh_shader: None,
             indirect_buffer: Arc::new(indirect_buffer),
 

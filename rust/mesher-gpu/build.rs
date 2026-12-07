@@ -3,6 +3,6 @@ fn main() {
     // wgpu-mc/src/mesher.rs and is included here. This flag removes the
     // renderer-only half of that file, which cannot compile for SPIR-V.
     println!("cargo:rustc-cfg=mesher_shared_only");
-    println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=../wgpu-mc/src/mesher.rs");
 }

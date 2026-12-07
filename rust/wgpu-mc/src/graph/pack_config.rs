@@ -1,5 +1,6 @@
 //! Serde implementation of the [shaderpack specification](https://github.com/wgpu-mc/shader-spec)
 
+use std::collections::HashMap;
 use linked_hash_map::LinkedHashMap;
 use serde_derive::*;
 
@@ -11,12 +12,20 @@ pub const CONFIG_VERSION_TRIPLE: (u32, u32, u32) = (0, 0, 1);
 pub type Mat3 = [[f32; 3]; 3];
 pub type Mat4 = [[f32; 4]; 4];
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
+struct PassDef {
+    #[serde(flatten)]
+    events: Vec<String>
+}
+
+#[derive(Deserialize, Clone, Debug)]
 pub struct ShaderPackConfig {
     pub version: String,
     pub support: String,
     pub resources: ResourcesConfig,
     pub pipelines: PipelinesConfig,
+    #[serde(default)]
+    pub passes: HashMap<String, PassDef>
 }
 
 impl ShaderPackConfig {
@@ -39,13 +48,13 @@ impl ShaderPackConfig {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 pub struct ResourcesConfig {
     #[serde(flatten)]
     pub resources: LinkedHashMap<String, ShorthandResourceConfig>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum ShorthandResourceConfig {
     Int(i64),
@@ -55,7 +64,7 @@ pub enum ShorthandResourceConfig {
     Longhand(LonghandResourceConfig),
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 pub struct LonghandResourceConfig {
     #[serde(flatten)]
     pub common: CommonResourceConfig,
@@ -64,7 +73,7 @@ pub struct LonghandResourceConfig {
     pub typed: TypeResourceConfig,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 pub struct CommonResourceConfig {
     #[serde(default)]
     pub desc: String,
@@ -73,7 +82,7 @@ pub struct CommonResourceConfig {
     pub show: bool,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TypeResourceConfig {
     Blob {
@@ -117,6 +126,7 @@ pub enum TypeResourceConfig {
     },
     Mat3(Mat3ValueOrMult),
     Mat4(Mat4ValueOrMult),
+    HizChain
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -133,7 +143,7 @@ pub enum Mat4ValueOrMult {
     Mult { mult: Vec<String> },
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 pub struct PipelinesConfig {
     #[serde(flatten)]
     pub pipelines: LinkedHashMap<String, PipelineConfig>,

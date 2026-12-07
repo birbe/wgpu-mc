@@ -9,8 +9,8 @@ use jni::sys::jbyte;
 use jni::{JNIEnv, JavaVM};
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
+use wgpu_mc::graph::RenderGraph;
 use wgpu_mc::mc::resource::{ResourcePath, ResourceProvider};
-use wgpu_mc::render::graph::RenderGraph;
 use wgpu_mc::wgpu;
 
 mod application;

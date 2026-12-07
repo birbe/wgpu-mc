@@ -42,6 +42,38 @@ pub const DIR_COUNT: usize = 6;
 pub const ANY_FACE: u32 = 6;
 pub const NO_TINT: i32 = -1;
 
+/// Halo fluid word layout: model id (bits 16+), amount (bits 8..11), kind
+/// (bits 0..3). Keeping the kind and amount in the same word lets the GPU
+/// mesher compute vanilla-style slopes without a second per-cell buffer.
+#[inline]
+pub const fn pack_fluid_word(model: u32, kind: u8, amount: u8) -> u32 {
+    (model << 16) | (((amount & 0xf) as u32) << 8) | (kind & 0xf) as u32
+}
+
+#[inline]
+pub const fn fluid_kind(word: u32) -> u32 {
+    word & 0xf
+}
+
+#[inline]
+pub const fn fluid_amount(word: u32) -> u32 {
+    (word >> 8) & 0xf
+}
+
+#[inline]
+pub const fn fluid_model_id(word: u32) -> u32 {
+    word >> 16
+}
+
+/// Vanilla's `FluidState.getOwnHeight() * 16`, rounded to the nearest 1/16
+/// block. Amount 8 (a full source block) maps to 14/16; amount 9 (falling) is
+/// the full block.
+#[inline]
+pub const fn fluid_height(amount: u32) -> i32 {
+    let amount = if amount > 9 { 9 } else { amount };
+    ((amount as i32) * 16 + 4) / 9
+}
+
 pub const MAX_PALETTE: usize = 256;
 /// Render layers are addressed by a `u8`, so the hard limit is 256.
 pub const MAX_RENDER_LAYERS: usize = 256;
@@ -1194,6 +1226,357 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
             );
             i += 1;
         }
+    }
+}
+
+/// True when the cell's block model is a full cube. Fluids use this to cull
+/// faces against solid neighbours without pulling in the block render layer.
+#[inline]
+fn fluid_block_is_solid<N: NeighborhoodView, T: ModelSource>(
+    neighborhood: &N,
+    table: &T,
+    pos: [i32; 3],
+) -> bool {
+    let Some(model) = table.model(neighborhood.occlusion_state(pos)) else {
+        return false;
+    };
+    (model.cull_mask & 0x3f) == 0x3f
+}
+
+/// Vanilla `FluidRenderer.getHeight`: the height of a fluid cell, or -1/0 for
+/// solid/air neighbours. Heights are in 1/16 block units.
+#[inline]
+fn fluid_cell_height<N: NeighborhoodView, T: ModelSource>(
+    neighborhood: &N,
+    table: &T,
+    pos: [i32; 3],
+    kind: u32,
+) -> i32 {
+    let word = neighborhood.fluid_state(pos);
+    if fluid_kind(word) == kind {
+        let above = [pos[0], pos[1] + 1, pos[2]];
+        if fluid_kind(neighborhood.fluid_state(above)) == kind {
+            16
+        } else {
+            fluid_height(fluid_amount(word))
+        }
+    } else if fluid_kind(word) != 0 {
+        0
+    } else if fluid_block_is_solid(neighborhood, table, pos) {
+        -1
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn add_weighted_height(sum: &mut i32, weight: &mut i32, height: i32) {
+    if height >= 13 {
+        *sum += height * 10;
+        *weight += 10;
+    } else if height >= 0 {
+        *sum += height;
+        *weight += 1;
+    }
+}
+
+/// Vanilla `FluidRenderer.calculateAverageHeight` for one corner.
+#[inline]
+fn average_fluid_corner(own: i32, a: i32, b: i32, diagonal: i32) -> i32 {
+    if a >= 16 || b >= 16 {
+        return 16;
+    }
+    let mut sum = 0;
+    let mut weight = 0;
+    if a > 0 || b > 0 {
+        if diagonal >= 16 {
+            return 16;
+        }
+        add_weighted_height(&mut sum, &mut weight, diagonal);
+    }
+    add_weighted_height(&mut sum, &mut weight, own);
+    add_weighted_height(&mut sum, &mut weight, b);
+    add_weighted_height(&mut sum, &mut weight, a);
+    if weight == 0 {
+        0
+    } else {
+        (sum + weight / 2) / weight
+    }
+}
+
+#[inline]
+fn fluid_neighbor_open<N: NeighborhoodView, T: ModelSource>(
+    neighborhood: &N,
+    table: &T,
+    pos: [i32; 3],
+    dir: [i32; 3],
+    kind: u32,
+) -> bool {
+    let np = [pos[0] + dir[0], pos[1] + dir[1], pos[2] + dir[2]];
+    if fluid_kind(neighborhood.fluid_state(np)) == kind {
+        return false;
+    }
+    !fluid_block_is_solid(neighborhood, table, np)
+}
+
+/// Emit one fluid quad. The four positions already contain the slope heights;
+/// the winding and UVs match the old fixed-height fluid model.
+#[allow(clippy::too_many_arguments)]
+fn emit_fluid_face<S: MeshSink, T: ModelSource, N: NeighborhoodView>(
+    neighborhood: &N,
+    table: &T,
+    pos: [i32; 3],
+    sink: &mut S,
+    vertex_base: u32,
+    index_base: u32,
+    positions: [[i32; 3]; 4],
+    uv: [[u32; 2]; 4],
+    sprite_layer: u32,
+    normal_code: u32,
+    dir_vec: [i32; 3],
+    color: u32,
+    render_layer: u32,
+) {
+    let mut v = 0;
+    while v < 4 {
+        let lp = positions[v];
+        let (light, ao) = light_and_ao(neighborhood, table, pos, lp, dir_vec);
+        let words = pack_vertex_words(
+            pos,
+            lp,
+            normal_code,
+            uv[v],
+            sprite_layer,
+            light,
+            ao,
+            color,
+        );
+        sink.write_vertex(vertex_base + v as u32, words, render_layer);
+        v += 1;
+    }
+
+    const QUAD_INDICES: [u32; 6] = [1, 3, 0, 2, 3, 1];
+    let mut i = 0;
+    while i < 6 {
+        sink.write_index(
+            index_base + i as u32,
+            vertex_base + QUAD_INDICES[i],
+            render_layer,
+        );
+        i += 1;
+    }
+}
+
+/// Mesh a fluid cell with vanilla-style levels and slopes. `FluidNeighborhood`
+/// supplies the packed `(model, amount, kind)` word; the model's first face
+/// supplies the sprite, render layer and tint index.
+pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodView>(
+    neighborhood: &N,
+    table: &T,
+    block: usize,
+    sink: &mut S,
+    tints: &C,
+    layer: u32,
+) {
+    let pos = index_to_pos(block);
+    let word = neighborhood.fluid_state(pos);
+    let kind = fluid_kind(word);
+    if kind == 0 {
+        return;
+    }
+    let Some(model) = table.model(fluid_model_id(word)) else {
+        return;
+    };
+    let face = table.face(model.face_start as usize);
+    let render_layer = face.render_layer();
+    if layer != u32::MAX && render_layer != layer {
+        return;
+    }
+
+    let sprite_layer = face.sprite_layer();
+    let uv = face.uvs();
+    let tint_index = face.tint_index();
+    let color = if tint_index != NO_TINT {
+        tints.color(
+            block,
+            tint_index as usize,
+            neighborhood.tint_color(),
+        )
+    } else {
+        0xffff_ffff
+    };
+
+    let above = [pos[0], pos[1] + 1, pos[2]];
+    let own = if fluid_kind(neighborhood.fluid_state(above)) == kind {
+        16
+    } else {
+        fluid_height(fluid_amount(word))
+    };
+
+    let north = fluid_cell_height(neighborhood, table, [pos[0], pos[1], pos[2] - 1], kind);
+    let south = fluid_cell_height(neighborhood, table, [pos[0], pos[1], pos[2] + 1], kind);
+    let east = fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2]], kind);
+    let west = fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2]], kind);
+
+    let nw = average_fluid_corner(
+        own,
+        north,
+        west,
+        fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2] - 1], kind),
+    );
+    let sw = average_fluid_corner(
+        own,
+        south,
+        west,
+        fluid_cell_height(neighborhood, table, [pos[0] - 1, pos[1], pos[2] + 1], kind),
+    );
+    let se = average_fluid_corner(
+        own,
+        south,
+        east,
+        fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2] + 1], kind),
+    );
+    let ne = average_fluid_corner(
+        own,
+        north,
+        east,
+        fluid_cell_height(neighborhood, table, [pos[0] + 1, pos[1], pos[2] - 1], kind),
+    );
+
+    if fluid_neighbor_open(neighborhood, table, pos, [0, 1, 0], kind) {
+        let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
+            return;
+        };
+        emit_fluid_face(
+            neighborhood,
+            table,
+            pos,
+            sink,
+            vertex_base,
+            index_base,
+            [
+                [0, nw, 0],
+                [0, sw, 16],
+                [16, se, 16],
+                [16, ne, 0],
+            ],
+            uv,
+            sprite_layer,
+            3,
+            [0, 1, 0],
+            color,
+            render_layer,
+        );
+    }
+
+    if fluid_neighbor_open(neighborhood, table, pos, [0, -1, 0], kind) {
+        let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
+            return;
+        };
+        emit_fluid_face(
+            neighborhood,
+            table,
+            pos,
+            sink,
+            vertex_base,
+            index_base,
+            [
+                [0, 0, 0],
+                [16, 0, 0],
+                [16, 0, 16],
+                [0, 0, 16],
+            ],
+            uv,
+            sprite_layer,
+            4,
+            [0, -1, 0],
+            color,
+            render_layer,
+        );
+    }
+
+    if fluid_neighbor_open(neighborhood, table, pos, [-1, 0, 0], kind) {
+        let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
+            return;
+        };
+        emit_fluid_face(
+            neighborhood,
+            table,
+            pos,
+            sink,
+            vertex_base,
+            index_base,
+            [[0, 0, 16], [0, sw, 16], [0, nw, 0], [0, 0, 0]],
+            uv,
+            sprite_layer,
+            1,
+            [-1, 0, 0],
+            color,
+            render_layer,
+        );
+    }
+
+    if fluid_neighbor_open(neighborhood, table, pos, [1, 0, 0], kind) {
+        let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
+            return;
+        };
+        emit_fluid_face(
+            neighborhood,
+            table,
+            pos,
+            sink,
+            vertex_base,
+            index_base,
+            [[16, 0, 0], [16, ne, 0], [16, se, 16], [16, 0, 16]],
+            uv,
+            sprite_layer,
+            2,
+            [1, 0, 0],
+            color,
+            render_layer,
+        );
+    }
+
+    if fluid_neighbor_open(neighborhood, table, pos, [0, 0, -1], kind) {
+        let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
+            return;
+        };
+        emit_fluid_face(
+            neighborhood,
+            table,
+            pos,
+            sink,
+            vertex_base,
+            index_base,
+            [[0, 0, 0], [0, nw, 0], [16, ne, 0], [16, 0, 0]],
+            uv,
+            sprite_layer,
+            6,
+            [0, 0, -1],
+            color,
+            render_layer,
+        );
+    }
+
+    if fluid_neighbor_open(neighborhood, table, pos, [0, 0, 1], kind) {
+        let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
+            return;
+        };
+        emit_fluid_face(
+            neighborhood,
+            table,
+            pos,
+            sink,
+            vertex_base,
+            index_base,
+            [[16, 0, 16], [16, se, 16], [0, sw, 16], [0, 0, 16]],
+            uv,
+            sprite_layer,
+            5,
+            [0, 0, 1],
+            color,
+            render_layer,
+        );
     }
 }
 

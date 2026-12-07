@@ -1,37 +1,54 @@
-// Fragment shader for the Slang mesh path. The mesh stage (occlusion.slang)
-// emits these five varyings; the fragment stage only samples the block sprite
-// array and applies the packed light/AO/tint.
+// Terrain fragment shader for the Slang task/mesh path (demo).
 //
-// Bind group 0 is reserved for the engine's @bg_mesh_intrinsics (task/mesh
-// inputs and Hi-Z chain). Fragment bind groups are declared by the pipeline in
-// graph_viewer.yaml, starting at group 1.
+// The mesh stage (engine `occlusion.slang`) emits:
+//   @location(0) uv          sprite pixels (0..16 for vanilla sprites)
+//   @location(1) light       packed 0..255 block/sky light (unused)
+//   @location(2) ao          smooth light value (unused)
+//   @location(3) sprite_layer texture-array layer
+//   @location(4) tint        0x00RRGGBB face tint
+//   @location(5) light_coords 16x16 lightmap UV (block, sky)
+//   @location(6) packed_ao   four 2-bit corner AO values + 3-bit normal
+//   @location(7) light_uv    per-corner AO interpolation UV
+//
+// Group 0 is the engine's mesh intrinsics. Group 1 is declared by
+// res/wgpu_mc/graph_viewer.yaml: block array, block sampler, lightmap,
+// lightmap sampler.
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,                         // sprite pixels
-    @location(1) light: f32,                            // 0..255 packed light
-    @location(2) ao: f32,                               // 0..3
+    @location(0) uv: vec2<f32>,
     @interpolate(flat) @location(3) sprite_layer: u32,
     @interpolate(flat) @location(4) tint: u32,
+    @location(5) light_coords: vec2<f32>,
+    @interpolate(flat) @location(6) packed_ao: u32,
+    @location(7) light_uv: vec2<f32>,
 };
 
 @group(1) @binding(0) var t_texture: texture_2d_array<f32>;
 @group(1) @binding(1) var t_sampler: sampler;
+@group(1) @binding(2) var t_lightmap: texture_2d<f32>;
+@group(1) @binding(3) var t_lightmap_sampler: sampler;
+
+// Vanilla's directional face shade. The engine normal codes are
+// 1=west, 2=east, 3=up, 4=down, 5=north, 6=south.
+fn face_shade(code: u32) -> f32 {
+    switch code {
+        case 3u: { return 1.0; }   // up
+        case 4u: { return 0.5; }   // down
+        case 5u, 6u: { return 0.8; } // north / south
+        case 1u, 2u: { return 0.6; } // east / west
+        default: { return 1.0; }
+    }
+}
 
 @fragment
 fn frag(in: VertexOut) -> @location(0) vec4<f32> {
-    // The block array stores one edge-extended sprite per 64px layer.
+    // The block array stores one 64px edge-extended sprite per layer.
     let uv = in.uv * (1.0 / 64.0);
     let tex = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer), -0.5);
-    if (tex.a == 0.0) {
+    if (tex.a < 0.1) {
         discard;
     }
-
-    // pack_vertex_words: low nibble = block light, high nibble = sky light.
-    let block_light = (in.light % 16.0) / 15.0;
-    let sky_light = floor(in.light / 16.0) / 15.0;
-    let light = max(block_light, sky_light) * 0.7 + 0.3;
-    let ao = 0.4 + 0.6 * (in.ao / 3.0);
 
     // The mesher byte-swaps the tint so the low byte is red.
     let tint = vec3<f32>(
@@ -40,5 +57,35 @@ fn frag(in: VertexOut) -> @location(0) vec4<f32> {
         f32((in.tint >> 16u) & 0xffu),
     ) / 255.0;
 
-    return vec4<f32>(tex.rgb * tint * light * ao, tex.a);
+    // Bilinear interpolation of the four 2-bit corner AO values, exactly like
+    // vanilla's per-vertex AO when the quad is rendered.
+    let a0 = f32(in.packed_ao & 3u) / 3.0;
+    let a1 = f32((in.packed_ao >> 2u) & 3u) / 3.0;
+    let a2 = f32((in.packed_ao >> 4u) & 3u) / 3.0;
+    let a3 = f32((in.packed_ao >> 6u) & 3u) / 3.0;
+    let w = clamp(in.light_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let ao = mix(
+        mix(a2, a3, w.x),
+        mix(a1, a0, w.x),
+        w.y,
+    );
+    // Vanilla maps AO 0..3 to a gentle [0.5, 1.0] darkening.
+    let ao_shade = 0.5 + 0.5 * ao;
+
+    let normal_code = (in.packed_ao >> 8u) & 7u;
+    let directional = face_shade(normal_code);
+
+    // light_coords is already (nibble + 0.5) / 16 from the mesh stage. The
+    // 16x16 lightmap is rebuilt on the CPU when the time-of-day changes.
+    let light = textureSampleLevel(
+        t_lightmap,
+        t_lightmap_sampler,
+        in.light_coords,
+        0.0,
+    ).rgb;
+
+    // Block texture, biome/block tint, lightmap and face shading. No sky, fog
+    // or translucent pass: this is a terrain shader playground.
+    let color = tex.rgb * tint * light * ao_shade * directional;
+    return vec4<f32>(color, tex.a);
 }

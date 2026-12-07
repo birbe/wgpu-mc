@@ -64,6 +64,13 @@ pub trait BlockStateProvider {
         FLUID_NONE
     }
 
+    /// Fluid amount (0..9) for this cell; 0 when not a fluid. 8 is a full
+    /// source block, 9 is falling fluid, and 1..7 are flowing levels. The
+    /// mesher uses this for vanilla-style surface slopes.
+    fn get_fluid_amount(&self, _pos: IVec3) -> u8 {
+        0
+    }
+
     /// Biome water tint for this cell. Only consulted for fluid cells.
     fn get_fluid_tint(&self, _pos: IVec3) -> u32 {
         0x00ff_ffff

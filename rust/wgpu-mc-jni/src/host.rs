@@ -4,9 +4,9 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, ReleaseMode};
 use jni::sys::{jboolean, jfloat, jint};
 use jni_fn::jni_fn;
-use wgpu_mc::render::graph::ResourceBacking;
+use wgpu_mc::graph::ResourceBacking;
 
-use crate::{RENDER_GRAPH, RENDERER};
+use crate::{RENDERER, RENDER_GRAPH};
 
 /// Marks whether a GUI screen is open so draw logging can be scoped to the
 /// GUI pass (and its budget reset), without the native side polling Minecraft.
@@ -33,7 +33,7 @@ pub fn setMatrix(mut env: JNIEnv, _class: JClass, id: jint, float_array: JFloatA
     }
 
     // Keep a CPU copy for the terrain frustum even if the graph is not ready.
-    wgpu_mc::render::graph::set_camera_matrix(id as u32, matrix);
+    wgpu_mc::graph::set_camera_matrix(id as u32, matrix);
 
     let (Some(graph), Some(wm)) = (RENDER_GRAPH.get(), RENDERER.get()) else {
         return;

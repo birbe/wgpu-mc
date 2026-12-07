@@ -70,8 +70,13 @@ impl BlockStateProvider for HaloSectionProvider {
     fn get_fluid(&self, pos: IVec3) -> u8 {
         Self::halo_index(pos)
             .and_then(|index| self.fluids.get(index))
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |packed| packed & 0xf)
+    }
+
+    fn get_fluid_amount(&self, pos: IVec3) -> u8 {
+        Self::halo_index(pos)
+            .and_then(|index| self.fluids.get(index))
+            .map_or(0, |packed| (packed >> 4) & 0xf)
     }
 
     fn get_fluid_tint(&self, pos: IVec3) -> u32 {

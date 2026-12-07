@@ -265,7 +265,18 @@ impl ChunkMeshInput {
                     for x in -1..=16 {
                         let local = ivec3(x, y, z);
                         let state = models.state(provider.get_state(local));
-                        let fluid = models.fluid(provider.get_fluid(local));
+                        let fluid_kind = provider.get_fluid(local);
+                        let mut fluid_amount = provider.get_fluid_amount(local);
+                        // Demo providers predate fluid levels; treat an
+                        // unknown amount as a full source block.
+                        if fluid_kind != 0 && fluid_amount == 0 {
+                            fluid_amount = 8;
+                        }
+                        let fluid = super::pack_fluid_word(
+                            models.fluid(fluid_kind),
+                            fluid_kind,
+                            fluid_amount,
+                        );
                         let light = provider.get_light_level(local).byte as u32;
                         let fluid_tint = provider.get_fluid_tint(local) & 0x00ff_ffff;
                         samples[halo_index(local)] = [state, fluid, light, fluid_tint];
