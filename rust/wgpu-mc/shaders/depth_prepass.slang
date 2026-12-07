@@ -19,6 +19,7 @@ void taskMain(
     SectionInfo section = sections[slot];
 
     gPayload.info = section;
+    gPayload.sectionSlot = slot;
 
     float3 mn = float3(section.pos) - params.cameraSection;
     float3 mx = mn + float3(16.0);

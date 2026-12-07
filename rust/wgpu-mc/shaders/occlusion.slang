@@ -110,6 +110,13 @@ bool hizTest(
 
     uint2 lo = minX >> mip;
     uint2 hi = maxX >> mip;
+    // Array layers retain the base texture dimensions, but only this smaller
+    // region contains the generated mip. Odd-size reductions fold remaining
+    // edge pixels into the last valid texel, so clamp shifted coordinates to it.
+    uint2 mipSize = max(params.hizSize >> mip, uint2(1, 1));
+    uint2 last = mipSize - uint2(1, 1);
+    lo = min(lo, last);
+    hi = min(hi, last);
     float d00 = hizChain.Load(int4(lo.x, lo.y, mip, 0));
     float d10 = hizChain.Load(int4(hi.x, lo.y, mip, 0));
     float d01 = hizChain.Load(int4(lo.x, hi.y, mip, 0));
@@ -136,10 +143,9 @@ void taskMain(
 
     bool currentlyVisible = false;
 
-    // Frustum culling: the Hi-Z test is still disabled for bring-up, so the
-    // frustum result alone decides visibility. Rejected sections are recorded
-    // into the rejected list (this pass tests every section, so the list is
-    // complete and not double-counted by the depth prepass).
+    // Test every section against the frustum and Hi-Z. Passing this coarse
+    // test only schedules mesh work; visibility history is written by mesh
+    // workgroups that actually emit at least one surviving quad.
     if(section.valid == 1) {
         bool frustumCheck = frustumVisible(params.viewProjection, mn, mx);
         if(frustumCheck) {
@@ -157,10 +163,9 @@ void taskMain(
                 currentlyVisible = hizTest(hizChain, aabb.minPx, aabb.maxPx, aabb.closest);
             }
         }
-        //Set the visibility for the buffer
         if(currentlyVisible && section.solidQuadCount + section.cutoutQuadCount > 0) {
-            currentVisibility[slot / 32].or(1 << (slot & 31));
             gPayload.info = section;
+            gPayload.sectionSlot = slot;
             DispatchMesh((section.solidQuadCount + section.cutoutQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
         }
     }
@@ -306,6 +311,15 @@ void meshMain(
         InterlockedAdd(quadCount, 1, quadSlot);
     }
     GroupMemoryBarrierWithGroupSync();
+
+    // Multiple mesh workgroups may belong to a section. Only set its bit:
+    // a group with no survivors must not erase another group's acceptance.
+    // finish_frame clears currentVisibility before the next frame uses it.
+    if (svGroupThreadID.x == 0 && quadCount > 0)
+    {
+        uint slot = taskPayloadValue.sectionSlot;
+        currentVisibility[slot / 32].or(1u << (slot & 31));
+    }
 
     SetMeshOutputCounts(quadCount * 4, quadCount * 2);
 

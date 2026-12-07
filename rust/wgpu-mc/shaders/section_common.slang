@@ -54,6 +54,8 @@ public struct TaskParams
 public struct TaskPayload
 {
     public SectionInfo info;
+    // Stable visibility-bit index for the section emitted by the task shader.
+    public uint sectionSlot;
 }
 
 // Each mesh thread handles QUADS_PER_MESH_THREAD quads.
