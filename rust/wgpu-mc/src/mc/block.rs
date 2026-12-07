@@ -275,18 +275,23 @@ impl ModelMesh {
                         })
                         .collect();
 
-                    let unallocated_textures: Vec<(ResourcePath, Vec<u8>)> = unallocated_textures
-                        .iter()
-                        .filter_map(|path| {
-                            resource_provider
-                                .get_bytes(&path.prepend("textures/").append(".png"))
-                                .map(|bytes| (path.clone(), bytes))
-                        })
-                        .collect();
+                    let unallocated_textures: Vec<(ResourcePath, Vec<u8>, Option<Vec<u8>>)> =
+                        unallocated_textures
+                            .iter()
+                            .filter_map(|path| {
+                                let png = path.prepend("textures/").append(".png");
+                                let bytes = resource_provider.get_bytes(&png)?;
+                                let mcmeta = resource_provider
+                                    .get_bytes(&png.append(".mcmeta"))
+                                    .filter(|bytes| !bytes.is_empty());
+                                Some((path.clone(), bytes, mcmeta))
+                            })
+                            .collect();
 
                     if !unallocated_textures.is_empty() {
-                        block_textures
-                            .allocate(unallocated_textures.iter().map(|(path, data)| (path, data)));
+                        block_textures.allocate(unallocated_textures.iter().map(
+                            |(path, data, mcmeta)| (path, data, mcmeta.as_deref()),
+                        ));
                     }
                 };
 

@@ -415,7 +415,9 @@ pub fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
             .replace("user(loc4)", "user(TEXCOORD_4)")
             .replace("user(loc5)", "user(TEXCOORD_5)")
             .replace("user(loc6)", "user(TEXCOORD_6)")
-            .replace("user(loc7)", "user(TEXCOORD_7)"),
+            .replace("user(loc7)", "user(TEXCOORD_7)")
+            .replace("user(loc8)", "user(TEXCOORD_8)")
+            .replace("user(loc9)", "user(TEXCOORD_9)"),
     )
 }
 

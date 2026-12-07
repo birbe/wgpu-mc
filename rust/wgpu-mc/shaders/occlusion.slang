@@ -9,7 +9,7 @@ struct VertexOut {
     float2 uv : TEXCOORD0;          // sprite pixels, from word 1 (see pack_vertex_words)
     float light : TEXCOORD1;        // 0..255 block light, from word 2
     float ao : TEXCOORD2;           // 0..255 ambient occlusion, from word 2
-    nointerpolation uint spriteLayer : TEXCOORD3; // texture array layer, from word 2
+    nointerpolation uint spriteLayer1 : TEXCOORD3; // current texture array layer
     nointerpolation uint tint : TEXCOORD4;        // 0x00RRGGBB byte-swapped, from word 3
     float2 light_coords : TEXCOORD5; // block/sky lightmap coordinates, from word 2
     // Four corner AO values (2 bits each) and the face normal code (3 bits),
@@ -17,6 +17,46 @@ struct VertexOut {
     nointerpolation uint packedAO : TEXCOORD6;
     // Per-vertex quad UV for interpolating the four corner AO values.
     float2 lightUV : TEXCOORD7;
+    nointerpolation uint spriteLayer2 : TEXCOORD8; // next animation frame
+    nointerpolation float spriteBlend : TEXCOORD9; // 0..1 between the two frames
+
+    /// Resolve the base sprite layer to the two animation frames for the
+    /// current game time. Static sprites return the same layer twice.
+    static void resolveAnimation(
+        uint baseLayer,
+        out uint layer1,
+        out uint layer2,
+        out float blend)
+    {
+        layer1 = baseLayer;
+        layer2 = baseLayer;
+        blend = 0.0;
+
+        AnimationEntry entry = animationEntries[baseLayer];
+        if (entry.cycleTicks == 0)
+        {
+            return;
+        }
+
+        float t = fmod(params.gameTime, float(entry.cycleTicks));
+        if (t < 0.0)
+        {
+            t += float(entry.cycleTicks);
+        }
+        uint tickIndex = uint(floor(t));
+        AnimationTick tick = animationTicks[entry.timelineOffset + tickIndex];
+        layer1 = tick.layer1;
+        layer2 = tick.layer2;
+        if ((entry.flags & 1u) != 0u && tick.frameDuration != 0u)
+        {
+            blend = saturate(
+                (t - float(tick.frameStart)) / float(tick.frameDuration));
+        }
+        else
+        {
+            layer2 = layer1;
+        }
+    }
 
     /// Unpack one packed vertex (the 4 words emitted by pack_vertex_words).
     /// `origin` is the section's minimum corner in blocks; the vertex words
@@ -38,7 +78,8 @@ struct VertexOut {
         VertexOut out;
         out.position = mul(viewProjection, float4(origin + local, 1.0));
         out.uv = float2(w[1] & 0xffff, (w[1] >> 16) & 0xffff);
-        out.spriteLayer = w[2] & 0xffff;
+        uint baseLayer = w[2] & 0xffff;
+        resolveAnimation(baseLayer, out.spriteLayer1, out.spriteLayer2, out.spriteBlend);
         out.light = float((w[2] >> 16) & 0xff);
         out.ao = float((w[2] >> 24) & 0xff);
         uint lightByte = (w[2] >> 16) & 0xff;

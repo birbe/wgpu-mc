@@ -488,6 +488,7 @@ impl RenderGraph {
                 view_projection,
                 scene.camera_section_pos,
                 groups_per_section,
+                scene.animation_time,
             );
             mesh_shader.clear_rejected(&wm.gpu.queue);
         }

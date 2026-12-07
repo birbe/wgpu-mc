@@ -503,6 +503,7 @@ struct AppState {
     /// When the last "previous frame time" line was printed to the console.
     last_frame_report: Instant,
     frame: u64,
+    animation_time: f32,
     radius: i32,
 }
 
@@ -678,6 +679,7 @@ impl AppState {
         let now = Instant::now();
         self.last_frame_ms = (now - self.last_frame).as_secs_f64() * 1000.0;
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.animation_time += dt * 20.0;
         self.last_frame = now;
         if now.duration_since(self.last_frame_report).as_secs_f32() >= 1.0 {
             self.last_frame_report = now;
@@ -754,6 +756,7 @@ impl AppState {
                 view_projection,
                 self.scene.camera_section_pos,
                 self.scene.section_table.max_quads().div_ceil(32).max(1),
+                self.animation_time,
             );
             mesh_shader.clear_rejected(&self.wm.gpu.queue);
         }
@@ -1289,6 +1292,7 @@ impl ApplicationHandler for App {
             mouse_look: false,
             occluded: false,
             last_frame: Instant::now(),
+            animation_time: 0.0,
             last_frame_ms: 0.0,
             last_frame_report: Instant::now(),
             frame: 0,

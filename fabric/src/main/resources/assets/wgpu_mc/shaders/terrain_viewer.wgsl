@@ -9,12 +9,14 @@
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,                         // sprite pixels
-    @interpolate(flat) @location(3) sprite_layer: u32,
+    @interpolate(flat) @location(3) sprite_layer1: u32,
     @interpolate(flat) @location(4) tint: u32,
     @location(5) light_coords: vec2<f32>,               // Minecraft lightmap UV
     // Bits 0..7: four 2-bit AO corners. Bits 8..10: face normal code.
     @interpolate(flat) @location(6) packed_ao: u32,
     @location(7) light_uv: vec2<f32>,                   // quad corner UV
+    @interpolate(flat) @location(8) sprite_layer2: u32,
+    @interpolate(flat) @location(9) sprite_blend: f32,
 };
 
 @group(1) @binding(0) var t_texture: texture_2d_array<f32>;
@@ -48,7 +50,9 @@ fn face_shade(normal_code: u32) -> f32 {
 fn frag(in: VertexOut) -> @location(0) vec4<f32> {
     // The block array stores one edge-extended sprite per 64px layer.
     let uv = in.uv * (1.0 / 64.0);
-    let tex = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer), -0.5);
+    let tex1 = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer1), -0.5);
+    let tex2 = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer2), -0.5);
+    let tex = mix(tex1, tex2, in.sprite_blend);
     if (tex.a < 0.05) {
         discard;
     }

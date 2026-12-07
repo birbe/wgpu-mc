@@ -12,8 +12,9 @@ public struct SectionInfo
 }
 
 // Per-frame constants, bound as the default constant buffer. Host packing
-// (render/mesh.rs `FRAME_PARAMS_SIZE`): cameraSection @0, viewProjection @16,
-// hizSize @80, hizMipCount @88.
+// (render/terrain/mod.rs `FRAME_PARAMS_SIZE`): cameraSection @0,
+// viewProjection @16, hizSize @80, hizMipCount @88, meshGroupsPerSection @92,
+// gameTime @96.
 public struct TaskParams
 {
     // World-blocks offset of the camera section's origin; shader-side geometry
@@ -29,6 +30,29 @@ public struct TaskParams
     // handles section g / meshGroupsPerSection, quad base
     // (g % meshGroupsPerSection) * 32. @92.
     public uint meshGroupsPerSection;
+    // Game ticks, including the fractional partial tick. Animated texture
+    // frames are selected/interpolated from this.
+    public float gameTime;
+}
+
+// Animated textures. `animationEntries` is indexed by the sprite's base
+// texture-array layer (the layer stored in the packed vertex). Each entry
+// points at a per-tick timeline; layer1/layer2 are the two atlas layers to
+// blend, and frameStart/frameDuration drive interpolation.
+public struct AnimationEntry
+{
+    public uint timelineOffset;
+    public uint cycleTicks;
+    public uint flags; // bit 0 = interpolate
+    public uint pad;
+}
+
+public struct AnimationTick
+{
+    public uint layer1;
+    public uint layer2;
+    public uint frameStart;
+    public uint frameDuration;
 }
 
 // Explicitly bound resources. wgpu's Metal backend assigns buffers/textures
@@ -46,6 +70,11 @@ public struct TaskParams
 [vk::binding(5, 0)] public StructuredBuffer<uint> sectionQuads;
 [vk::binding(6, 0)] public ConstantBuffer<TaskParams> params;
 [vk::binding(7, 0)] public Texture2DArray<float> hizChain;
+// Animation tables: per-base-layer entries and the flattened per-tick
+// timeline. Both are static for a resource generation; only gameTime changes
+// per frame.
+[vk::binding(8, 0)] public StructuredBuffer<AnimationEntry> animationEntries;
+[vk::binding(9, 0)] public StructuredBuffer<AnimationTick> animationTicks;
 
 // Note: there is no "section count" uniform — the host dispatches exactly
 // section_table.count() task workgroups, so svGroupID.x is always a valid

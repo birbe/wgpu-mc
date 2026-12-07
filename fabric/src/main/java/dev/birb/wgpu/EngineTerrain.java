@@ -48,11 +48,16 @@ public final class EngineTerrain {
         if (scene == null || scene.address() == 0L) {
             return;
         }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.level != null) {
+            float animationTime = minecraft.level.getGameTime()
+                    + minecraft.getDeltaTracker().getGameTimeDeltaPartialTick(false);
+            dev.birb.wm.WM.set_animation_time(scene, animationTime);
+        }
         // The prepass must use the same camera section as the matrices that
         // were just uploaded; `renderIfEnabled` used to be the first place
         // that pushed this, which is a frame too late for the prepass.
         if (haveCameraSection) {
-            Minecraft minecraft = Minecraft.getInstance();
             device.updateScene(
                     cameraSectionX,
                     cameraSectionZ,

@@ -287,6 +287,9 @@ pub struct Scene {
     /// GPU-compacted and GPU-sorted translucent terrain, rebuilt when the
     /// camera or the set of translucent sections changes. Drawn as one call.
     pub translucent_frame: Option<crate::render::translucency::TranslucentFrame>,
+    /// Game time in ticks, including the fractional partial tick. Used by the
+    /// mesh shaders to select and interpolate animated texture frames.
+    pub animation_time: f32,
     /// Cache key for `translucent_frame`.
     pub translucent_frame_camera: IVec2,
     pub translucent_frame_eye: [f32; 3],
@@ -362,6 +365,7 @@ impl Scene {
             sky_state: Default::default(),
             render_effects: Default::default(),
             translucent_frame: None,
+            animation_time: 0.0,
             translucent_frame_camera: ivec2(i32::MIN, i32::MIN),
             translucent_frame_eye: [f32::MAX; 3],
             translucent_frame_revision: u64::MAX,

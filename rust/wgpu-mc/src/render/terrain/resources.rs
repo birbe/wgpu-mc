@@ -1,4 +1,5 @@
 use crate::Gpu;
+use crate::render::texture_array::AnimationBuffers;
 use crate::util::BindableBuffer;
 
 /// Bind group layout matching `TaskInput` in section_common.slang (field
@@ -98,6 +99,28 @@ pub fn task_shader_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLa
                 },
                 count: None,
             },
+            // 8: animation entries (indexed by base sprite layer)
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::TASK | wgpu::ShaderStages::MESH,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // 9: flattened animation tick timeline
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::TASK | wgpu::ShaderStages::MESH,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -116,6 +139,7 @@ pub fn build_task_bind_group(
     section_table: &wgpu::Buffer,
     chunk_buffer: &BindableBuffer,
     frame_params: &wgpu::Buffer,
+    animations: &AnimationBuffers,
 ) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("task shader input"),
@@ -152,6 +176,14 @@ pub fn build_task_bind_group(
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: wgpu::BindingResource::TextureView(hiz_sampled_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: animations.entries.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: animations.ticks.as_entire_binding(),
             },
         ],
     })

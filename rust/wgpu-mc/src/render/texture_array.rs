@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use image::RgbaImage;
 use parking_lot::Mutex;
+use serde_derive::Deserialize;
 use std::sync::OnceLock;
+use wgpu::util::DeviceExt;
 use wgpu::Extent3d;
 
 use crate::mc::chunk::RenderLayer;
@@ -19,6 +21,8 @@ use crate::{Gpu, WmRenderer};
 /// All sprite layers currently share this size. 64x64 covers vanilla and most
 /// common packs; larger packs can be paged later.
 pub const LAYER_SIZE: u32 = 64;
+/// Device texture-array layer limit is 2048 on the Metal backend. Animated
+/// textures consume one layer per frame, so the allocator reports when full.
 pub const MAX_LAYERS: u32 = 2048;
 
 #[derive(Copy, Clone, Debug)]
@@ -29,14 +33,97 @@ pub struct Sprite {
     pub render_layer: RenderLayer,
 }
 
+/// Per-base-layer animation record. `timeline_offset` indexes the tick table;
+/// `cycle_ticks` is the animation length. A zero cycle means "static sprite".
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct AnimationEntry {
+    pub timeline_offset: u32,
+    pub cycle_ticks: u32,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+/// One tick of one animation. The shader blends layer1 -> layer2 using
+/// `(game_time - frame_start) / frame_duration` when interpolation is enabled.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct AnimationTick {
+    pub layer1: u32,
+    pub layer2: u32,
+    pub frame_start: u32,
+    pub frame_duration: u32,
+}
+
+pub struct AnimationBuffers {
+    pub entries: Arc<wgpu::Buffer>,
+    pub ticks: Arc<wgpu::Buffer>,
+    pub entry_count: u32,
+    pub tick_count: u32,
+}
+
+impl AnimationBuffers {
+    /// Bindable fallback for scenes created before any texture is uploaded.
+    pub fn empty(device: &wgpu::Device) -> Arc<Self> {
+        let entry = AnimationEntry::default();
+        let tick = AnimationTick::default();
+        let entries = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("empty animation entries"),
+            contents: bytemuck::bytes_of(&entry),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let ticks = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("empty animation ticks"),
+            contents: bytemuck::bytes_of(&tick),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        Arc::new(Self {
+            entries: Arc::new(entries),
+            ticks: Arc::new(ticks),
+            entry_count: 1,
+            tick_count: 1,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct McMeta {
+    animation: Option<AnimationMetadata>,
+}
+
+#[derive(Deserialize)]
+struct AnimationMetadata {
+    #[serde(default = "default_frame_time")]
+    frametime: u32,
+    #[serde(default)]
+    interpolate: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    frames: Option<Vec<FrameDef>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FrameDef {
+    Index(u32),
+    Timed { index: u32, time: Option<u32> },
+}
+
+fn default_frame_time() -> u32 {
+    1
+}
+
 struct Builder {
     sprites: HashMap<String, Sprite>,
     pending: Vec<(u16, RgbaImage)>,
     next_layer: u16,
+    animation_entries: Vec<AnimationEntry>,
+    animation_ticks: Vec<AnimationTick>,
 }
 
 pub struct TextureArray {
     builder: Mutex<Builder>,
+    animations: Mutex<Option<Arc<AnimationBuffers>>>,
     pub texture: Arc<TextureAndView>,
 }
 
@@ -57,7 +144,10 @@ impl TextureArray {
                 sprites: HashMap::new(),
                 pending: Vec::new(),
                 next_layer: 0,
+                animation_entries: Vec::new(),
+                animation_ticks: Vec::new(),
             }),
+            animations: Mutex::new(None),
             texture: Arc::new(texture),
         }
     }
@@ -66,58 +156,83 @@ impl TextureArray {
         self.builder.lock().sprites.get(path).copied()
     }
 
+    pub fn animation_buffers(&self) -> Option<Arc<AnimationBuffers>> {
+        self.animations.lock().clone()
+    }
+
     /// Decode and queue a set of sprites. Decoding happens outside the builder lock.
-    pub fn allocate<'a, T>(&self, images: impl IntoIterator<Item = (&'a ResourcePath, &'a T)>)
-    where
+    pub fn allocate<'a, T>(
+        &self,
+        images: impl IntoIterator<Item = (&'a ResourcePath, &'a T, Option<&'a [u8]>)>,
+    ) where
         T: AsRef<[u8]> + 'a,
     {
-        for (path, bytes) in images {
+        for (path, bytes, mcmeta) in images {
             let Ok(image) = image::load_from_memory(bytes.as_ref()) else {
                 log::warn!("failed to decode texture {}", path.0);
                 continue;
             };
             let rgba = image.to_rgba8();
-            let (width, height) = rgba.dimensions();
-            // Animated textures are vertical frame strips (for example
-            // water_still is 16x512). The array stores one layer per sprite,
-            // so keep the first frame instead of rejecting the texture.
-            let rgba = if width > LAYER_SIZE || height > LAYER_SIZE {
-                if width > 0 && width <= LAYER_SIZE && height > width && height % width == 0 {
-                    image::imageops::crop_imm(&rgba, 0, 0, width, width).to_image()
-                } else {
-                    log::warn!(
-                        "texture {} is {}x{}, larger than the {}px layer size",
-                        path.0,
-                        width,
-                        height,
-                        LAYER_SIZE
-                    );
-                    continue;
-                }
-            } else {
-                rgba
-            };
-            let (width, height) = rgba.dimensions();
+            let (image_width, image_height) = rgba.dimensions();
+            let metadata = mcmeta
+                .and_then(|bytes| serde_json::from_slice::<McMeta>(bytes).ok())
+                .and_then(|meta| meta.animation);
 
-            let mut builder = self.builder.lock();
-            if builder.sprites.contains_key(&path.0) {
+            // Vanilla animated textures are vertical strips. If `.mcmeta`
+            // does not specify a frame size, use the texture width as both
+            // frame dimensions.
+            let implied_strip = image_width <= LAYER_SIZE
+                && image_height > image_width
+                && image_height % image_width == 0;
+            let frame_width = metadata
+                .as_ref()
+                .and_then(|meta| meta.width)
+                .unwrap_or(image_width);
+            let frame_height = metadata
+                .as_ref()
+                .and_then(|meta| meta.height)
+                .unwrap_or(if implied_strip { image_width } else { image_height });
+            if frame_width == 0
+                || frame_height == 0
+                || frame_width > LAYER_SIZE
+                || frame_height > LAYER_SIZE
+                || frame_width > image_width
+                || image_height % frame_height != 0
+            {
+                log::warn!(
+                    "texture {} is {}x{} with unsupported frame size {}x{}",
+                    path.0,
+                    image_width,
+                    image_height,
+                    frame_width,
+                    frame_height
+                );
                 continue;
             }
-            if builder.next_layer >= MAX_LAYERS as u16 {
-                log::warn!("texture array is full; skipping {}", path.0);
-                continue;
-            }
-            let layer = builder.next_layer;
-            builder.next_layer += 1;
+            let frame_count = (image_height / frame_height).max(1);
+
+            let mut frames = Vec::with_capacity(frame_count as usize);
             let mut has_transparent = false;
             let mut has_translucent = false;
-            for pixel in rgba.pixels() {
-                let alpha = pixel.0[3];
-                has_transparent |= alpha == 0;
-                has_translucent |= alpha != 0 && alpha != u8::MAX;
-                if has_transparent && has_translucent {
-                    break;
+            for frame_index in 0..frame_count {
+                let frame = if frame_count == 1 {
+                    rgba.clone()
+                } else {
+                    image::imageops::crop_imm(
+                        &rgba,
+                        0,
+                        frame_index * frame_height,
+                        frame_width,
+                        frame_height,
+                    )
+                    .to_image()
+                };
+                for pixel in frame.pixels() {
+                    let alpha = pixel.0[3];
+                    has_transparent |= alpha == 0;
+                    has_translucent |= alpha != 0 && alpha != u8::MAX;
                 }
+                frames.push(frame);
             }
             let render_layer = if has_translucent {
                 RenderLayer::Transparent
@@ -126,16 +241,96 @@ impl TextureArray {
             } else {
                 RenderLayer::Solid
             };
+
+            let mut builder = self.builder.lock();
+            if builder.sprites.contains_key(&path.0) {
+                continue;
+            }
+            if builder.next_layer as u32 + frame_count > MAX_LAYERS {
+                log::warn!("texture array is full; skipping {}", path.0);
+                continue;
+            }
+            let first_layer = builder.next_layer;
+            for (frame_index, frame) in frames.into_iter().enumerate() {
+                builder
+                    .pending
+                    .push((first_layer + frame_index as u16, frame));
+            }
+            builder.next_layer += frame_count as u16;
+            *self.animations.lock() = None;
+
+            let first_layer_index = first_layer as usize;
+            if frame_count > 1 {
+                let frametime = metadata
+                    .as_ref()
+                    .map(|meta| meta.frametime.max(1))
+                    .unwrap_or(1);
+                let interpolate = metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta.interpolate);
+                let frame_defs: Vec<(u32, u32)> = match metadata
+                    .as_ref()
+                    .and_then(|meta| meta.frames.as_ref())
+                {
+                    Some(frame_defs) if !frame_defs.is_empty() => frame_defs
+                        .iter()
+                        .map(|frame| match frame {
+                            FrameDef::Index(index) => (*index, frametime),
+                            FrameDef::Timed { index, time } => {
+                                (*index, time.unwrap_or(frametime).max(1))
+                            }
+                        })
+                        .map(|(index, time)| (index.min(frame_count - 1), time))
+                        .collect(),
+                    _ => (0..frame_count).map(|index| (index, frametime)).collect(),
+                };
+
+                let timeline_offset = builder.animation_ticks.len() as u32;
+                let mut frame_start = 0u32;
+                let mut cycle_ticks = 0u32;
+                for (index, (frame_index, duration)) in frame_defs.iter().enumerate() {
+                    let next_index = frame_defs[(index + 1) % frame_defs.len()].0;
+                    let layer1 = first_layer as u32 + *frame_index;
+                    let layer2 = if interpolate {
+                        first_layer as u32 + next_index
+                    } else {
+                        layer1
+                    };
+                    for _ in 0..*duration {
+                        builder.animation_ticks.push(AnimationTick {
+                            layer1,
+                            layer2,
+                            frame_start,
+                            frame_duration: *duration,
+                        });
+                    }
+                    frame_start += *duration;
+                    cycle_ticks += *duration;
+                }
+                builder
+                    .animation_entries
+                    .resize(first_layer_index + frame_count as usize, AnimationEntry::default());
+                builder.animation_entries[first_layer_index] = AnimationEntry {
+                    timeline_offset,
+                    cycle_ticks,
+                    flags: u32::from(interpolate),
+                    _pad: 0,
+                };
+            } else {
+                builder
+                    .animation_entries
+                    .resize(first_layer_index + 1, AnimationEntry::default());
+            }
+
             builder.sprites.insert(
                 path.0.clone(),
                 Sprite {
-                    layer,
-                    width: width as u16,
-                    height: height as u16,
+                    layer: first_layer,
+                    width: frame_width as u16,
+                    height: frame_height as u16,
                     render_layer,
                 },
             );
-            builder.pending.push((layer, rgba));
         }
     }
 
@@ -194,6 +389,47 @@ impl TextureArray {
                     mip_size = next_size;
                 }
             }
+        }
+
+        if self.animations.lock().is_none() {
+            let entry_count = (builder.next_layer as usize)
+                .max(builder.animation_entries.len())
+                .max(1);
+            let mut entries = builder.animation_entries.clone();
+            entries.resize(entry_count, AnimationEntry::default());
+            let mut ticks = builder.animation_ticks.clone();
+            if ticks.is_empty() {
+                ticks.push(AnimationTick::default());
+            }
+            let tick_count = ticks.len() as u32;
+            log::info!(
+                "texture animation table: {} layers, {} entries, {} ticks",
+                builder.next_layer,
+                entry_count,
+                tick_count
+            );
+            let entries = wm
+                .gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("animation entries"),
+                    contents: bytemuck::cast_slice(&entries),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let ticks = wm
+                .gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("animation ticks"),
+                    contents: bytemuck::cast_slice(&ticks),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            *self.animations.lock() = Some(Arc::new(AnimationBuffers {
+                entries: Arc::new(entries),
+                ticks: Arc::new(ticks),
+                entry_count: entry_count as u32,
+                tick_count,
+            }));
         }
     }
 }

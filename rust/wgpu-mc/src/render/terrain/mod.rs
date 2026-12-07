@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::mc::chunk::SectionStorage;
+use crate::render::pipeline::BLOCK_TEXTURES;
 use crate::render::terrain::hiz::HizChainNotify;
+use crate::render::texture_array::AnimationBuffers;
 use crate::texture::TextureAndView;
 use crate::util::BindableBuffer;
 use crate::{Gpu, WmRenderer};
@@ -222,7 +224,7 @@ const _: () = assert!(std::mem::size_of::<HizCopyParams>() == 16);
 /// Slang generates for the non-resource fields of `TaskInput` (verified against
 /// the generated MSL): cameraSection @0, viewProjection @16, hizSize @80,
 /// hizMipCount @88.
-pub const FRAME_PARAMS_SIZE: u64 = 96;
+pub const FRAME_PARAMS_SIZE: u64 = 112;
 
 pub struct MeshShaderRenderer {
     pub task_shader_bind_group: wgpu::BindGroup,
@@ -244,6 +246,8 @@ pub struct MeshShaderRenderer {
     pub rejected_count: wgpu::Buffer,
     /// Per-frame constants (proj, camera section, Hi-Z metadata).
     pub frame_params: wgpu::Buffer,
+    /// Static per-generation animation tables bound to the task/mesh shaders.
+    pub animation_buffers: Arc<AnimationBuffers>,
 
     /// Largest per-section quad count, refreshed by the scene sync; sizes the
     /// payload-free mesh dispatch.
@@ -328,6 +332,15 @@ impl MeshShaderRenderer {
 
         let task_shader_bind_group_layout = resources::task_shader_bind_group_layout(&gpu.device);
 
+        let animation_buffers = wm
+            .mc
+            .texture_manager
+            .textures
+            .get()
+            .and_then(|textures| textures.get(BLOCK_TEXTURES))
+            .and_then(|textures| textures.animation_buffers())
+            .unwrap_or_else(|| AnimationBuffers::empty(&gpu.device));
+
         let task_shader_bind_group = resources::build_task_bind_group(
             gpu,
             &task_shader_bind_group_layout,
@@ -339,6 +352,7 @@ impl MeshShaderRenderer {
             section_table.buffer(),
             &chunk_buffer,
             &frame_params,
+            &animation_buffers,
         );
 
         let renderer = Self {
@@ -352,6 +366,7 @@ impl MeshShaderRenderer {
             rejected,
             rejected_count,
             frame_params,
+            animation_buffers,
             max_quads: None,
             chunk_buffer,
             section_table: Arc::clone(section_table.buffer()),
@@ -373,6 +388,7 @@ impl MeshShaderRenderer {
             &self.section_table,
             &self.chunk_buffer,
             &self.frame_params,
+            &self.animation_buffers,
         );
     }
 
@@ -417,10 +433,11 @@ impl MeshShaderRenderer {
         proj: Mat4,
         camera_section: IVec2,
         groups_per_section: u32,
+        animation_time: f32,
     ) {
         // Layout verified against slang's generated MSL: cameraSection @0,
         // viewProjection @16, hizSize @80, hizMipCount @88,
-        // meshGroupsPerSection @92.
+        // meshGroupsPerSection @92, gameTime @96.
         let mut params = [0u8; FRAME_PARAMS_SIZE as usize];
         let camera = [
             camera_section.x as f32 * 16.0,
@@ -438,6 +455,7 @@ impl MeshShaderRenderer {
         params[84..88].copy_from_slice(&size.y.to_le_bytes());
         params[88..92].copy_from_slice(&self.hiz_chain.mip_count().to_le_bytes());
         params[92..96].copy_from_slice(&groups_per_section.to_le_bytes());
+        params[96..100].copy_from_slice(&animation_time.to_le_bytes());
         queue.write_buffer(&self.frame_params, 0, &params);
     }
 
@@ -506,7 +524,7 @@ impl MeshShaderRenderer {
         section_count: u32,
     ) {
         let groups_per_section = self.max_quads.unwrap_or(0).div_ceil(32).max(1);
-        self.write_frame_params(&gpu.queue, proj, camera_section, groups_per_section);
+        self.write_frame_params(&gpu.queue, proj, camera_section, groups_per_section, 0.0);
         gpu.queue
             .write_buffer(&self.rejected_count, 0, &0u32.to_le_bytes());
 

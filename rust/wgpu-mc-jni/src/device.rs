@@ -2266,6 +2266,15 @@ pub fn debugDumpScene(_env: JNIEnv, _class: JClass, scene: jlong) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn set_animation_time(scene: *mut std::ffi::c_void, time: f32) {
+    if scene.is_null() {
+        return;
+    }
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    scene.animation_time = time.max(0.0);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn set_scene_camera_pos(scene: *mut std::ffi::c_void, x: i32, z: i32) {
     if scene.is_null() {
         return;
