@@ -5,9 +5,9 @@
 //! ranges reserved by the count pass.
 
 use crate::shared_mesh::{
-    mesh_block_tinted, mesh_fluid, DirectModels, FlatTint, FluidNeighborhood, HaloNeighborhood,
-    LayerCounter, MeshSink, NeighborhoodView, TintSource, BLOCK_COUNT, HALO_WORDS, PARAMS_PER_JOB,
-    RENDER_LAYER_COUNT,
+    mesh_block_tinted, mesh_fluid, DirectModels, FlatTint, FluidNeighborhood, GpuFluidVisual,
+    HaloNeighborhood, LayerCounter, MeshSink, NeighborhoodView, TintSource, BLOCK_COUNT,
+    HALO_WORDS, PARAMS_PER_JOB, RENDER_LAYER_COUNT,
 };
 use crate::sinks::{CountSink, LayerSink};
 use crate::tints::{HaloFluidTint, JobTints};
@@ -31,6 +31,7 @@ fn mesh_block_and_fluids<S, C, N, F>(
     layer: u32,
     halo: &[u32],
     halo_base: usize,
+    fluid_visuals: &[GpuFluidVisual],
 ) where
     S: MeshSink,
     C: TintSource,
@@ -48,6 +49,7 @@ fn mesh_block_and_fluids<S, C, N, F>(
             base: halo_base,
         },
         layer,
+        fluid_visuals,
     );
 }
 
@@ -62,6 +64,7 @@ pub fn engine_count(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)]
     faces: &[crate::shared_mesh::GpuFace],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] layer_counters: &mut [LayerCounter],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] fluid_visuals: &[GpuFluidVisual],
 ) {
     if id.x >= BLOCK_COUNT as u32 || id.y >= RENDER_LAYER_COUNT as u32 {
         return;
@@ -83,6 +86,7 @@ pub fn engine_count(
         id.y,
         halo,
         job * HALO_WORDS,
+        fluid_visuals,
     );
     if sink.faces != 0 {
         let counter = &mut layer_counters[job * RENDER_LAYER_COUNT + id.y as usize];
@@ -111,6 +115,7 @@ pub fn engine_mesh(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] indices: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] layer_counters: &mut [LayerCounter],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] params: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] fluid_visuals: &[GpuFluidVisual],
 ) {
     if id.x >= BLOCK_COUNT as u32 || id.y >= RENDER_LAYER_COUNT as u32 {
         return;
@@ -143,5 +148,6 @@ pub fn engine_mesh(
         id.y,
         halo,
         job * HALO_WORDS,
+        fluid_visuals,
     );
 }

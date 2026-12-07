@@ -33,6 +33,8 @@ const PAYLOAD_VERSION: u32 = 3;
 struct HaloSectionProvider {
     states: Vec<ChunkBlockState>,
     fluids: Vec<u8>,
+    fluid_flow: Vec<u8>,
+    fluid_flags: Vec<u8>,
     light: Vec<u8>,
     /// Per-cell water tint, used only for fluid geometry.
     fluid_tints: Vec<u32>,
@@ -77,6 +79,20 @@ impl BlockStateProvider for HaloSectionProvider {
         Self::halo_index(pos)
             .and_then(|index| self.fluids.get(index))
             .map_or(0, |packed| (packed >> 4) & 0xf)
+    }
+
+    fn get_fluid_flow(&self, pos: IVec3) -> u8 {
+        Self::halo_index(pos)
+            .and_then(|index| self.fluid_flow.get(index))
+            .copied()
+            .unwrap_or(255)
+    }
+
+    fn get_fluid_flags(&self, pos: IVec3) -> u8 {
+        Self::halo_index(pos)
+            .and_then(|index| self.fluid_flags.get(index))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn get_fluid_tint(&self, pos: IVec3) -> u32 {
@@ -158,6 +174,8 @@ pub fn bakeSectionSimple(
     let keys = crate::registry::state_keys();
     let mut states = Vec::with_capacity(cells);
     let mut fluids = Vec::with_capacity(cells);
+    let mut fluid_flow = Vec::with_capacity(cells);
+    let mut fluid_flags = Vec::with_capacity(cells);
     let mut light = Vec::with_capacity(cells);
     let mut fluid_tints = Vec::with_capacity(cells);
     for chunk in bytes[halo_start..halo_end].chunks_exact(CELL_BYTES) {
@@ -169,6 +187,8 @@ pub fn bakeSectionSimple(
             .map_or(ChunkBlockState::Air, ChunkBlockState::State);
         states.push(state);
         fluids.push(chunk[4]);
+        fluid_flow.push(chunk[6]);
+        fluid_flags.push(chunk[7]);
         light.push(chunk[5]);
         fluid_tints.push(u32::from_le_bytes(chunk[8..12].try_into().unwrap()) & 0x00ff_ffff);
     }
@@ -197,6 +217,8 @@ pub fn bakeSectionSimple(
     let provider = HaloSectionProvider {
         states,
         fluids,
+        fluid_flow,
+        fluid_flags,
         light,
         fluid_tints,
         tints,

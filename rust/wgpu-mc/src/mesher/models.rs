@@ -1,23 +1,20 @@
 //! Immutable resource tables and owned provider snapshots.
-use super::{BLOCK_COUNT, GpuFace, GpuModel, SectionInput};
+use super::{BLOCK_COUNT, GpuFace, GpuFluidVisual, GpuModel, SectionInput};
 use crate::mc::block::{ChunkBlockState, ModelMesh};
-use crate::mc::chunk::{BlockStateProvider, FLUID_LAVA, FLUID_WATER, RenderLayer};
+use crate::mc::chunk::BlockStateProvider;
 use crate::mc::{Block, BlockManager};
-use crate::render::texture_array::Sprite;
 use glam::{IVec3, ivec3};
 use std::collections::HashMap;
 use std::sync::Arc;
-
-const FLUID_HEIGHT: i32 = 14;
 
 pub struct BlockModels {
     pub models: Box<[GpuModel]>,
     pub faces: Box<[GpuFace]>,
     states: Box<[Box<[u32]>]>,
     tint_masks: Box<[u8]>,
-    /// Indexed by [`crate::mc::chunk::FLUID_*`]; value is a model index + 1,
-    /// the same encoding block palette entries use in the section halo.
-    fluid_models: [u32; 3],
+    /// Indexed by [`crate::mc::chunk::FLUID_*`]; static still/flowing/overlay
+    /// sprite metadata for the fluid mesher.
+    pub fluid_visuals: Box<[GpuFluidVisual]>,
 }
 
 impl BlockModels {
@@ -107,7 +104,7 @@ impl BlockModels {
             states.push(keys.into_boxed_slice());
         }
         Self {
-            fluid_models: build_fluid_models(manager, &mut models, &mut faces),
+            fluid_visuals: build_fluid_visuals(manager),
             models: models.into_boxed_slice(),
             faces: faces.into_boxed_slice(),
             states: states.into_boxed_slice(),
@@ -127,10 +124,6 @@ impl BlockModels {
         }
     }
 
-    /// Model ID (plus one) for a fluid halo word. Zero means no fluid.
-    pub(super) fn fluid(&self, kind: u8) -> u32 {
-        self.fluid_models.get(kind as usize).copied().unwrap_or(0)
-    }
 }
 
 fn mesh_faces(mesh: &ModelMesh) -> [&[crate::mc::block::BlockModelFace]; 7] {
@@ -145,97 +138,29 @@ fn mesh_faces(mesh: &ModelMesh) -> [&[crate::mc::block::BlockModelFace]; 7] {
     ]
 }
 
-/// Append procedural fluid models to the shared model/face tables. Returns the
-/// model index + 1 for each [`crate::mc::chunk::FLUID_*`] kind.
-fn build_fluid_models(
-    manager: &BlockManager,
-    models: &mut Vec<GpuModel>,
-    faces: &mut Vec<GpuFace>,
-) -> [u32; 3] {
-    let fallback = Sprite {
-        layer: 0,
-        width: 16,
-        height: 16,
-        render_layer: RenderLayer::Solid,
-    };
-    let water = manager.fluid_sprites[0].unwrap_or(fallback);
-    let lava = manager.fluid_sprites[1].unwrap_or(fallback);
-    // Water is translucent in vanilla, lava is opaque.
-    let water_layer = RenderLayer::Transparent as u32;
-    let lava_layer = RenderLayer::Solid as u32;
-    let mut fluid_models = [0u32; 3];
-    fluid_models[FLUID_WATER as usize] =
-        push_fluid_model(models, faces, water, water_layer, 0);
-    fluid_models[FLUID_LAVA as usize] = push_fluid_model(models, faces, lava, lava_layer, -1);
-    fluid_models
-}
-
-fn push_fluid_model(
-    models: &mut Vec<GpuModel>,
-    faces: &mut Vec<GpuFace>,
-    sprite: Sprite,
-    render_layer: u32,
-    tint_index: i32,
-) -> u32 {
-    let h = FLUID_HEIGHT;
-    let p000 = [0, 0, 0];
-    let p001 = [0, 0, 16];
-    let p010 = [0, h, 0];
-    let p011 = [0, h, 16];
-    let p100 = [16, 0, 0];
-    let p101 = [16, 0, 16];
-    let p110 = [16, h, 0];
-    let p111 = [16, h, 16];
-
-    let u0 = 0u32;
-    let v0 = 0u32;
-    let u1 = sprite.width as u32;
-    let v1 = sprite.height as u32;
-    // Same corner order as `ModelMesh::bake`; GpuFace::pack recovers the UV
-    // rotation from these four corners.
-    let uv = [u1, v0, u1, v1, u0, v1, u0, v0];
-
-    let start = faces.len() as u32;
-    let mut add = |positions: [[i32; 3]; 4], normal: u32, cull: u32| {
-        let mut flat = [0i32; 12];
-        for (i, position) in positions.iter().enumerate() {
-            flat[i * 3..i * 3 + 3].copy_from_slice(position);
-        }
-        faces.push(
-            GpuFace::pack(
-                flat,
-                uv,
-                normal,
-                tint_index,
-                sprite.layer as u32,
-                cull,
-                render_layer,
-                [0; 4],
-                [3; 4],
-                false,
-            )
-            .expect("invalid fluid face"),
-        );
-    };
-
-    // Direction order matches DIR_VECTORS/NORMAL_CODES: W, E, D, U, N, S.
-    add([p001, p011, p010, p000], 1, 0); // west
-    add([p100, p110, p111, p101], 2, 1); // east
-    add([p000, p100, p101, p001], 4, 2); // down
-    add([p010, p011, p111, p110], 3, 3); // up
-    add([p000, p010, p110, p100], 6, 4); // north
-    add([p101, p111, p011, p001], 5, 5); // south
-
-    let face_count = faces.len() as u32 - start;
-    models.push(GpuModel {
-        face_start: start,
-        face_count,
-        // Fluid faces are full sides of the same fluid; mark every direction
-        // so adjacent fluid cells cull against each other.
-        cull_mask: 0x3f << (render_layer * 6),
-        _pad: 0,
-    });
-    models.len() as u32
+fn build_fluid_visuals(manager: &BlockManager) -> Box<[GpuFluidVisual]> {
+    let mut visuals = [GpuFluidVisual::default(); 3];
+    for kind in 1..3 {
+        let Some(visual) = manager.fluid_visuals[kind] else {
+            continue;
+        };
+        let overlay = visual.overlay;
+        visuals[kind] = GpuFluidVisual {
+            still_layer: visual.still.layer as u32,
+            flowing_layer: visual.flowing.layer as u32,
+            overlay_layer: overlay.map_or(u32::MAX, |sprite| sprite.layer as u32),
+            render_layer: visual.render_layer as u32,
+            flags: u32::from(visual.tint) | 2,
+            still_width: visual.still.width as u32,
+            still_height: visual.still.height as u32,
+            flowing_width: visual.flowing.width as u32,
+            flowing_height: visual.flowing.height as u32,
+            overlay_width: overlay.map_or(0, |sprite| sprite.width as u32),
+            overlay_height: overlay.map_or(0, |sprite| sprite.height as u32),
+            _pad: 0,
+        };
+    }
+    Box::new(visuals)
 }
 
 /// Owned snapshot: the provider (including borrowed JNI memory) is released as
@@ -273,9 +198,10 @@ impl ChunkMeshInput {
                             fluid_amount = 8;
                         }
                         let fluid = super::pack_fluid_word(
-                            models.fluid(fluid_kind),
                             fluid_kind,
                             fluid_amount,
+                            provider.get_fluid_flow(local),
+                            provider.get_fluid_flags(local),
                         );
                         let light = provider.get_light_level(local).byte as u32;
                         let fluid_tint = provider.get_fluid_tint(local) & 0x00ff_ffff;

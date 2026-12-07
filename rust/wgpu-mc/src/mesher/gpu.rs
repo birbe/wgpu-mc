@@ -14,6 +14,7 @@ struct GpuModels {
     source: Arc<BlockModels>,
     models: wgpu::Buffer,
     faces: wgpu::Buffer,
+    fluid_visuals: wgpu::Buffer,
 }
 
 /// One section inside a batch.
@@ -62,7 +63,7 @@ impl GpuBlockMesher {
             label: Some("block mesher"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(wgsl)),
         });
-        let entries = (0..8)
+        let entries = (0..9)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -109,7 +110,7 @@ impl GpuBlockMesher {
         }
     }
 
-    fn bind(&self, device: &wgpu::Device, buffers: [&wgpu::Buffer; 8]) -> wgpu::BindGroup {
+    fn bind(&self, device: &wgpu::Device, buffers: [&wgpu::Buffer; 9]) -> wgpu::BindGroup {
         let entries = buffers
             .into_iter()
             .enumerate()
@@ -141,10 +142,35 @@ impl GpuBlockMesher {
                 .iter()
                 .map(|f| [f.w0, f.w1, f.w2, f.w3])
                 .collect::<Vec<_>>();
+            let fluid_data = models
+                .fluid_visuals
+                .iter()
+                .map(|v| {
+                    [
+                        v.still_layer,
+                        v.flowing_layer,
+                        v.overlay_layer,
+                        v.render_layer,
+                        v.flags,
+                        v.still_width,
+                        v.still_height,
+                        v.flowing_width,
+                        v.flowing_height,
+                        v.overlay_width,
+                        v.overlay_height,
+                        v._pad,
+                    ]
+                })
+                .collect::<Vec<_>>();
             self.tables = Some(Arc::new(GpuModels {
                 source: models.clone(),
                 models: storage(device, "block models", bytemuck::cast_slice(&model_data)),
                 faces: storage(device, "block faces", bytemuck::cast_slice(&face_data)),
+                fluid_visuals: storage(
+                    device,
+                    "fluid visuals",
+                    bytemuck::cast_slice(&fluid_data),
+                ),
             }));
         }
         self.tables.as_ref().unwrap().clone()
@@ -199,6 +225,7 @@ impl GpuBlockMesher {
                 &self.dummy_index,
                 &layer_counters,
                 &self.dummy_params,
+                &tables.fluid_visuals,
             ],
         );
         let job_count = batch_jobs.len() as u32;
@@ -345,6 +372,7 @@ impl BlockMesher for GpuBlockMesher {
                         &indices,
                         &batch.layer_counters,
                         &params_buffer,
+                        &batch.tables.fluid_visuals,
                     ],
                 );
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());

@@ -41,6 +41,8 @@ pub struct AnimationEntry {
     pub timeline_offset: u32,
     pub cycle_ticks: u32,
     pub flags: u32,
+    pub width: u32,
+    pub height: u32,
     pub _pad: u32,
 }
 
@@ -310,16 +312,26 @@ impl TextureArray {
                 builder
                     .animation_entries
                     .resize(first_layer_index + frame_count as usize, AnimationEntry::default());
+                for frame in 0..frame_count as usize {
+                    let entry = &mut builder.animation_entries[first_layer_index + frame];
+                    entry.width = frame_width;
+                    entry.height = frame_height;
+                }
                 builder.animation_entries[first_layer_index] = AnimationEntry {
                     timeline_offset,
                     cycle_ticks,
                     flags: u32::from(interpolate),
+                    width: frame_width,
+                    height: frame_height,
                     _pad: 0,
                 };
             } else {
                 builder
                     .animation_entries
                     .resize(first_layer_index + 1, AnimationEntry::default());
+                let entry = &mut builder.animation_entries[first_layer_index];
+                entry.width = frame_width;
+                entry.height = frame_height;
             }
 
             builder.sprites.insert(

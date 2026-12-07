@@ -56,7 +56,15 @@ use crate::render::texture_array::TextureArray;
 
 pub mod mc;
 pub mod mesher;
-pub mod render;
+pub mod render {
+    pub mod entity;
+    pub mod hiz;
+    pub mod pipeline;
+    pub mod resources;
+    pub mod terrain;
+    pub mod texture_array;
+    pub mod translucency;
+}
 pub mod texture;
 pub mod util;
 pub mod graph;

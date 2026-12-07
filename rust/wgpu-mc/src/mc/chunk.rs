@@ -71,6 +71,18 @@ pub trait BlockStateProvider {
         0
     }
 
+    /// Quantized horizontal flow angle (0..254) or 255 when the fluid is not
+    /// moving horizontally. The mesher chooses still vs flowing sprites and
+    /// rotates flow UVs from this.
+    fn get_fluid_flow(&self, _pos: IVec3) -> u8 {
+        255
+    }
+
+    /// Bit 0 is reserved for a falling flag.
+    fn get_fluid_flags(&self, _pos: IVec3) -> u8 {
+        0
+    }
+
     /// Biome water tint for this cell. Only consulted for fluid cells.
     fn get_fluid_tint(&self, _pos: IVec3) -> u32 {
         0x00ff_ffff

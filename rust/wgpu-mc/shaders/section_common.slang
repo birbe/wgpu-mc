@@ -44,6 +44,8 @@ public struct AnimationEntry
     public uint timelineOffset;
     public uint cycleTicks;
     public uint flags; // bit 0 = interpolate
+    public uint width;
+    public uint height;
     public uint pad;
 }
 

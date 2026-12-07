@@ -33,6 +33,8 @@ struct AnimationEntry {
     timeline_offset: u32,
     cycle_ticks: u32,
     flags: u32,
+    width: u32,
+    height: u32,
     pad: u32,
 };
 
@@ -72,6 +74,8 @@ struct VertexResult {
     @interpolate(flat) @location(20) shade: f32,
     @interpolate(flat) @location(21) sprite_layer2: i32,
     @interpolate(flat) @location(22) sprite_blend: f32,
+    @interpolate(flat) @location(23) sprite_size: vec2<f32>,
+    @interpolate(flat) @location(24) flow_angle: f32,
 };
 
 struct ResolvedAnimation {
@@ -183,6 +187,7 @@ fn vert(
 
     var sprite_layer_u: u32 = v3 & 0xffffu;
     var animation = resolve_animation(sprite_layer_u);
+    let animation_entry = animation_entries[sprite_layer_u];
     var light_byte = (v3 >> 16u) & 0xffu;
     var ao: f32 = f32((v3 >> 24u) & 0xffu) * 0.33333;
 
@@ -214,6 +219,8 @@ fn vert(
     vr.sprite_layer = i32(animation.layer1);
     vr.sprite_layer2 = i32(animation.layer2);
     vr.sprite_blend = animation.blend;
+    vr.sprite_size = vec2<f32>(f32(animation_entry.width), f32(animation_entry.height));
+    vr.flow_angle = f32((v4 >> 24u) & 0xffu);
     vr.world_pos = world_pos;
     vr.ao = ao;
 
@@ -225,6 +232,18 @@ fn vert(
     vr.blend = 0.0;
 
     return vr;
+}
+
+fn flow_uv(uv: vec2<f32>, size: vec2<f32>, angle_byte: f32) -> vec2<f32> {
+    if (angle_byte >= 255.0 || size.x <= 0.0 || size.y <= 0.0) {
+        return uv;
+    }
+    let angle = angle_byte * (6.28318530718 / 255.0);
+    let c = cos(angle);
+    let s = sin(angle);
+    let p = uv - size * 0.5;
+    let r = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) + size * 0.5;
+    return fract(r / size) * size;
 }
 
 @fragment
@@ -245,17 +264,18 @@ fn frag(
     // UNORM data, so it is used without an sRGB conversion.
     let lightmap = textureSample(t_lightmap, t_lightmap_sampler, in.light_coords).rgb;
 
+    let uv = flow_uv(in.tex_coords * 64.0, in.sprite_size, in.flow_angle) * (1.0 / 64.0);
     let tex1 = textureSampleBias(
         t_texture,
         t_sampler,
-        in.tex_coords,
+        uv,
         in.sprite_layer,
         -0.5
     );
     let tex2 = textureSampleBias(
         t_texture,
         t_sampler,
-        in.tex_coords,
+        uv,
         in.sprite_layer2,
         -0.5
     );

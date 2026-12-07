@@ -1,23 +1,37 @@
 use std::collections::HashMap;
 
 use wgpu_mc::mesher::{
-    block_index, mesh_fluid, pack_fluid_word, FlatTint, GpuFace, GpuModel, MeshSink,
-    ModelSource, NeighborhoodView, VERTEX_WORDS,
+    block_index, mesh_fluid, pack_fluid_word, FlatTint, GpuFluidVisual, MeshSink, ModelSource,
+    NeighborhoodView, VERTEX_WORDS,
 };
 
-struct TestTable {
-    model: GpuModel,
-    face: GpuFace,
-}
+struct TestTable;
 
 impl ModelSource for TestTable {
-    fn model(&self, state: u32) -> Option<GpuModel> {
-        (state == 1).then_some(self.model)
+    fn model(&self, _state: u32) -> Option<wgpu_mc::mesher::GpuModel> {
+        None
     }
 
-    fn face(&self, _index: usize) -> GpuFace {
-        self.face
+    fn face(&self, _index: usize) -> wgpu_mc::mesher::GpuFace {
+        wgpu_mc::mesher::GpuFace::empty()
     }
+}
+
+fn fluid_visuals() -> [GpuFluidVisual; 3] {
+    let mut visuals = [GpuFluidVisual::default(); 3];
+    visuals[1] = GpuFluidVisual {
+        still_layer: 0,
+        flowing_layer: 1,
+        overlay_layer: u32::MAX,
+        render_layer: 2,
+        flags: 3,
+        still_width: 16,
+        still_height: 16,
+        flowing_width: 16,
+        flowing_height: 16,
+        ..Default::default()
+    };
+    visuals
 }
 
 struct TestNeighborhood {
@@ -67,33 +81,6 @@ impl MeshSink for TestSink {
     fn write_index(&mut self, _index: u32, _value: u32, _layer: u32) {}
 }
 
-fn table() -> TestTable {
-    // Only the first fluid face's metadata (UVs, sprite, render layer and tint)
-    // is used by mesh_fluid.
-    let face = GpuFace::pack(
-        [0, 0, 0, 0, 0, 16, 0, 16, 16, 0, 16, 0],
-        [16, 0, 16, 16, 0, 16, 0, 0],
-        3,
-        0,
-        0,
-        3,
-        2,
-        [0; 4],
-        [3; 4],
-        false,
-    )
-    .unwrap();
-    TestTable {
-        model: GpuModel {
-            face_start: 0,
-            face_count: 1,
-            cull_mask: 0x3f << (2 * 6),
-            _pad: 0,
-        },
-        face,
-    }
-}
-
 fn top_heights(sink: &TestSink, block_y: i32) -> Vec<i32> {
     // The top face is emitted first; its four vertices are the first four.
     let base = block_y * 16;
@@ -108,18 +95,19 @@ fn flat_pool_has_a_level_surface() {
     let mut cells = HashMap::new();
     for z in 4..=6 {
         for x in 4..=6 {
-            cells.insert([x, 5, z], pack_fluid_word(1, 1, 8));
+            cells.insert([x, 5, z], pack_fluid_word(1, 8, 255, 0));
         }
     }
     let neighborhood = TestNeighborhood { cells };
     let mut sink = TestSink::default();
     mesh_fluid(
         &neighborhood,
-        &table(),
+        &TestTable,
         block_index(5, 5, 5),
         &mut sink,
         &FlatTint,
         2,
+        &fluid_visuals(),
     );
     assert_eq!(top_heights(&sink, 5), vec![14, 14, 14, 14]);
 }
@@ -129,21 +117,22 @@ fn lower_east_neighbor_slopes_the_surface() {
     let mut cells = HashMap::new();
     for z in 4..=6 {
         for x in 4..=6 {
-            cells.insert([x, 5, z], pack_fluid_word(1, 1, 4));
+            cells.insert([x, 5, z], pack_fluid_word(1, 4, 255, 0));
         }
     }
     // The cell is a mid-flow height (7/16); its east neighbour is nearly dry
     // (2/16). The east corners should follow the lower neighbour.
-    cells.insert([6, 5, 5], pack_fluid_word(1, 1, 1));
+    cells.insert([6, 5, 5], pack_fluid_word(1, 1, 255, 0));
     let neighborhood = TestNeighborhood { cells };
     let mut sink = TestSink::default();
     mesh_fluid(
         &neighborhood,
-        &table(),
+        &TestTable,
         block_index(5, 5, 5),
         &mut sink,
         &FlatTint,
         2,
+        &fluid_visuals(),
     );
     let heights = top_heights(&sink, 5);
     assert_eq!(heights[0], 7, "north-west corner stays at the flowing level");
@@ -155,17 +144,18 @@ fn lower_east_neighbor_slopes_the_surface() {
 #[test]
 fn fluid_with_matching_fluid_above_is_full_height() {
     let mut cells = HashMap::new();
-    cells.insert([5, 5, 5], pack_fluid_word(1, 1, 4));
-    cells.insert([5, 6, 5], pack_fluid_word(1, 1, 8));
+    cells.insert([5, 5, 5], pack_fluid_word(1, 4, 255, 0));
+    cells.insert([5, 6, 5], pack_fluid_word(1, 8, 255, 0));
     let neighborhood = TestNeighborhood { cells };
     let mut sink = TestSink::default();
     mesh_fluid(
         &neighborhood,
-        &table(),
+        &TestTable,
         block_index(5, 5, 5),
         &mut sink,
         &FlatTint,
         2,
+        &fluid_visuals(),
     );
     let full_y = (5 * 16 + 16) & 0xff;
     assert!(

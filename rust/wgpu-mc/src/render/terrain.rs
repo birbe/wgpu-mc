@@ -4,20 +4,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::mc::chunk::SectionStorage;
+use crate::render::hiz::HizChainNotify;
+use crate::render::hiz::{HizChain, HizCopyParams};
 use crate::render::pipeline::BLOCK_TEXTURES;
-use crate::render::terrain::hiz::HizChainNotify;
+use crate::render::resources;
 use crate::render::texture_array::AnimationBuffers;
 use crate::texture::TextureAndView;
 use crate::util::BindableBuffer;
 use crate::{Gpu, WmRenderer};
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec2, IVec3, Mat4};
-use hiz::{HizChain, HizCopyParams};
 use wgpu::util::DeviceExt;
 use wgpu::{BufferAddress, CommandEncoder, RenderPipeline};
-
-mod hiz;
-pub(crate) mod resources;
 
 /// Slot capacity of the section table. The visibility bitmasks are one bit per
 /// slot, so this must stay within `VISIBILITY_BUFFER_SIZE_BYTES * 8`.

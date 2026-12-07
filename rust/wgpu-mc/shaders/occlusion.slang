@@ -19,6 +19,8 @@ struct VertexOut {
     float2 lightUV : TEXCOORD7;
     nointerpolation uint spriteLayer2 : TEXCOORD8; // next animation frame
     nointerpolation float spriteBlend : TEXCOORD9; // 0..1 between the two frames
+    nointerpolation float2 spriteSize : TEXCOORD10; // sprite width/height in pixels
+    nointerpolation float flowAngle : TEXCOORD11;   // 0..254, or 255 for no flow
 
     /// Resolve the base sprite layer to the two animation frames for the
     /// current game time. Static sprites return the same layer twice.
@@ -80,6 +82,9 @@ struct VertexOut {
         out.uv = float2(w[1] & 0xffff, (w[1] >> 16) & 0xffff);
         uint baseLayer = w[2] & 0xffff;
         resolveAnimation(baseLayer, out.spriteLayer1, out.spriteLayer2, out.spriteBlend);
+        AnimationEntry entry = animationEntries[baseLayer];
+        out.spriteSize = float2(entry.width, entry.height);
+        out.flowAngle = float((w[3] >> 24) & 0xff);
         out.light = float((w[2] >> 16) & 0xff);
         out.ao = float((w[2] >> 24) & 0xff);
         uint lightByte = (w[2] >> 16) & 0xff;

@@ -1,0 +1,19 @@
+{
+  "fluids": [
+    {
+      "kind": 1,
+      "still": "minecraft:block/water_still",
+      "flowing": "minecraft:block/water_flow",
+      "overlay": "minecraft:block/water_overlay",
+      "tint": true,
+      "render_layer": "transparent"
+    },
+    {
+      "kind": 2,
+      "still": "minecraft:block/lava_still",
+      "flowing": "minecraft:block/lava_flow",
+      "tint": false,
+      "render_layer": "solid"
+    }
+  ]
+}

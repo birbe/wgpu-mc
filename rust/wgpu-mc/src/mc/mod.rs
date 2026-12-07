@@ -8,6 +8,7 @@ use chunk::SectionStorage;
 use glam::{IVec2, IVec3, ivec2};
 use minecraft_assets::schemas;
 use minecraft_assets::schemas::blockstates::multipart::StateValue;
+use serde_derive::Deserialize;
 
 use crate::render::entity::BundledEntityInstances;
 use crate::mc::resource::ResourceProvider;
@@ -27,15 +28,132 @@ pub mod resource;
 /// for example, `minecraft:anvil[facing=north]` or `Block{minecraft:anvil}[facing=north]`
 pub type BlockVariantFormatter = dyn Fn(&str, Option<&str>) -> String;
 
+#[derive(Copy, Clone, Debug)]
+pub struct FluidVisual {
+    pub still: Sprite,
+    pub flowing: Sprite,
+    pub overlay: Option<Sprite>,
+    pub render_layer: chunk::RenderLayer,
+    pub tint: bool,
+}
+
+#[derive(Deserialize)]
+struct FluidModelsFile {
+    fluids: Vec<FluidModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct FluidModelEntry {
+    kind: u8,
+    still: String,
+    flowing: String,
+    overlay: Option<String>,
+    #[serde(default)]
+    tint: bool,
+    render_layer: Option<String>,
+}
+
+fn load_fluid_visuals(wm: &WmRenderer, block_textures: &TextureArray) -> [Option<FluidVisual>; 3] {
+    let mut visuals = [None, None, None];
+    let Some(source) = wm
+        .mc
+        .resource_provider
+        .get_string(&ResourcePath("wgpu_mc:fluid_models.json".into()))
+    else {
+        log::error!("missing wgpu_mc:fluid_models.json; fluid terrain disabled");
+        return visuals;
+    };
+    let Ok(config) = serde_json::from_str::<FluidModelsFile>(&source) else {
+        log::error!("failed to parse wgpu_mc:fluid_models.json");
+        return visuals;
+    };
+
+    // Fluid textures are referenced by this model file, not by block models,
+    // so make sure the atlas contains them before resolving sprites.
+    let mut needed = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in &config.fluids {
+        for path in [Some(&entry.still), Some(&entry.flowing), entry.overlay.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if block_textures.get_sprite(path).is_some() || !seen.insert(path.clone()) {
+                continue;
+            }
+            let texture_path = ResourcePath(path.clone())
+                .prepend("textures/")
+                .append(".png");
+            let Some(bytes) = wm.mc.resource_provider.get_bytes(&texture_path) else {
+                log::warn!("fluid sprite {path} is missing from the resource provider");
+                continue;
+            };
+            let mcmeta = wm
+                .mc
+                .resource_provider
+                .get_bytes(&texture_path.append(".mcmeta"));
+            needed.push((ResourcePath(path.clone()), bytes, mcmeta));
+        }
+    }
+    if !needed.is_empty() {
+        block_textures.allocate(
+            needed
+                .iter()
+                .map(|(path, data, mcmeta)| (path, data, mcmeta.as_deref())),
+        );
+        block_textures.upload(wm);
+    }
+
+    for entry in config.fluids {
+        let Some(still) = block_textures.get_sprite(&entry.still) else {
+            log::warn!("fluid {} still sprite {} is missing", entry.kind, entry.still);
+            continue;
+        };
+        let Some(flowing) = block_textures.get_sprite(&entry.flowing) else {
+            log::warn!(
+                "fluid {} flowing sprite {} is missing",
+                entry.kind,
+                entry.flowing
+            );
+            continue;
+        };
+        let overlay = entry
+            .overlay
+            .as_deref()
+            .and_then(|path| block_textures.get_sprite(path));
+        let render_layer = match entry.render_layer.as_deref() {
+            Some("solid") => chunk::RenderLayer::Solid,
+            Some("cutout") => chunk::RenderLayer::Cutout,
+            Some("transparent") => chunk::RenderLayer::Transparent,
+            Some(other) => {
+                log::warn!("fluid {} has unknown render_layer {other}", entry.kind);
+                still.render_layer
+            }
+            None => still.render_layer,
+        };
+        let kind = entry.kind as usize;
+        if kind >= visuals.len() {
+            log::warn!("fluid kind {} is out of range", entry.kind);
+            continue;
+        }
+        visuals[kind] = Some(FluidVisual {
+            still,
+            flowing,
+            overlay,
+            render_layer,
+            tint: entry.tint,
+        });
+    }
+    visuals
+}
+
 pub struct BlockManager {
     /// Indexed by `BlockstateKey::block`. Names are only resolved during registration.
     pub blocks: Vec<Block>,
     /// Parallel to `blocks`, retained for resource registration.
     pub names: Vec<String>,
-    /// Fluid sprite lookup: index 0 is water, index 1 is lava. Fluids use
-    /// their own renderer instead of block models, so the sprites are resolved
-    /// here while the block texture array is available.
-    pub fluid_sprites: [Option<Sprite>; 2],
+    /// Data-driven fluid visuals (still/flowing/overlay sprites), indexed by
+    /// `crate::mc::chunk::FLUID_*`.
+    pub fluid_visuals: [Option<FluidVisual>; 3],
     pub(crate) mesh_models: std::sync::OnceLock<Arc<crate::mesher::BlockModels>>,
 }
 
@@ -539,17 +657,13 @@ impl MinecraftState {
             });
 
         block_textures.upload(wm);
-        // Resolve fluid sprites after all block models have been baked; the
-        // water/lava block models only reference their particle textures, so
-        // this is where `water_still` and `lava_still` first enter the atlas.
-        let fluid_sprites = [
-            block_textures.get_sprite("minecraft:block/water_still"),
-            block_textures.get_sprite("minecraft:block/lava_still"),
-        ];
+        // Fluid visual definitions are data-driven; resolving them after the
+        // atlas upload means the model file can reference any packed sprite.
+        let fluid_visuals = load_fluid_visuals(wm, block_textures);
         BlockManager {
             blocks,
             names,
-            fluid_sprites,
+            fluid_visuals,
             mesh_models: Default::default(),
         }
     }

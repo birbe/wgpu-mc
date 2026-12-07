@@ -42,12 +42,39 @@ pub const DIR_COUNT: usize = 6;
 pub const ANY_FACE: u32 = 6;
 pub const NO_TINT: i32 = -1;
 
-/// Halo fluid word layout: model id (bits 16+), amount (bits 8..11), kind
-/// (bits 0..3). Keeping the kind and amount in the same word lets the GPU
-/// mesher compute vanilla-style slopes without a second per-cell buffer.
+/// Host-shareable fluid model entry. Mirrors the data-driven
+/// `assets/wgpu_mc/fluid_models.json` table (still/flowing/overlay sprites and
+/// dimensions) for the GPU mesher.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct GpuFluidVisual {
+    pub still_layer: u32,
+    pub flowing_layer: u32,
+    /// `u32::MAX` when the fluid has no overlay sprite.
+    pub overlay_layer: u32,
+    pub render_layer: u32,
+    /// Bit 0: apply the biome/block tint.
+    pub flags: u32,
+    pub still_width: u32,
+    pub still_height: u32,
+    pub flowing_width: u32,
+    pub flowing_height: u32,
+    pub overlay_width: u32,
+    pub overlay_height: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<GpuFluidVisual>() == 48);
+
+/// Halo fluid word layout: kind (bits 0..3), amount (4..7), flow angle
+/// (8..15), flags (16..23). Flow angle is 0..254, or 255 for "no horizontal
+/// flow / use the still sprite".
 #[inline]
-pub const fn pack_fluid_word(model: u32, kind: u8, amount: u8) -> u32 {
-    (model << 16) | (((amount & 0xf) as u32) << 8) | (kind & 0xf) as u32
+pub const fn pack_fluid_word(kind: u8, amount: u8, flow: u8, flags: u8) -> u32 {
+    (kind & 0xf) as u32
+        | (((amount & 0xf) as u32) << 4)
+        | ((flow as u32) << 8)
+        | ((flags as u32) << 16)
 }
 
 #[inline]
@@ -57,12 +84,17 @@ pub const fn fluid_kind(word: u32) -> u32 {
 
 #[inline]
 pub const fn fluid_amount(word: u32) -> u32 {
-    (word >> 8) & 0xf
+    (word >> 4) & 0xf
 }
 
 #[inline]
-pub const fn fluid_model_id(word: u32) -> u32 {
-    word >> 16
+pub const fn fluid_flow(word: u32) -> u32 {
+    (word >> 8) & 0xff
+}
+
+#[inline]
+pub const fn fluid_flags(word: u32) -> u32 {
+    (word >> 16) & 0xff
 }
 
 /// Vanilla's `FluidState.getOwnHeight() * 16`, rounded to the nearest 1/16
@@ -1093,6 +1125,7 @@ pub fn pack_vertex_words(
     light: u32,
     ao: u32,
     color: u32,
+    flow: u32,
 ) -> [u32; VERTEX_WORDS] {
     let sx = block_pos[0] * 16 + local_pos[0];
     let sy = block_pos[1] * 16 + local_pos[1];
@@ -1117,7 +1150,10 @@ pub fn pack_vertex_words(
     let w2 = (sprite_layer & 0xffff) | ((light & 0xff) << 16) | ((ao & 0xff) << 24);
     // The tint is 0x00RRGGBB; the shader reads the four bytes as RGBA, so
     // store it byte-swapped (little-endian byte 0 must be red).
-    let w3 = ((color & 0xff) << 16) | (color & 0x00ff_00) | ((color >> 16) & 0xff);
+    let w3 = ((color & 0xff) << 16)
+        | (color & 0x00ff_00)
+        | ((color >> 16) & 0xff)
+        | ((flow & 0xff) << 24);
 
     [w0, w1, w2, w3]
 }
@@ -1210,7 +1246,9 @@ pub fn mesh_block_tinted<S: MeshSink, T: ModelSource, C: TintSource, N: Neighbor
                 (neighborhood.light(pos) & 0xff, 3)
             };
 
-            let words = pack_vertex_words(pos, lp, normal_code, uv, sprite_layer, light, ao, color);
+            let words = pack_vertex_words(
+                pos, lp, normal_code, uv, sprite_layer, light, ao, color, 255,
+            );
             sink.write_vertex(vertex_base + v as u32, words, face.render_layer());
             v += 1;
         }
@@ -1312,11 +1350,27 @@ fn fluid_neighbor_open<N: NeighborhoodView, T: ModelSource>(
     dir: [i32; 3],
     kind: u32,
 ) -> bool {
+    fluid_neighbor_open_with_state(neighborhood, table, pos, dir, kind).0
+}
+
+#[inline]
+fn fluid_neighbor_open_with_state<N: NeighborhoodView, T: ModelSource>(
+    neighborhood: &N,
+    table: &T,
+    pos: [i32; 3],
+    dir: [i32; 3],
+    kind: u32,
+) -> (bool, u32, bool) {
     let np = [pos[0] + dir[0], pos[1] + dir[1], pos[2] + dir[2]];
-    if fluid_kind(neighborhood.fluid_state(np)) == kind {
-        return false;
-    }
-    !fluid_block_is_solid(neighborhood, table, np)
+    let same_fluid = fluid_kind(neighborhood.fluid_state(np)) == kind;
+    let state = neighborhood.occlusion_state(np);
+    let solid = fluid_block_is_solid(neighborhood, table, np);
+    (!same_fluid && !solid, state, solid)
+}
+
+#[inline]
+fn fluid_uvs(width: u32, height: u32) -> [[u32; 2]; 4] {
+    [[width, 0], [width, height], [0, height], [0, 0]]
 }
 
 /// Emit one fluid quad. The four positions already contain the slope heights;
@@ -1336,6 +1390,7 @@ fn emit_fluid_face<S: MeshSink, T: ModelSource, N: NeighborhoodView>(
     dir_vec: [i32; 3],
     color: u32,
     render_layer: u32,
+    flow: u32,
 ) {
     let mut v = 0;
     while v < 4 {
@@ -1350,6 +1405,7 @@ fn emit_fluid_face<S: MeshSink, T: ModelSource, N: NeighborhoodView>(
             light,
             ao,
             color,
+            flow,
         );
         sink.write_vertex(vertex_base + v as u32, words, render_layer);
         v += 1;
@@ -1377,6 +1433,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
     sink: &mut S,
     tints: &C,
     layer: u32,
+    fluid_visuals: &[GpuFluidVisual],
 ) {
     let pos = index_to_pos(block);
     let word = neighborhood.fluid_state(pos);
@@ -1384,27 +1441,32 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
     if kind == 0 {
         return;
     }
-    let Some(model) = table.model(fluid_model_id(word)) else {
+    let kind_index = kind as usize;
+    if kind_index >= fluid_visuals.len() {
         return;
-    };
-    let face = table.face(model.face_start as usize);
-    let render_layer = face.render_layer();
+    }
+    let visual = fluid_visuals[kind_index];
+    // Bit 1 marks a resolved data-driven fluid visual.
+    if (visual.flags & 2) == 0 {
+        return;
+    }
+    let render_layer = visual.render_layer;
     if layer != u32::MAX && render_layer != layer {
         return;
     }
 
-    let sprite_layer = face.sprite_layer();
-    let uv = face.uvs();
-    let tint_index = face.tint_index();
-    let color = if tint_index != NO_TINT {
-        tints.color(
-            block,
-            tint_index as usize,
-            neighborhood.tint_color(),
-        )
+    let flow = fluid_flow(word);
+    let has_flow = (fluid_flags(word) & 1) != 0 && flow != 255;
+    let flow_byte = if has_flow { flow } else { 255 };
+    let color = if (visual.flags & 1) != 0 {
+        tints.color(block, 0, neighborhood.tint_color())
     } else {
         0xffff_ffff
     };
+
+    let still_uv = fluid_uvs(visual.still_width, visual.still_height);
+    let flow_uv = fluid_uvs(visual.flowing_width, visual.flowing_height);
+    let overlay_uv = fluid_uvs(visual.overlay_width, visual.overlay_height);
 
     let above = [pos[0], pos[1] + 1, pos[2]];
     let own = if fluid_kind(neighborhood.fluid_state(above)) == kind {
@@ -1452,9 +1514,16 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
         )
     };
 
+    // Top: still surface if the fluid is settled; flowing texture with the
+    // flow-angle UV rotation otherwise.
     if fluid_neighbor_open(neighborhood, table, pos, [0, 1, 0], kind) {
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
+        };
+        let (sprite_layer, uv, angle) = if has_flow {
+            (visual.flowing_layer, flow_uv, flow_byte)
+        } else {
+            (visual.still_layer, still_uv, 255)
         };
         emit_fluid_face(
             neighborhood,
@@ -1475,9 +1544,11 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [0, 1, 0],
             color,
             render_layer,
+            angle,
         );
     }
 
+    // Bottom always uses the still material, matching FluidRenderer.
     if fluid_neighbor_open(neighborhood, table, pos, [0, -1, 0], kind) {
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
@@ -1495,16 +1566,29 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
                 [16, 0, 16],
                 [0, 0, 16],
             ],
-            uv,
-            sprite_layer,
+            still_uv,
+            visual.still_layer,
             4,
             [0, -1, 0],
             color,
             render_layer,
+            255,
         );
     }
 
+    // Side faces use the flowing sprite. The optional overlay sprite is used
+    // for non-solid neighbours (glass/leaves), matching vanilla's overlay.
     if fluid_neighbor_open(neighborhood, table, pos, [-1, 0, 0], kind) {
+        let (_, neighbor_state, solid) =
+            fluid_neighbor_open_with_state(neighborhood, table, pos, [-1, 0, 0], kind);
+        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+            && neighbor_state != 0
+            && !solid
+        {
+            (visual.overlay_layer, overlay_uv, 255)
+        } else {
+            (visual.flowing_layer, flow_uv, flow_byte)
+        };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
         };
@@ -1522,10 +1606,21 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [-1, 0, 0],
             color,
             render_layer,
+            angle,
         );
     }
 
     if fluid_neighbor_open(neighborhood, table, pos, [1, 0, 0], kind) {
+        let (_, neighbor_state, solid) =
+            fluid_neighbor_open_with_state(neighborhood, table, pos, [1, 0, 0], kind);
+        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+            && neighbor_state != 0
+            && !solid
+        {
+            (visual.overlay_layer, overlay_uv, 255)
+        } else {
+            (visual.flowing_layer, flow_uv, flow_byte)
+        };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
         };
@@ -1543,10 +1638,21 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [1, 0, 0],
             color,
             render_layer,
+            angle,
         );
     }
 
     if fluid_neighbor_open(neighborhood, table, pos, [0, 0, -1], kind) {
+        let (_, neighbor_state, solid) =
+            fluid_neighbor_open_with_state(neighborhood, table, pos, [0, 0, -1], kind);
+        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+            && neighbor_state != 0
+            && !solid
+        {
+            (visual.overlay_layer, overlay_uv, 255)
+        } else {
+            (visual.flowing_layer, flow_uv, flow_byte)
+        };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
         };
@@ -1564,10 +1670,21 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [0, 0, -1],
             color,
             render_layer,
+            angle,
         );
     }
 
     if fluid_neighbor_open(neighborhood, table, pos, [0, 0, 1], kind) {
+        let (_, neighbor_state, solid) =
+            fluid_neighbor_open_with_state(neighborhood, table, pos, [0, 0, 1], kind);
+        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+            && neighbor_state != 0
+            && !solid
+        {
+            (visual.overlay_layer, overlay_uv, 255)
+        } else {
+            (visual.flowing_layer, flow_uv, flow_byte)
+        };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
         };
@@ -1585,6 +1702,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [0, 0, 1],
             color,
             render_layer,
+            angle,
         );
     }
 }

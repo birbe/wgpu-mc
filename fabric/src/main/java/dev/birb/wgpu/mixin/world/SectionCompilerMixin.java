@@ -17,6 +17,7 @@ import net.minecraft.world.level.lighting.LayerLightEventListener;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -86,12 +87,28 @@ public class SectionCompilerMixin {
                     if (fluidKind == 1 && inside) {
                         fluidTint = BiomeColors.getAverageWaterColor(region, pos) & 0xFFFFFF;
                     }
+                    int flowAngle = 0xFF;
+                    int fluidFlags = 0;
+                    if (fluidKind != 0) {
+                        Vec3 flow = fluid.getFlow(region, pos);
+                        double dx = flow.x;
+                        double dz = flow.z;
+                        if (dx * dx + dz * dz > 1.0e-8) {
+                            fluidFlags |= 1;
+                            double angle = Math.atan2(dz, dx) / (Math.PI * 2.0) + 0.5;
+                            flowAngle = (int) Math.round((angle - Math.floor(angle)) * 255.0) & 0xFF;
+                        }
+                        if (fluid.getAmount() >= 9) {
+                            fluidFlags |= 2;
+                        }
+                    }
                     int skyLevel = sky.getLightValue(pos);
                     int blockLevel = block.getLightValue(pos);
                     payload.putInt(globalId);
                     payload.put((byte) fluidPacked);
                     payload.put((byte) ((skyLevel << 4) | blockLevel));
-                    payload.putShort((short) 0);
+                    payload.put((byte) flowAngle);
+                    payload.put((byte) fluidFlags);
                     payload.putInt(fluidTint);
                     if (inside && (!state.isAir() || fluidKind != 0)) {
                         empty = false;

@@ -17,7 +17,21 @@ struct VertexOut {
     @location(7) light_uv: vec2<f32>,                   // quad corner UV
     @interpolate(flat) @location(8) sprite_layer2: u32,
     @interpolate(flat) @location(9) sprite_blend: f32,
+    @interpolate(flat) @location(10) sprite_size: vec2<f32>,
+    @interpolate(flat) @location(11) flow_angle: f32,
 };
+
+fn flow_uv(uv: vec2<f32>, size: vec2<f32>, angle_byte: f32) -> vec2<f32> {
+    if (angle_byte >= 255.0 || size.x <= 0.0 || size.y <= 0.0) {
+        return uv;
+    }
+    let angle = angle_byte * (6.28318530718 / 255.0);
+    let c = cos(angle);
+    let s = sin(angle);
+    let p = uv - size * 0.5;
+    let r = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) + size * 0.5;
+    return fract(r / size) * size;
+}
 
 @group(1) @binding(0) var t_texture: texture_2d_array<f32>;
 @group(1) @binding(1) var t_sampler: sampler;
@@ -49,7 +63,7 @@ fn face_shade(normal_code: u32) -> f32 {
 @fragment
 fn frag(in: VertexOut) -> @location(0) vec4<f32> {
     // The block array stores one edge-extended sprite per 64px layer.
-    let uv = in.uv * (1.0 / 64.0);
+    let uv = flow_uv(in.uv, in.sprite_size, in.flow_angle) * (1.0 / 64.0);
     let tex1 = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer1), -0.5);
     let tex2 = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer2), -0.5);
     let tex = mix(tex1, tex2, in.sprite_blend);

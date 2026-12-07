@@ -230,7 +230,7 @@ pub fn create_mesh_pipeline(
 
     // Group 0 is the mesh intrinsics layout; the yaml bind groups follow at
     // their declared slots (starting at 1).
-    let task_layout = crate::render::terrain::resources::task_shader_bind_group_layout(device);
+    let task_layout = crate::render::resources::task_shader_bind_group_layout(device);
     let mut mesh_layouts: Vec<Option<&wgpu::BindGroupLayout>> =
         Vec::with_capacity(bind_group_layouts.len() + 1);
     mesh_layouts.push(Some(&task_layout));
@@ -417,7 +417,9 @@ pub fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
             .replace("user(loc6)", "user(TEXCOORD_6)")
             .replace("user(loc7)", "user(TEXCOORD_7)")
             .replace("user(loc8)", "user(TEXCOORD_8)")
-            .replace("user(loc9)", "user(TEXCOORD_9)"),
+            .replace("user(loc9)", "user(TEXCOORD_9)")
+            .replace("user(loc10)", "user(TEXCOORD_10)")
+            .replace("user(loc11)", "user(TEXCOORD_11)"),
     )
 }
 
