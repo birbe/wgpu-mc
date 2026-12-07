@@ -1894,7 +1894,30 @@ use std::collections::HashMap;
 #[cfg(not(mesher_shared_only))]
 use std::sync::Arc;
 #[cfg(not(mesher_shared_only))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+#[cfg(not(mesher_shared_only))]
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Default cap on how many sections may be *started* per frame across all
+/// `submit_chunk_updates` calls. Meshing every queued section in one frame
+/// stalls the render thread while the world streams in; 32 keeps the GPU
+/// batches flowing without a visible hitch.
+#[cfg(not(mesher_shared_only))]
+pub const DEFAULT_SECTIONS_PER_FRAME: u32 = 32;
+
+/// Per-process mesh budget, overridable with `WGPU_MC_MESH_BUDGET`. Zero or an
+/// unparsable value falls back to [`DEFAULT_SECTIONS_PER_FRAME`].
+#[cfg(not(mesher_shared_only))]
+fn sections_per_frame() -> u32 {
+    static BUDGET: OnceLock<u32> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("WGPU_MC_MESH_BUDGET")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .filter(|&value| value != 0)
+            .unwrap_or(DEFAULT_SECTIONS_PER_FRAME)
+    })
+}
 
 #[cfg(not(mesher_shared_only))]
 pub(crate) mod gpu;
@@ -1960,6 +1983,10 @@ struct MesherState {
 pub struct Mesher {
     state: Mutex<MesherState>,
     generation: AtomicU64,
+    /// Sections still allowed to start in the current frame. Reset by
+    /// [`Mesher::begin_frame`] and shared by every `submit_chunk_updates` call
+    /// made during that frame.
+    budget: AtomicU32,
 }
 
 #[cfg(not(mesher_shared_only))]
@@ -1978,7 +2005,15 @@ impl Mesher {
                 manager: None,
             }),
             generation: AtomicU64::new(0),
+            budget: AtomicU32::new(sections_per_frame()),
         }
+    }
+
+    /// Reset the per-frame section budget. Call exactly once per frame, before
+    /// the first [`Mesher::submit_chunk_updates`] of that frame. Offline drains
+    /// ([`WmRenderer::finish_chunk_updates`]) reset it per iteration instead.
+    pub fn begin_frame(&self) {
+        self.budget.store(sections_per_frame(), Ordering::Relaxed);
     }
 
     pub fn mesh_section(&self, pos: IVec3, wm: &WmRenderer, provider: &impl BlockStateProvider) {
@@ -1995,6 +2030,16 @@ impl Mesher {
         let mut input = ChunkMeshInput::capture(pos, manager.clone(), provider);
         input.generation = generation;
         let _ = wm.chunk_update_queue.0.send(input);
+    }
+
+    /// Forget queued and in-flight meshing for one section that left the world
+    /// (the client unloaded its chunk). `collect` only installs results whose
+    /// request is still the latest one, so dropping the entry here makes any
+    /// already-submitted batch result a no-op.
+    pub fn forget_section(&self, pos: IVec3) {
+        let mut state = self.state.lock();
+        state.waiting.remove(&pos);
+        state.latest.remove(&pos);
     }
 
     /// Invalidate queued, in-flight and concurrently captured work when the
@@ -2118,11 +2163,16 @@ impl Mesher {
         // installed/removed.
         scene.sync_mesh_shader(wm);
         while state.block.pending() < 8 {
+            // Strict per-frame budget, shared by every submit call this frame.
+            if self.budget.load(Ordering::Relaxed) == 0 {
+                break;
+            }
             let Some(pos) = state.waiting.keys().next().copied() else {
                 break;
             };
             let (request, input) = state.waiting.remove(&pos).unwrap();
             if Arc::ptr_eq(&input.manager, current) {
+                self.budget.fetch_sub(1, Ordering::Relaxed);
                 state.block.mesh_section(&wm.gpu, request, input);
             } else {
                 state.latest.remove(&input.pos);

@@ -1,6 +1,6 @@
 package dev.birb.wgpu;
 
-import dev.birb.wgpu.rust.WgpuNative;
+import dev.birb.wm.WM;
 import net.fabricmc.fabric.api.resource.IdentifiableResourceReloadListener;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.PreparableReloadListener;
@@ -36,7 +36,7 @@ public final class EngineReloadListener implements IdentifiableResourceReloadLis
     ) {
         return barrier.wait(sharedState).thenRunAsync(() -> {
             try {
-                boolean available = WgpuNative.reloadEngine();
+                boolean available = WM.reload_engine();
                 WgpuMcMod.requestGeometryInvalidation();
                 WgpuMcMod.LOGGER.info("wgpu-mc engine reloaded; terrain pipeline available: {}", available);
             } catch (Throwable throwable) {

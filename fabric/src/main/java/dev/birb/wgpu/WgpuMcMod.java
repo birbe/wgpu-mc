@@ -8,10 +8,14 @@ import net.minecraft.server.packs.PackType;
 import org.lwjgl.sdl.SDLMouse;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import dev.birb.wgpu.backend.WgpuDevice;
 import dev.birb.wgpu.helper.RegistryCapture;
-import dev.birb.wgpu.rust.WgpuNative;
+import dev.birb.wm.WM;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.lang.foreign.MemorySegment;
 
 public class WgpuMcMod implements ClientModInitializer {
 
@@ -29,6 +33,12 @@ public class WgpuMcMod implements ClientModInitializer {
     private static boolean wasInScreen;
     private static net.minecraft.client.multiplayer.ClientLevel lastInvalidatedLevel;
     private static volatile boolean invalidateAfterReload;
+
+    // Large single-tick movement (teleport / portal) detection.
+    private static net.minecraft.client.multiplayer.ClientLevel lastTeleportLevel;
+    private static double lastPlayerX;
+    private static double lastPlayerZ;
+    private static boolean haveLastPlayerPos;
 
     // Automated capture sequence (WGPU_MC_SHOT_DIR): wait for the world to
     // settle, save one engine-rendered frame, then quit.
@@ -66,7 +76,8 @@ public class WgpuMcMod implements ClientModInitializer {
         if (parent != null && !parent.exists() && !parent.mkdirs()) {
             LOGGER.warn("wgpu-mc capture: could not create {}", parent);
         }
-        WgpuNative.requestFrameDumpTo(file.getAbsolutePath());
+        byte[] pathBytes = file.getAbsolutePath().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        WM.request_frame_dump_to(MemorySegment.ofArray(pathBytes), pathBytes.length);
         LOGGER.info("wgpu-mc capture: requested frame dump to {}", path);
     }
 
@@ -93,8 +104,62 @@ public class WgpuMcMod implements ClientModInitializer {
         invalidateAfterReload = true;
     }
 
+    /**
+     * Drop every section the engine has cached. Called when leaving/joining a
+     * world, changing dimension, or after a large teleport: the old world's
+     * geometry lives in a separate buffer/section table and would otherwise
+     * keep rendering until new sections happen to overwrite it.
+     *
+     * Packet handlers run this before their own main-thread hop, so marshal
+     * through {@link Minecraft#execute(Runnable)} (which runs inline when
+     * already on the client thread).
+     */
+    public static void clearEngineSections(String reason) {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null) {
+            return;
+        }
+        client.execute(() -> clearEngineSectionsNow(reason));
+    }
+
+    private static void clearEngineSectionsNow(String reason) {
+        WgpuDevice device = WgpuDevice.getInstance();
+        if (device == null) {
+            return;
+        }
+        var scene = device.getScene();
+        if (scene == null || scene.address() == 0L) {
+            return;
+        }
+        WM.clear_scene_sections(scene);
+        LOGGER.info("wgpu-mc: cleared cached engine sections ({})", reason);
+    }
+
+    /** Queue one unloaded chunk column; must touch the scene on the client thread. */
+    public static void unloadEngineChunk(MemorySegment scene, int chunkX, int chunkZ) {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null) {
+            return;
+        }
+        client.execute(() -> WM.unload_scene_chunk(scene, chunkX, chunkZ));
+    }
+
+    private static void invalidateCompiledGeometry(net.minecraft.client.Minecraft client) {
+        try {
+            client.levelRenderer.invalidateCompiledGeometry(
+                    client.level,
+                    client.options,
+                    client.gameRenderer.mainCamera(),
+                    client.getBlockColors()
+            );
+        } catch (Throwable error) {
+            LOGGER.warn("wgpu-mc: failed to invalidate compiled geometry", error);
+        }
+    }
+
     private static void invalidateOnWorldJoin(net.minecraft.client.Minecraft client) {
         if (client.level == null) {
+            lastInvalidatedLevel = null;
             return;
         }
         if (client.level == lastInvalidatedLevel && !invalidateAfterReload) {
@@ -103,20 +168,42 @@ public class WgpuMcMod implements ClientModInitializer {
         lastInvalidatedLevel = client.level;
         boolean afterReload = invalidateAfterReload;
         invalidateAfterReload = false;
-        try {
-            client.levelRenderer.invalidateCompiledGeometry(
-                    client.level,
-                    client.options,
-                    client.gameRenderer.mainCamera(),
-                    client.getBlockColors()
-            );
-            LOGGER.info(
-                    "wgpu-mc: invalidated compiled geometry {}",
-                    afterReload ? "after resource reload" : "after world join"
-            );
-        } catch (Throwable error) {
-            LOGGER.warn("wgpu-mc: failed to invalidate compiled geometry", error);
+        clearEngineSections(afterReload ? "resource reload" : "world join");
+        invalidateCompiledGeometry(client);
+        LOGGER.info(
+                "wgpu-mc: invalidated compiled geometry {}",
+                afterReload ? "after resource reload" : "after world join"
+        );
+    }
+
+    /**
+     * A single-tick horizontal jump larger than this is a teleport/portal, not
+     * ordinary movement. Rebuild the engine's section set from scratch so the
+     * pre-teleport terrain cannot linger.
+     */
+    private static void checkLargeTeleport(net.minecraft.client.Minecraft client) {
+        if (client.level == null || client.player == null) {
+            lastTeleportLevel = null;
+            haveLastPlayerPos = false;
+            return;
         }
+        if (client.level != lastTeleportLevel) {
+            lastTeleportLevel = client.level;
+            haveLastPlayerPos = false;
+        }
+        double x = client.player.getX();
+        double z = client.player.getZ();
+        if (haveLastPlayerPos) {
+            double dx = x - lastPlayerX;
+            double dz = z - lastPlayerZ;
+            if (dx * dx + dz * dz > 64.0 * 64.0) {
+                clearEngineSections("large teleport");
+                invalidateCompiledGeometry(client);
+            }
+        }
+        lastPlayerX = x;
+        lastPlayerZ = z;
+        haveLastPlayerPos = true;
     }
 
     private static void tickCaptureSequence(net.minecraft.client.Minecraft client) {
@@ -173,13 +260,13 @@ public class WgpuMcMod implements ClientModInitializer {
                 if (++shotTicks >= warmup) {
                     logCamera(client);
                     if (System.getenv("WGPU_MC_CAPTURE") != null) {
-                        WgpuNative.requestGpuCapture();
+                        WM.request_gpu_capture();
                     }
                     if (System.getenv("WGPU_MC_DUMP_MESHES") != null) {
                         dev.birb.wgpu.backend.WgpuDevice device =
                                 dev.birb.wgpu.backend.WgpuDevice.getInstance();
                         if (device != null) {
-                            WgpuNative.debugDumpScene(device.getScene().address());
+                            WM.debug_dump_scene(device.getScene());
                         }
                     }
                     requestDump(dir + "/wgpu.ppm");
@@ -260,12 +347,13 @@ public class WgpuMcMod implements ClientModInitializer {
 
             maintainCursorCapture(client);
             invalidateOnWorldJoin(client);
+            checkLargeTeleport(client);
             tickCaptureSequence(client);
 
             boolean inScreen = client.gui.screen() != null;
             if (inScreen != wasInScreen) {
                 wasInScreen = inScreen;
-                WgpuNative.setInScreen(inScreen);
+                WM.set_in_screen(inScreen);
             }
 
             // Dev convenience: `WGPU_MC_AUTOJOIN=<save folder>` jumps straight

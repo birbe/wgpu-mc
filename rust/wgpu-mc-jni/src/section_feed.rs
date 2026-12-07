@@ -10,11 +10,7 @@
 use std::collections::HashMap;
 use std::slice;
 
-use glam::{IVec3, ivec3};
-use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, ReleaseMode};
-use jni::sys::jint;
-use jni_fn::jni_fn;
+use glam::{IVec3, ivec2, ivec3};
 use wgpu_mc::mc::block::ChunkBlockState;
 use wgpu_mc::mc::chunk::{BlockStateProvider, LightLevel, bake_section};
 
@@ -119,30 +115,28 @@ impl BlockStateProvider for HaloSectionProvider {
     }
 }
 
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn bakeSectionSimple(
-    mut env: JNIEnv,
-    _class: JClass,
-    x: jint,
-    y: jint,
-    z: jint,
-    payload: JByteArray,
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bake_section_simple(
+    x: i32,
+    y: i32,
+    z: i32,
+    payload: *const u8,
+    payload_len: usize,
 ) {
     let Some(wm) = RENDERER.get() else {
         return;
     };
+    if payload.is_null() || payload_len < 16 {
+        return;
+    }
     let feed = FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if feed % 256 == 0 {
         log::info!("section feed: {feed} sections captured");
     }
 
-    // One critical region for the complete payload. Everything is copied out
-    // before the mesher runs, so the provider never outlives this call.
-    let payload = unsafe {
-        env.get_array_elements_critical(&payload, ReleaseMode::NoCopyBack)
-            .unwrap()
-    };
-    let bytes = unsafe { slice::from_raw_parts(payload.as_ptr() as *const u8, payload.len()) };
+    // The host passes the payload array as a raw pointer; everything is copied
+    // out before the mesher runs, so the provider never outlives this call.
+    let bytes = unsafe { slice::from_raw_parts(payload, payload_len) };
     if bytes.len() < 16 {
         return;
     }
@@ -226,4 +220,58 @@ pub fn bakeSectionSimple(
     };
 
     bake_section(ivec3(x, y, z), wm, &provider);
+}
+
+/// Drop every section the engine has cached, e.g. when leaving a world or
+/// switching dimensions. The mesher queue is invalidated at the same time so a
+/// section captured for the previous world cannot be installed afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clear_scene_sections(scene: *mut std::ffi::c_void) {
+    let Some(wm) = RENDERER.get() else {
+        return;
+    };
+    if scene.is_null() {
+        return;
+    }
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    let count = scene.section_storage.iter().count();
+    wm.mesher.clear(wm);
+    scene.section_storage.clear();
+    scene.dirty_sections.clear();
+    scene.translucent_frame = None;
+    scene.sync_mesh_shader(wm);
+    if count > 0 {
+        log::info!("cleared {count} cached scene sections");
+    }
+}
+
+/// Drop the cached sections for one 16x16 chunk column after the client unloads
+/// it. The chunk will be re-fed if Minecraft loads/compiles it again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unload_scene_chunk(
+    scene: *mut std::ffi::c_void,
+    chunk_x: i32,
+    chunk_z: i32,
+) {
+    let Some(wm) = RENDERER.get() else {
+        return;
+    };
+    if scene.is_null() {
+        return;
+    }
+    let scene = unsafe { &mut *(scene as *mut wgpu_mc::mc::Scene) };
+    let removed = scene
+        .section_storage
+        .remove_chunk(ivec2(chunk_x, chunk_z));
+    if removed.is_empty() {
+        return;
+    }
+    for pos in &removed {
+        wm.mesher.forget_section(*pos);
+    }
+    scene.dirty_sections.retain(|pos| !removed.contains(pos));
+    scene.translucent_frame = None;
+    // The section table is synced once by the next `submit_chunk_updates`,
+    // which always runs before terrain is drawn. Syncing per unloaded chunk
+    // would rescan the whole table and stall during a view-distance change.
 }

@@ -2,7 +2,7 @@ package dev.birb.wgpu.mixin.render;
 
 import com.mojang.renderpearl.api.commands.RenderPass;
 import dev.birb.wgpu.EngineTerrain;
-import dev.birb.wgpu.rust.WgpuNative;
+import dev.birb.wm.WM;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
@@ -12,6 +12,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import org.joml.Matrix4f;
+
+import java.lang.foreign.MemorySegment;
 
 @Mixin(LevelRenderer.class)
 public class LevelRendererMixin {
@@ -56,7 +58,7 @@ public class LevelRendererMixin {
                     projection[base + 2] =
                             0.5f * (projection[base + 2] + projection[base + 3]);
                 }
-                WgpuNative.setMatrix(0, projection);
+                WM.set_matrix(0, MemorySegment.ofArray(projection), projection.length);
             } else if (!wgpu$loggedMatrices) {
                 wgpu$loggedMatrices = true;
                 org.slf4j.LoggerFactory.getLogger("electrum").warn(
@@ -93,11 +95,11 @@ public class LevelRendererMixin {
             }
             float[] view = new float[16];
             viewMatrix.get(view);
-            WgpuNative.setMatrix(2, view);
+            WM.set_matrix(2, MemorySegment.ofArray(view), view.length);
         }
         float[] identity = new float[16];
         new Matrix4f().get(identity);
-        WgpuNative.setMatrix(3, identity);
+        WM.set_matrix(3, MemorySegment.ofArray(identity), identity.length);
 
         // Matrices are uploaded; build the Hi-Z depth prepass while no render
         // pass is open yet. The cull results are consumed in `executeSolid`.

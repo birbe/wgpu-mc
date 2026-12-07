@@ -1001,21 +1001,28 @@ pub extern "C" fn request_frame_dump() {
 ///
 /// Called from the Fabric capture sequence so a single run can save the
 /// Minecraft-rendered frame and the wgpu-mc-rendered frame for comparison.
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn requestFrameDumpTo(mut env: JNIEnv, _class: JClass, path: jni::objects::JString) {
-    let Ok(path) = env.get_string(&path) else {
+/// `path` is a UTF-8 byte buffer passed through Panama.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn request_frame_dump_to(path: *const u8, path_len: usize) {
+    if path.is_null() || path_len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(path, path_len) };
+    let Ok(path) = std::str::from_utf8(bytes) else {
         return;
     };
-    let path: String = path.into();
     if path.is_empty() {
         return;
     }
-    *FRAME_DUMP_PATH.lock() = Some(path);
+    *FRAME_DUMP_PATH.lock() = Some(path.to_string());
     FRAME_DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn present_surface(wm: &WmRenderer, surface_texture: Box<SurfaceTexture>) {
+    // Reset the per-frame meshing budget once, before any of the submit calls
+    // in this frame (pump_mesher here, prepare_occlusion/render_engine too).
+    wm.mesher.begin_frame();
     pump_mesher(wm);
     {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -1488,8 +1495,8 @@ static GPU_CAPTURE_REQUEST: std::sync::atomic::AtomicBool =
 
 /// Start a Metal GPU trace on the next presented frame (if `WGPU_MC_CAPTURE` is
 /// set). Used by the capture sequence so the trace contains the engine frame.
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn requestGpuCapture() {
+#[unsafe(no_mangle)]
+pub extern "C" fn request_gpu_capture() {
     GPU_CAPTURE_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -2119,9 +2126,9 @@ pub extern "C" fn prepare_occlusion(wm: &WmRenderer, scene: *mut std::ffi::c_voi
 /// Read back the installed section meshes and log each one's world-space
 /// bounding box. This checks the GPU mesher, the batch copy and the scene
 /// allocator independently of the render path.
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn debugDumpScene(_env: JNIEnv, _class: JClass, scene: jlong) {
-    if scene == 0 {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn debug_dump_scene(scene: *mut std::ffi::c_void) {
+    if scene.is_null() {
         return;
     }
     let Some(wm) = RENDERER.get() else {

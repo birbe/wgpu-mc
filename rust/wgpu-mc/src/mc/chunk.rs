@@ -244,6 +244,35 @@ impl SectionStorage {
             self.allocator.free_range(layer.index_range.clone());
         }
     }
+
+    /// Drop every section belonging to the chunk at `chunk` (chunk coordinates)
+    /// and free its buffer ranges. Returns the removed section positions so the
+    /// caller can cancel any queued meshing work for them.
+    pub fn remove_chunk(&mut self, chunk: IVec2) -> Vec<IVec3> {
+        let mut removed = Vec::new();
+        let mut ranges = Vec::new();
+        for (pos, section) in &self.storage {
+            if pos.x.div_euclid(16) != chunk.x || pos.z.div_euclid(16) != chunk.y {
+                continue;
+            }
+            removed.push(*pos);
+            for layer in section.layers.iter().flatten() {
+                ranges.push(layer.vertex_range.clone());
+                ranges.push(layer.index_range.clone());
+            }
+        }
+        for range in ranges {
+            self.allocator.free_range(range);
+        }
+        for pos in &removed {
+            self.storage.remove(pos);
+        }
+        if !removed.is_empty() {
+            self.revision += 1;
+        }
+        removed
+    }
+
     pub fn iter(&self) -> std::collections::hash_map::Iter<'_, IVec3, Section> {
         self.storage.iter()
     }

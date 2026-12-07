@@ -6,10 +6,6 @@
 
 use std::sync::OnceLock;
 
-use jni::JNIEnv;
-use jni::objects::{JClass, JString};
-use jni::sys::jboolean;
-use jni_fn::jni_fn;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use wgpu_mc::WmRenderer;
@@ -60,11 +56,11 @@ pub fn air_state_key() -> Option<BlockstateKey> {
 /// The initial bake runs during `create_device`, before the resource manager can
 /// resolve blockstates/models, so it is repeated here once resources are loaded
 /// (and again on every resource reload).
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn reloadEngine(_env: JNIEnv, _class: JClass) -> jboolean {
+#[unsafe(no_mangle)]
+pub extern "C" fn reload_engine() -> bool {
     let Some(wm) = crate::RENDERER.get() else {
         log::warn!("reloadEngine called before the renderer was created");
-        return 0;
+        return false;
     };
 
     log::info!("re-baking block registry after resource load");
@@ -85,12 +81,23 @@ pub fn reloadEngine(_env: JNIEnv, _class: JClass) -> jboolean {
         .map(|graph| graph.lock().has_pipeline("occlusion"))
         .unwrap_or(false);
     log::info!("engine terrain pipeline available after reload: {available}");
-    available as jboolean
+    available
 }
 
-#[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn registerBlockStates(mut env: JNIEnv, _class: JClass, payload: JString) {
-    let payload: String = env.get_string(&payload).unwrap().into();
+/// Register Minecraft's block-state table from a UTF-8 byte buffer.
+///
+/// The host passes the payload as a raw pointer (Panama), so this avoids a JNI
+/// string round-trip; the data is copied into `BULK_STATES` before returning.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn register_block_states(payload: *const u8, payload_len: usize) {
+    if payload.is_null() {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(payload, payload_len) };
+    let Ok(payload) = std::str::from_utf8(bytes) else {
+        log::warn!("register_block_states: payload is not UTF-8");
+        return;
+    };
     let mut states = BULK_STATES.write();
     states.clear();
 

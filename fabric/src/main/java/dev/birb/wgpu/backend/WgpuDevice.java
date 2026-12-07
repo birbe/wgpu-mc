@@ -46,7 +46,9 @@ public class WgpuDevice implements GpuDeviceBackend {
         INSTANCE = this;
         this.wm = MemorySegment.ofAddress(WgpuNative.create_device());
         dev.birb.wgpu.helper.RegistryCapture.captureAll();
-        WgpuNative.registerBlockStates(dev.birb.wgpu.helper.RegistryCapture.payload());
+        byte[] states = dev.birb.wgpu.helper.RegistryCapture.payload()
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        WM.register_block_states(MemorySegment.ofArray(states), states.length);
         WM.bake_registry(this.wm);
     }
 

@@ -254,6 +254,9 @@ impl WmRenderer {
     /// should call `submit_chunk_updates` each frame instead.
     pub fn finish_chunk_updates(&self, scene: &mut Scene) {
         while !self.chunk_update_queue.1.is_empty() || !self.mesher.is_idle() {
+            // Offline drain: bypass the interactive per-frame cap so this
+            // completes instead of taking one frame per 32 sections.
+            self.mesher.begin_frame();
             self.mesher.submit_chunk_updates(self, scene);
             self.gpu
                 .device

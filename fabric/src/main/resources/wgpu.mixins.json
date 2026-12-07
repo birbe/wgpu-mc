@@ -9,7 +9,9 @@
     "render.LevelRendererMixin",
     "render.ChunkSectionsToRenderMixin",
     "shader.GlslCompilerMixin",
-    "world.SectionCompilerMixin"
+    "world.SectionCompilerMixin",
+    "world.ClientChunkCacheMixin",
+    "world.ClientPacketListenerMixin"
   ],
   "injectors": {
     "defaultRequire": 1
