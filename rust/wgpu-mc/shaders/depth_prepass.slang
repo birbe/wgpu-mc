@@ -3,6 +3,8 @@ import section_common;
 struct VertexOut
 {
     float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation uint spriteLayer : TEXCOORD1;
 }
 
 groupshared TaskPayload gPayload;
@@ -30,11 +32,11 @@ void taskMain(
     bool frustumPass = frustumVisible(params.viewProjection, mn, mx);
     bool wasVisible = (previousVisibility[slot / 32] & (1u << (slot & 31))) != 0;
 
-    // Solid geometry only: cutout quads are not alpha-tested in this pass, so
-    // they must not contribute occluder depth to the Hi-Z chain. The colour
-    // pass still renders them normally.
-    if(section.valid == 1 && frustumPass && wasVisible && section.solidQuadCount > 0) {
-        DispatchMesh((section.solidQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
+    // Solid geometry plus cutout, which is alpha-tested by the fragment stage
+    // before it may contribute occluder depth to the Hi-Z chain.
+    if(section.valid == 1 && frustumPass && wasVisible
+        && section.solidQuadCount + section.cutoutQuadCount > 0) {
+        DispatchMesh((section.solidQuadCount + section.cutoutQuadCount + MESH_THREADS_PER_WORKGROUP - 1) / MESH_THREADS_PER_WORKGROUP, 1, 1, gPayload);
     }
 }
 
@@ -53,7 +55,8 @@ void meshMain(
     OutputIndices<uint3, MESH_THREADS_PER_WORKGROUP * 6> indices)
 {
     uint groupQuadBase = QUADS_PER_MESH_WORKGROUP * svGroupID.x;
-    uint totalQuads = taskPayload.info.solidQuadCount;
+    uint solidQuads = taskPayload.info.solidQuadCount;
+    uint totalQuads = solidQuads + taskPayload.info.cutoutQuadCount;
     // Quads this mesh threadgroup emits. Every thread of the workgroup must
     // call SetMeshOutputCounts with the SAME counts (Metal defaults to zero
     // primitives otherwise), so early returns are guards, not exits.
@@ -67,12 +70,13 @@ void meshMain(
     }
     uint localQuadIndex = groupQuadBase + tid;
 
-    // Solid quads start at the section's solid offset. Cutout quads are
-    // deliberately not included in the depth prepass.
-    uint wordBase = taskPayload.info.solidOffset + localQuadIndex * 16;
+    // Solid quads first, then cutout. The cutout fragments are alpha-tested by
+    // the fragment shader before they write depth.
+    uint wordBase = localQuadIndex < solidQuads
+        ? taskPayload.info.solidOffset + localQuadIndex * 16
+        : taskPayload.info.cutoutOffset + (localQuadIndex - solidQuads) * 16;
 
-    // Positions are section-local in 1/16-block units (pack_vertex_words);
-    // only word 0 is needed for the depth prepass.
+    // Positions are section-local in 1/16-block units (pack_vertex_words).
     float3 origin = float3(taskPayload.info.pos) - params.cameraSection;
 
     uint base = svGroupThreadID.x * 4;
@@ -80,6 +84,8 @@ void meshMain(
     for (int v = 0; v < 4; v++)
     {
         uint w = sectionQuads[wordBase + v * 4];
+        uint w1 = sectionQuads[wordBase + v * 4 + 1];
+        uint w2 = sectionQuads[wordBase + v * 4 + 2];
         uint flags = (w >> 24) & 7;
         float3 local = (
             float3(w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff)
@@ -88,6 +94,8 @@ void meshMain(
 
         VertexOut out;
         out.position = mul(params.viewProjection, float4(origin + local, 1.0));
+        out.uv = float2(w1 & 0xffff, (w1 >> 16) & 0xffff);
+        out.spriteLayer = w2 & 0xffff;
         vertices[base + v] = out;
     }
 

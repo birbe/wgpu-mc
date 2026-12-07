@@ -9,9 +9,14 @@ pipelines:
   # yaml declares none.
   terrain_depth:
     mesh_shader: depth_prepass
+    frag_shader: terrain_depth_cutout
     geometry: "@geo_terrain_solid"
     depth: "@texture_depth"
     depth_write: true
+    bind_groups:
+      1:
+        0: "@texture_block_array"
+        1: "@sampler"
   # Full redraw: every section is Hi-Z tested (section-level in the task
   # shader, quad-level in the mesh shader) and the survivors are recorded into
   # the current visibility buffer for next frame's prepass. Group 0 is reserved

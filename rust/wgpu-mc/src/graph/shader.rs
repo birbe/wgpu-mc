@@ -208,9 +208,10 @@ pub fn create_mesh_pipeline(
         return None;
     }
 
-    // Mesh pipelines have no reflected vertex stage, so the WGSL fragment is
-    // compiled to the platform's passthrough form.
-    let fragment_module = if pipeline_config.output.is_empty() {
+    // A mesh pipeline may have no colour targets (the depth prepass) but still
+    // needs a fragment stage to alpha-test cutout geometry before it writes
+    // depth. Load the fragment shader whenever one is configured.
+    let fragment_module = if pipeline_config.frag_shader.is_none() {
         None
     } else {
         Some(create_mesh_fragment_module(
