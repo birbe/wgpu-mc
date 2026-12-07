@@ -35,6 +35,7 @@ static CAMERA_VIEW: parking_lot::Mutex<Option<[f32; 16]>> = parking_lot::Mutex::
 /// Translate a WGSL fragment entry point to MSL for the passthrough Metal
 /// pipeline. The mesh stage is passthrough MSL as well, so wgpu cannot reflect
 /// either stage's interface; this deliberately skips full validation.
+#[cfg(target_os = "macos")]
 fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
     let module = naga::front::wgsl::parse_str(source).ok()?;
     let info = naga::valid::Validator::new(
@@ -96,6 +97,28 @@ fn wgsl_fragment_to_msl(source: &str, entry: &str) -> Option<String> {
             .replace("user(loc3)", "user(TEXCOORD_3)")
             .replace("user(loc4)", "user(TEXCOORD_4)"),
     )
+}
+
+/// Translate a WGSL fragment entry point to SPIR-V for the passthrough Vulkan
+/// pipeline. Like the MSL path, the mesh stage is passthrough, so wgpu cannot
+/// cross-validate the interface; this deliberately skips full validation.
+#[cfg(not(target_os = "macos"))]
+fn wgsl_fragment_to_spirv(source: &str, entry: &str) -> Option<Vec<u32>> {
+    let module = naga::front::wgsl::parse_str(source).ok()?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::empty(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .ok()?;
+
+    let mut options = naga::back::spv::Options::default();
+    options.fake_missing_bindings = false;
+    let pipeline_options = naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Fragment,
+        entry_point: entry.to_string(),
+    };
+    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline_options)).ok()
 }
 
 /// `id` matches the host's matrix ids: 0 = projection, 2 = view.
@@ -539,42 +562,99 @@ impl RenderGraph {
                 // loaded separately below.
                 // The path is baked in at compile time by build.rs; build-script
                 // env vars are invisible to std::env::var at runtime.
-                let msl_path: Option<&str> = match mesh_shader_name {
-                    "depth_prepass" => Some(env!("WGPUMC_SLANG_MSL_DEPTH_PREPASS")),
-                    "occlusion" => Some(env!("WGPUMC_SLANG_MSL_OCCLUSION")),
-                    _ => None,
-                };
-                let Some(msl) = msl_path.and_then(|path| std::fs::read_to_string(path).ok()) else {
-                    log::error!(
-                        "no slang MSL found for mesh shader {mesh_shader_name}; \
-                         was slangc available when building?"
-                    );
-                    continue;
+                #[cfg(target_os = "macos")]
+                let module = {
+                    let msl_path: Option<&str> = match mesh_shader_name {
+                        "depth_prepass" => Some(env!("WGPUMC_SLANG_MSL_DEPTH_PREPASS")),
+                        "occlusion" => Some(env!("WGPUMC_SLANG_MSL_OCCLUSION")),
+                        _ => None,
+                    };
+                    let Some(msl) =
+                        msl_path.and_then(|path| std::fs::read_to_string(path).ok())
+                    else {
+                        log::error!(
+                            "no slang MSL found for mesh shader {mesh_shader_name}; \
+                             was slangc available when building?"
+                        );
+                        continue;
+                    };
+
+                    // SAFETY: the MSL is produced by our own build script from
+                    // the slang sources in shaders/ and is never user-supplied.
+                    unsafe {
+                        wm.gpu
+                            .device
+                            .create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(&label),
+                                    entry_points: std::borrow::Cow::Owned(vec![
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "taskMain".into(),
+                                            workgroup_size: (1, 1, 1),
+                                        },
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "meshMain".into(),
+                                            // section_common.MESH_THREADS_PER_WORKGROUP
+                                            workgroup_size: (32, 1, 1),
+                                        },
+                                    ]),
+                                    msl: Some(msl.into()),
+                                    ..Default::default()
+                                },
+                            )
+                    }
                 };
 
-                // SAFETY: the MSL is produced by our own build script from the
-                // slang sources in shaders/ and is never user-supplied.
-                let module = unsafe {
-                    wm.gpu
-                        .device
-                        .create_shader_module_passthrough(
-                            wgpu::ShaderModuleDescriptorPassthrough {
-                                label: Some(&label),
-                                entry_points: std::borrow::Cow::Owned(vec![
-                                    wgpu::PassthroughShaderEntryPoint {
-                                        name: "taskMain".into(),
-                                        workgroup_size: (1, 1, 1),
-                                    },
-                                    wgpu::PassthroughShaderEntryPoint {
-                                        name: "meshMain".into(),
-                                        // section_common.MESH_THREADS_PER_WORKGROUP
-                                        workgroup_size: (32, 1, 1),
-                                    },
-                                ]),
-                                msl: Some(msl.into()),
-                                ..Default::default()
-                            },
-                        )
+                #[cfg(not(target_os = "macos"))]
+                let module = {
+                    let spirv_path: Option<&str> = match mesh_shader_name {
+                        "depth_prepass" => Some(env!("WGPUMC_SLANG_SPV_DEPTH_PREPASS")),
+                        "occlusion" => Some(env!("WGPUMC_SLANG_SPV_OCCLUSION")),
+                        _ => None,
+                    };
+                    let Some(bytes) = spirv_path.and_then(|path| std::fs::read(path).ok()) else {
+                        log::error!(
+                            "no slang SPIR-V found for mesh shader {mesh_shader_name}; \
+                             was slangc available when building?"
+                        );
+                        continue;
+                    };
+                    if bytes.len() % 4 != 0 {
+                        log::error!(
+                            "slang SPIR-V for mesh shader {mesh_shader_name} has an invalid length"
+                        );
+                        continue;
+                    }
+                    let spirv: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+                        .collect();
+
+                    // SAFETY: the SPIR-V is produced by our own build script
+                    // from the slang sources in shaders/ and is never
+                    // user-supplied.
+                    unsafe {
+                        wm.gpu
+                            .device
+                            .create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(&label),
+                                    entry_points: std::borrow::Cow::Owned(vec![
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "taskMain".into(),
+                                            workgroup_size: (1, 1, 1),
+                                        },
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "meshMain".into(),
+                                            // section_common.MESH_THREADS_PER_WORKGROUP
+                                            workgroup_size: (32, 1, 1),
+                                        },
+                                    ]),
+                                    spirv: Some(std::borrow::Cow::Owned(spirv)),
+                                    ..Default::default()
+                                },
+                            )
+                    }
                 };
 
                 // Mesh pipelines reserve group 0 for the engine's
@@ -588,9 +668,11 @@ impl RenderGraph {
                     continue;
                 }
 
-                // The fragment stage is authored in WGSL and compiled to MSL
-                // here. Both stages are passthrough MSL, so wgpu does not try to
-                // cross-validate their interfaces (the mesh stage exposes none).
+                // The fragment stage is authored in WGSL and compiled to the
+                // platform's passthrough form. Both stages are passthrough, so
+                // wgpu does not try to cross-validate their interfaces (the
+                // mesh stage exposes none).
+                #[cfg(target_os = "macos")]
                 let fragment_module = if pipeline_config.output.is_empty() {
                     None
                 } else {
@@ -632,6 +714,53 @@ impl RenderGraph {
                                         },
                                     ]),
                                     msl: Some(msl.into()),
+                                    ..Default::default()
+                                },
+                            )
+                    })
+                };
+                #[cfg(not(target_os = "macos"))]
+                let fragment_module = if pipeline_config.output.is_empty() {
+                    None
+                } else {
+                    let frag_name = pipeline_config
+                        .frag_shader
+                        .as_deref()
+                        .unwrap_or("terrain_viewer");
+                    let path = ResourcePath(format!("wgpu_mc:shaders/{frag_name}.wgsl"));
+                    let Some(source) = wm.mc.resource_provider.get_bytes(&path) else {
+                        log::error!(
+                            "failed to load fragment shader for mesh pipeline {pipeline_name}"
+                        );
+                        continue;
+                    };
+                    let Ok(source) = std::str::from_utf8(&source) else {
+                        log::error!(
+                            "fragment shader for mesh pipeline {pipeline_name} is not UTF-8"
+                        );
+                        continue;
+                    };
+                    let Some(spirv) = wgsl_fragment_to_spirv(source, "frag") else {
+                        log::error!(
+                            "failed to compile fragment shader for mesh pipeline {pipeline_name}"
+                        );
+                        continue;
+                    };
+                    // SAFETY: the SPIR-V is generated by naga from our own WGSL
+                    // shader and is never user-supplied.
+                    Some(unsafe {
+                        wm.gpu
+                            .device
+                            .create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(&label),
+                                    entry_points: std::borrow::Cow::Owned(vec![
+                                        wgpu::PassthroughShaderEntryPoint {
+                                            name: "frag".into(),
+                                            workgroup_size: (0, 0, 0),
+                                        },
+                                    ]),
+                                    spirv: Some(std::borrow::Cow::Owned(spirv)),
                                     ..Default::default()
                                 },
                             )
