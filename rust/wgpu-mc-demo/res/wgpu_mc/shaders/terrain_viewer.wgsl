@@ -49,7 +49,8 @@ fn flow_uv(uv: vec2<f32>, size: vec2<f32>, angle_byte: f32) -> vec2<f32> {
     if (angle_byte >= 255.0 || size.x <= 0.0 || size.y <= 0.0) {
         return uv;
     }
-    let angle = angle_byte * (6.28318530718 / 255.0);
+    // Match FluidRenderer: atan2(flow.z, flow.x) - PI/2.
+    let angle = angle_byte * (6.28318530718 / 255.0) - 1.57079632679;
     let c = cos(angle);
     let s = sin(angle);
     let p = uv - size * 0.5;

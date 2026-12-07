@@ -1373,6 +1373,19 @@ fn fluid_uvs(width: u32, height: u32) -> [[u32; 2]; 4] {
     [[width, 0], [width, height], [0, height], [0, 0]]
 }
 
+/// Side faces use half the flow texture width and a vertical coordinate that
+/// follows the fluid's two corner heights, matching FluidRenderer's
+/// `getU(0)/getU(0.5)` and `getV((1 - height) * 0.5)` mapping. Side UVs are not
+/// rotated by the horizontal flow angle.
+#[inline]
+fn fluid_side_uv(width: u32, height: u32, h1: i32, h2: i32) -> [[u32; 2]; 4] {
+    let half_width = width / 2;
+    let half_height = height / 2;
+    let v1 = half_height * (16 - h1).max(0) as u32 / 16;
+    let v2 = half_height * (16 - h2).max(0) as u32 / 16;
+    [[0, half_height], [0, v1], [half_width, v2], [half_width, half_height]]
+}
+
 /// Emit one fluid quad. The four positions already contain the slope heights;
 /// the winding and UVs match the old fixed-height fluid model.
 #[allow(clippy::too_many_arguments)]
@@ -1466,7 +1479,6 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
 
     let still_uv = fluid_uvs(visual.still_width, visual.still_height);
     let flow_uv = fluid_uvs(visual.flowing_width, visual.flowing_height);
-    let overlay_uv = fluid_uvs(visual.overlay_width, visual.overlay_height);
 
     let above = [pos[0], pos[1] + 1, pos[2]];
     let own = if fluid_kind(neighborhood.fluid_state(above)) == kind {
@@ -1581,13 +1593,19 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
     if fluid_neighbor_open(neighborhood, table, pos, [-1, 0, 0], kind) {
         let (_, neighbor_state, solid) =
             fluid_neighbor_open_with_state(neighborhood, table, pos, [-1, 0, 0], kind);
-        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+        let (sprite_layer, uv) = if visual.overlay_layer != u32::MAX
             && neighbor_state != 0
             && !solid
         {
-            (visual.overlay_layer, overlay_uv, 255)
+            (
+                visual.overlay_layer,
+                fluid_side_uv(visual.overlay_width, visual.overlay_height, sw, nw),
+            )
         } else {
-            (visual.flowing_layer, flow_uv, flow_byte)
+            (
+                visual.flowing_layer,
+                fluid_side_uv(visual.flowing_width, visual.flowing_height, sw, nw),
+            )
         };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
@@ -1606,20 +1624,26 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [-1, 0, 0],
             color,
             render_layer,
-            angle,
+            255,
         );
     }
 
     if fluid_neighbor_open(neighborhood, table, pos, [1, 0, 0], kind) {
         let (_, neighbor_state, solid) =
             fluid_neighbor_open_with_state(neighborhood, table, pos, [1, 0, 0], kind);
-        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+        let (sprite_layer, uv) = if visual.overlay_layer != u32::MAX
             && neighbor_state != 0
             && !solid
         {
-            (visual.overlay_layer, overlay_uv, 255)
+            (
+                visual.overlay_layer,
+                fluid_side_uv(visual.overlay_width, visual.overlay_height, ne, se),
+            )
         } else {
-            (visual.flowing_layer, flow_uv, flow_byte)
+            (
+                visual.flowing_layer,
+                fluid_side_uv(visual.flowing_width, visual.flowing_height, ne, se),
+            )
         };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
@@ -1638,20 +1662,26 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [1, 0, 0],
             color,
             render_layer,
-            angle,
+            255,
         );
     }
 
     if fluid_neighbor_open(neighborhood, table, pos, [0, 0, -1], kind) {
         let (_, neighbor_state, solid) =
             fluid_neighbor_open_with_state(neighborhood, table, pos, [0, 0, -1], kind);
-        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+        let (sprite_layer, uv) = if visual.overlay_layer != u32::MAX
             && neighbor_state != 0
             && !solid
         {
-            (visual.overlay_layer, overlay_uv, 255)
+            (
+                visual.overlay_layer,
+                fluid_side_uv(visual.overlay_width, visual.overlay_height, nw, ne),
+            )
         } else {
-            (visual.flowing_layer, flow_uv, flow_byte)
+            (
+                visual.flowing_layer,
+                fluid_side_uv(visual.flowing_width, visual.flowing_height, nw, ne),
+            )
         };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
@@ -1670,20 +1700,26 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [0, 0, -1],
             color,
             render_layer,
-            angle,
+            255,
         );
     }
 
     if fluid_neighbor_open(neighborhood, table, pos, [0, 0, 1], kind) {
         let (_, neighbor_state, solid) =
             fluid_neighbor_open_with_state(neighborhood, table, pos, [0, 0, 1], kind);
-        let (sprite_layer, uv, angle) = if visual.overlay_layer != u32::MAX
+        let (sprite_layer, uv) = if visual.overlay_layer != u32::MAX
             && neighbor_state != 0
             && !solid
         {
-            (visual.overlay_layer, overlay_uv, 255)
+            (
+                visual.overlay_layer,
+                fluid_side_uv(visual.overlay_width, visual.overlay_height, se, sw),
+            )
         } else {
-            (visual.flowing_layer, flow_uv, flow_byte)
+            (
+                visual.flowing_layer,
+                fluid_side_uv(visual.flowing_width, visual.flowing_height, se, sw),
+            )
         };
         let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
             return;
@@ -1702,7 +1738,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             [0, 0, 1],
             color,
             render_layer,
-            angle,
+            255,
         );
     }
 }

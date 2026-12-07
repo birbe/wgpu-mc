@@ -103,6 +103,24 @@ impl BlockModels {
             }
             states.push(keys.into_boxed_slice());
         }
+
+        // Minecraft's `LeavesBlock.skipRendering` keeps leaf-to-leaf faces in
+        // fancy mode. A full-cube leaf model otherwise advertises a cull face
+        // on every side, which erases the internal leaf surfaces. Give leaf
+        // models no cull mask so their own faces are always meshed; solid
+        // neighbours still cull their faces through their own masks.
+        for (block_index, name) in manager.names.iter().enumerate() {
+            if !name.ends_with("_leaves") {
+                continue;
+            }
+            if let Some(ids) = states.get(block_index) {
+                for &id in ids.iter() {
+                    if id != 0 {
+                        models[id as usize - 1].cull_mask = 0;
+                    }
+                }
+            }
+        }
         Self {
             fluid_visuals: build_fluid_visuals(manager),
             models: models.into_boxed_slice(),

@@ -349,7 +349,38 @@ impl TextureArray {
     /// Upload queued sprites to their array layers.
     pub fn upload(&self, wm: &WmRenderer) {
         let mut builder = self.builder.lock();
-        for (layer, image) in builder.pending.drain(..) {
+        for (layer, mut image) in builder.pending.drain(..) {
+            // Alpha-0 texels contribute no colour, but the hardware still
+            // linearly filters their RGB. Give them the sprite's average
+            // opaque colour so cutout/leaves do not darken at distance.
+            let mut bleed = [0u32; 3];
+            let mut bleed_count = 0u32;
+            for pixel in image.pixels() {
+                let alpha = pixel[3] as u32;
+                if alpha != 0 {
+                    bleed[0] += pixel[0] as u32;
+                    bleed[1] += pixel[1] as u32;
+                    bleed[2] += pixel[2] as u32;
+                    bleed_count += 1;
+                }
+            }
+            let bleed = if bleed_count == 0 {
+                [0, 0, 0]
+            } else {
+                [
+                    (bleed[0] / bleed_count) as u8,
+                    (bleed[1] / bleed_count) as u8,
+                    (bleed[2] / bleed_count) as u8,
+                ]
+            };
+            for pixel in image.pixels_mut() {
+                if pixel[3] == 0 {
+                    pixel[0] = bleed[0];
+                    pixel[1] = bleed[1];
+                    pixel[2] = bleed[2];
+                }
+            }
+
             // Edge-extend the sprite across the whole 64x64 layer. Leaving the
             // rest transparent-black made bilinear filtering and mip generation
             // average the block texture with black, producing dark fringes.
@@ -397,7 +428,7 @@ impl TextureArray {
 
                 if mip_level + 1 < mip_levels {
                     let next_size = (mip_size / 2).max(1);
-                    mip_data = mip_downsample(&mip_data, mip_size, next_size);
+                    mip_data = mip_downsample(&mip_data, mip_size, next_size, bleed);
                     mip_size = next_size;
                 }
             }
@@ -449,7 +480,7 @@ impl TextureArray {
 /// Alpha-weighted 2x2 box reduction. Averaging RGBA components independently
 /// makes cutout/translucent textures darker at every mip because transparent
 /// black pixels contribute RGB=0.
-fn mip_downsample(source: &[u8], src_size: u32, dst_size: u32) -> Vec<u8> {
+fn mip_downsample(source: &[u8], src_size: u32, dst_size: u32, bleed: [u8; 3]) -> Vec<u8> {
     let mut output = vec![0u8; (dst_size * dst_size * 4) as usize];
     for y in 0..dst_size {
         for x in 0..dst_size {
@@ -474,6 +505,8 @@ fn mip_downsample(source: &[u8], src_size: u32, dst_size: u32) -> Vec<u8> {
                 output[out] = ((red + alpha_sum / 2) / alpha_sum).min(255) as u8;
                 output[out + 1] = ((green + alpha_sum / 2) / alpha_sum).min(255) as u8;
                 output[out + 2] = ((blue + alpha_sum / 2) / alpha_sum).min(255) as u8;
+            } else {
+                output[out..out + 3].copy_from_slice(&bleed);
             }
             output[out + 3] = ((alpha_sum + 2) / 4).min(255) as u8;
         }
