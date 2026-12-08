@@ -38,13 +38,37 @@ pub enum SlangMeshModules {
     },
 }
 
+/// Development shortcut: the build script's absolute output paths. Prefer
+/// these when present so the local dev client always uses the freshly
+/// compiled Slang output, then fall back to packaged resources.
+#[cfg(not(target_os = "macos"))]
+fn dev_spirv(mesh_shader_name: &str, stage: &str) -> Option<Vec<u8>> {
+    let path = match (mesh_shader_name, stage) {
+        ("depth_prepass", "task") => option_env!("WGPUMC_SLANG_SPV_TASK_DEPTH_PREPASS"),
+        ("depth_prepass", "mesh") => option_env!("WGPUMC_SLANG_SPV_MESH_DEPTH_PREPASS"),
+        ("occlusion", "task") => option_env!("WGPUMC_SLANG_SPV_TASK_OCCLUSION"),
+        ("occlusion", "mesh") => option_env!("WGPUMC_SLANG_SPV_MESH_OCCLUSION"),
+        _ => None,
+    }?;
+    std::fs::read(path).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn dev_msl(mesh_shader_name: &str) -> Option<String> {
+    let path = match mesh_shader_name {
+        "depth_prepass" => option_env!("WGPUMC_SLANG_MSL_DEPTH_PREPASS"),
+        "occlusion" => option_env!("WGPUMC_SLANG_MSL_OCCLUSION"),
+        _ => None,
+    }?;
+    std::fs::read_to_string(path).ok()
+}
+
 /// Load the Slang task/mesh modules for a mesh pipeline.
 ///
 /// `build.rs` compiles `shaders/<name>.slang` to MSL (Metal) or split SPIR-V
-/// modules. Gradle copies those artifacts into the mod's
-/// `assets/wgpu_mc/shaders/`, so they are loaded through the same
-/// [`ResourceProvider`] as the WGSL shaders (and can be overridden by a
-/// resource pack).
+/// modules. Locally that build output is read directly (the old dev path);
+/// otherwise the artifacts are loaded from `assets/wgpu_mc/shaders/` through
+/// the [`ResourceProvider`], which is what the packaged jar uses.
 pub fn load_slang_mesh_modules(
     device: &wgpu::Device,
     resource_provider: &dyn ResourceProvider,
@@ -53,14 +77,20 @@ pub fn load_slang_mesh_modules(
 ) -> Option<SlangMeshModules> {
     #[cfg(target_os = "macos")]
     {
-        let path = ResourcePath(format!("wgpu_mc:shaders/{mesh_shader_name}.msl"));
-        let Some(bytes) = resource_provider.get_bytes(&path) else {
-            log::error!("no slang MSL found for mesh shader {mesh_shader_name}");
-            return None;
-        };
-        let Ok(msl) = String::from_utf8(bytes) else {
-            log::error!("slang MSL for mesh shader {mesh_shader_name} is not UTF-8");
-            return None;
+        let msl = match dev_msl(mesh_shader_name) {
+            Some(msl) => msl,
+            None => {
+                let path = ResourcePath(format!("wgpu_mc:shaders/{mesh_shader_name}.msl"));
+                let Some(bytes) = resource_provider.get_bytes(&path) else {
+                    log::error!("no slang MSL found for mesh shader {mesh_shader_name}");
+                    return None;
+                };
+                let Ok(msl) = String::from_utf8(bytes) else {
+                    log::error!("slang MSL for mesh shader {mesh_shader_name} is not UTF-8");
+                    return None;
+                };
+                msl
+            }
         };
 
         // SAFETY: the MSL is produced by our own build script from the slang
@@ -91,15 +121,23 @@ pub fn load_slang_mesh_modules(
             let path = ResourcePath(format!(
                 "wgpu_mc:shaders/{mesh_shader_name}.{stage}.spv"
             ));
-            let Some(bytes) = resource_provider.get_bytes(&path) else {
+            let bytes = dev_spirv(mesh_shader_name, stage)
+                .or_else(|| resource_provider.get_bytes(&path));
+            let Some(bytes) = bytes else {
                 log::error!(
                     "no slang SPIR-V {stage} module for mesh shader {mesh_shader_name}"
                 );
                 return None;
             };
-            if bytes.len() % 4 != 0 {
+            if bytes.len() % 4 != 0 || bytes.len() < 20 {
                 log::error!(
                     "slang SPIR-V {stage} module for {mesh_shader_name} has an invalid length"
+                );
+                return None;
+            }
+            if u32::from_le_bytes(bytes[0..4].try_into().unwrap()) != 0x0723_0203 {
+                log::error!(
+                    "slang SPIR-V {stage} module for {mesh_shader_name} has a bad magic number"
                 );
                 return None;
             }
