@@ -16,14 +16,26 @@ public class WgpuBackend implements GpuBackend {
     private boolean loaded;
 
     /**
-     * Load RenderDoc's capture library before the wgpu/Vulkan instance exists.
-     * RenderDoc hooks vkCreateInstance when its DLL is resident, which is what
-     * enables the in-app attach overlay and captures. `System.load` requires an
-     * absolute path, so use `loadLibrary` (PATH) with a couple of fallbacks for
-     * the standard install locations.
+     * Load RenderDoc's capture library only when explicitly requested.
+     *
+     * RenderDoc hooks every Vulkan entry point in-process. Its command-recording
+     * bookkeeping does not scale to the resources large mods register: with Tech
+     * Reborn's 4096x2048 block atlas (and wgpu-mc's 2048-layer texture arrays)
+     * the first frame can sit inside renderdoc.dll for minutes while memory
+     * climbs into the gigabytes. Captures are therefore opt-in so normal runs
+     * stay fast. Set `WGPU_MC_RENDERDOC=1` to enable; `WGPU_MC_NO_RENDERDOC`
+     * still forces it off and takes precedence. RenderDoc must be loaded before
+     * the wgpu/Vulkan instance exists, which is why this happens here rather
+     * than from a keybind.
      */
     private static void loadRenderDoc() {
-        if (Platform.get() != Platform.WINDOWS || System.getenv("WGPU_MC_NO_RENDERDOC") != null) {
+        if (Platform.get() != Platform.WINDOWS
+                || System.getenv("WGPU_MC_NO_RENDERDOC") != null) {
+            return;
+        }
+        String enable = System.getenv("WGPU_MC_RENDERDOC");
+        if (enable == null
+                || !(enable.equals("1") || enable.equalsIgnoreCase("true"))) {
             return;
         }
         try {
