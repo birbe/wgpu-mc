@@ -12,6 +12,9 @@ description = '''${description}'''
 [[mixins]]
 config = "wgpu.mixins.json"
 
+[[mixins]]
+config = "wgpu.neoforge.mixins.json"
+
 [[dependencies.${mod_id}]]
 modId = "neoforge"
 type = "required"
