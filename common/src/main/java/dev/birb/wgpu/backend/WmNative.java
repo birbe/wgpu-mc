@@ -26,6 +26,7 @@ public final class WmNative {
     private static final class Handles {
         static final MethodHandle BAKE_SECTION_SIMPLE;
         static final MethodHandle SET_MATRIX;
+        static final MethodHandle ENGINE_RENDERS_STATE;
 
         static {
             Linker linker = Linker.nativeLinker();
@@ -50,6 +51,13 @@ public final class WmNative {
                     ),
                     Linker.Option.critical(true)
             );
+            ENGINE_RENDERS_STATE = linker.downcallHandle(
+                    lookup.findOrThrow("engine_renders_state"),
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT
+                    )
+            );
         }
     }
 
@@ -68,6 +76,18 @@ public final class WmNative {
             );
         } catch (Throwable error) {
             throw new RuntimeException("bake_section_simple failed", error);
+        }
+    }
+
+    /**
+     * Whether the engine has a baked model for this global block-state id.
+     * Engine-unsupported states (custom model loaders) return {@code false}.
+     */
+    public static boolean engineRendersState(int globalId) {
+        try {
+            return (int) Handles.ENGINE_RENDERS_STATE.invokeExact(globalId) != 0;
+        } catch (Throwable error) {
+            throw new RuntimeException("engine_renders_state failed", error);
         }
     }
 

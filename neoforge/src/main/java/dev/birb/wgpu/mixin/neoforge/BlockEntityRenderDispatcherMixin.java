@@ -57,6 +57,13 @@ public class BlockEntityRenderDispatcherMixin {
         if (!(model instanceof DynamicBlockStateModel)) {
             return;
         }
+        // Do not double-draw dynamic models whose blockstate the engine already
+        // baked (for example AE2 machines that also provide a static fallback
+        // model). Only fill in the models the engine had to skip.
+        if (dev.birb.wgpu.backend.WmNative.engineRendersState(
+                net.minecraft.world.level.block.Block.getId(blockState))) {
+            return;
+        }
 
         MovingBlockRenderState moving = new MovingBlockRenderState();
         moving.blockPos = pos;
