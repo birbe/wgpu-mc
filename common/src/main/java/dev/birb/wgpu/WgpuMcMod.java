@@ -127,6 +127,7 @@ public final class WgpuMcMod {
     }
 
     private static void clearEngineSectionsNow(String reason) {
+        dev.birb.wgpu.compat.DynamicBlockModels.clear();
         WgpuDevice device = WgpuDevice.getInstance();
         if (device == null) {
             return;

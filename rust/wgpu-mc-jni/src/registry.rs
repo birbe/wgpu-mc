@@ -50,6 +50,16 @@ pub fn air_state_key() -> Option<BlockstateKey> {
     state_key(global_id)
 }
 
+/// Whether the engine has a baked model for this global block-state id.
+///
+/// The engine skips blockstates it cannot parse (for example custom model
+/// loaders). Callers use this to avoid double-rendering those blocks when they
+/// also draw a dynamic model through vanilla's model pipeline.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_renders_state(global_id: u32) -> u32 {
+    u32::from(state_key(global_id).is_some())
+}
+
 /// Re-bake the block registry and reload the engine shader graph after
 /// Minecraft's resources are available.
 ///
