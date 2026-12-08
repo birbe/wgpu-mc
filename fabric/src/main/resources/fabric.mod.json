@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "wgpu_mc",
-  "version": "0.1",
+  "version": "${version}",
 
   "name": "wgpu-mc",
   "description": "A Minecraft rendering engine written in Rust, using wgpu for cross-platform support.\nSupported backends: Vulkan, D3D12, and Metal",
@@ -29,6 +29,7 @@
   "depends": {
     "fabricloader": ">=0.19.3",
     "fabric-api": "*",
-    "minecraft": "26.3"
+    "minecraft": "26.3",
+    "java": ">=25"
   }
 }
