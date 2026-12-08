@@ -321,23 +321,27 @@ impl ModelMesh {
                             }
                         };
                         let vec_origin = Vec3::from_array(rot.origin) / 16.0;
+                        // Blockstate rotations may be negative or above 360
+                        // (mods commonly use -90); vanilla normalizes them.
+                        let model_x = model_properties.x.rem_euclid(360);
+                        let model_y = model_properties.y.rem_euclid(360);
 
                         let vertex_transform = |v: Vec3| {
-                            let v = match model_properties.x {
+                            let v = match model_x {
                                 0 => v,
                                 90 => vec3(v.x, 1.0 - v.z, v.y),
                                 180 => vec3(v.x, 1.0 - v.y, 1.0 - v.z),
                                 270 => vec3(v.x, v.z, 1.0 - v.y),
-                                _ => panic!("invalid rotation"),
+                                _ => panic!("invalid x rotation {}", model_properties.x),
                             };
                             let v = matrix * (v - vec_origin) + vec_origin;
 
-                            match model_properties.y {
+                            match model_y {
                                 0 => v,
                                 90 => vec3(1.0 - v.z, v.y, v.x),
                                 180 => vec3(1.0 - v.x, v.y, 1.0 - v.z),
                                 270 => vec3(v.z, v.y, 1.0 - v.x),
-                                _ => panic!("invalid rotation"),
+                                _ => panic!("invalid y rotation {}", model_properties.y),
                             }
                         };
 
