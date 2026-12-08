@@ -75,6 +75,56 @@ pub struct BlockModelFace {
     pub ambient_occlusion: bool,
 }
 
+
+/// Minecraft 26.3 allows model texture entries to be objects such as
+/// `{ "sprite": "block/foo", "force_translucent": true }`. The
+/// `minecraft-assets` schema still expects strings, so flatten those objects
+/// to their sprite reference before deserializing. This is also used by
+/// redstone dust and many modded models.
+fn normalize_model_json(source: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(source) else {
+        return source.to_string();
+    };
+    normalize_texture_values(&mut value);
+    serde_json::to_string(&value).unwrap_or_else(|_| source.to_string())
+}
+
+fn normalize_texture_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Object(textures)) = map.get_mut("textures") {
+                for texture in textures.values_mut() {
+                    if let Some(sprite) = texture
+                        .as_object()
+                        .and_then(|object| object.get("sprite"))
+                        .and_then(|sprite| sprite.as_str())
+                    {
+                        *texture = serde_json::Value::String(sprite.to_string());
+                    }
+                }
+            }
+            for (key, child) in map.iter_mut() {
+                if key == "texture" {
+                    if let Some(sprite) = child
+                        .as_object()
+                        .and_then(|object| object.get("sprite"))
+                        .and_then(|sprite| sprite.as_str())
+                    {
+                        *child = serde_json::Value::String(sprite.to_string());
+                    }
+                }
+                normalize_texture_values(child);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                normalize_texture_values(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn recurse_model_parents(
     model: &schemas::Model,
     resource_provider: &dyn ResourceProvider,
@@ -88,7 +138,7 @@ fn recurse_model_parents(
             log::warn!("missing parent model {}", parent_path.0);
             return;
         };
-        let parent: schemas::Model = match serde_json::from_str(&source) {
+        let parent: schemas::Model = match serde_json::from_str(&normalize_model_json(&source)) {
             Ok(parent) => parent,
             Err(error) => {
                 log::warn!("invalid parent model {}: {error}", parent_path.0);
@@ -115,7 +165,7 @@ fn resolve_model(
         .iter()
         .filter_map(|parent_path| {
             let source = resource_provider.get_string(parent_path)?;
-            match serde_json::from_str(&source) {
+            match serde_json::from_str(&normalize_model_json(&source)) {
                 Ok(parent) => Some(parent),
                 Err(error) => {
                     log::warn!("invalid parent model {}: {error}", parent_path.0);
@@ -239,14 +289,14 @@ impl ModelMesh {
                 //Recursively resolve the model using it's parents if it has any
                 let model: schemas::Model = resolve_model(
                     //Parse the JSON into the model schema
-                    serde_json::from_str(
+                    serde_json::from_str(&normalize_model_json(
                         //Get the model JSON
                         &resource_provider
                             .get_string(&model_resource_path)
                             .ok_or_else(|| {
                                 MeshBakeError::UnresolvedResourcePath(model_resource_path)
                             })?,
-                    )
+                    ))
                     .map_err(MeshBakeError::JsonError)?,
                     resource_provider,
                 );
