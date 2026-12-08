@@ -146,7 +146,7 @@ impl RenderGraph {
                 conservative: false,
             };
 
-            let depth_stencil = pipeline_config.depth.as_ref().and_then(|_| {
+            let depth_stencil = pipeline_config.depth.as_ref().map(|_| {
                 // Diagnostic: keep the depth attachment but make the
                 // engine terrain ignore it, without disabling depth
                 // for Minecraft's own pipelines.
@@ -157,12 +157,12 @@ impl RenderGraph {
                 ) || pipeline_name.starts_with("debug_");
                 let depth_write = !engine_no_depth && pipeline_config.depth_write;
                 let depth_read = pipeline_config.depth_read;
-                // Neither read nor write: omit the depth state entirely so the
-                // pipeline cannot be rejected by (or write) the depth buffer.
-                if !depth_read && !depth_write {
-                    return None;
-                }
-                Some(wgpu::DepthStencilState {
+                // The depth attachment is still part of the render pass, so
+                // the pipeline must declare a matching format even when it
+                // neither tests nor writes depth. `Always` (plus no writes)
+                // gives it the "ignore depth" behaviour without an invalid
+                // format-None pipeline.
+                wgpu::DepthStencilState {
                     format: self.depth_format,
                     depth_write_enabled: Some(depth_write),
                     // Terrain models contain coplanar overlay faces
@@ -177,7 +177,7 @@ impl RenderGraph {
                     }),
                     stencil: wgpu::StencilState::default(),
                     bias: Default::default(),
-                })
+                }
             });
 
             let fragment_targets: Vec<Option<wgpu::ColorTargetState>> = pipeline_config
