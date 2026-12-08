@@ -28,6 +28,7 @@ public final class WgpuMcMod {
     );
 
     private static boolean autoJoinAttempted;
+    private static Object lastAutoJoinScreen;
     private static long inputState = -1;
     private static boolean wasInScreen;
     private static net.minecraft.client.multiplayer.ClientLevel lastInvalidatedLevel;
@@ -360,6 +361,13 @@ public final class WgpuMcMod {
         // Dev convenience: `WGPU_MC_AUTOJOIN=<save folder>` jumps straight
         // into a world from the title screen.
         String autoJoin = System.getenv("WGPU_MC_AUTOJOIN");
+        if (autoJoin != null && !autoJoinAttempted) {
+            Object screen = client.gui.screen();
+            if (screen != lastAutoJoinScreen) {
+                lastAutoJoinScreen = screen;
+                LOGGER.info("wgpu-mc autojoin waiting: screen={} level={}", screen, client.level);
+            }
+        }
         if (autoJoin != null && !autoJoinAttempted && client.level == null
                 && client.gui.screen() instanceof net.minecraft.client.gui.screens.TitleScreen) {
             autoJoinAttempted = true;
