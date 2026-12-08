@@ -15,6 +15,50 @@ public class WgpuBackend implements GpuBackend {
 
     private boolean loaded;
 
+    /**
+     * Load RenderDoc's capture library before the wgpu/Vulkan instance exists.
+     * RenderDoc hooks vkCreateInstance when its DLL is resident, which is what
+     * enables the in-app attach overlay and captures. `System.load` requires an
+     * absolute path, so use `loadLibrary` (PATH) with a couple of fallbacks for
+     * the standard install locations.
+     */
+    private static void loadRenderDoc() {
+        if (Platform.get() != Platform.WINDOWS || System.getenv("WGPU_MC_NO_RENDERDOC") != null) {
+            return;
+        }
+        try {
+            System.loadLibrary("renderdoc");
+            return;
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+
+        String home = System.getenv("RENDERDOC_HOME");
+        if (home != null && loadRenderDocFrom(new java.io.File(home, "renderdoc.dll"))) {
+            return;
+        }
+        for (String env : new String[]{"ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"}) {
+            String base = System.getenv(env);
+            if (base != null
+                    && loadRenderDocFrom(new java.io.File(base + "\\RenderDoc\\renderdoc.dll"))) {
+                return;
+            }
+        }
+        System.err.println("[wgpu-mc] renderdoc.dll not found; RenderDoc overlay disabled");
+    }
+
+    private static boolean loadRenderDocFrom(java.io.File dll) {
+        if (!dll.isFile()) {
+            return false;
+        }
+        try {
+            System.load(dll.getAbsolutePath());
+            return true;
+        } catch (UnsatisfiedLinkError error) {
+            System.err.println("[wgpu-mc] failed to load " + dll + ": " + error.getMessage());
+            return false;
+        }
+    }
+
     @Override
     public @NonNull String getName() {
         return "wgpu";
@@ -25,6 +69,7 @@ public class WgpuBackend implements GpuBackend {
         if (this.loaded) {
             return;
         }
+        loadRenderDoc();
         try {
             WgpuNative.loadWm();
             this.loaded = true;
