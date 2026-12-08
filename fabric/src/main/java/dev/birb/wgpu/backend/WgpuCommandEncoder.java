@@ -11,7 +11,6 @@ import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.backend.api.RenderPassBackend;
 import dev.birb.wm.WM;
 import lombok.Getter;
-import net.minecraft.util.ARGB;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
@@ -115,6 +114,26 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
         }
     }
 
+    /**
+     * Packs an RGBA color into the u32 layout consumed by `unpack4x8unorm` in
+     * clear.wgsl / clear_region.wgsl. WGSL takes component 0 from the
+     * least-significant byte, so the bytes must be R,G,B,A in memory order
+     * (0xAABBGGRR). `ARGB.color(a, r, g, b)` produces the opposite layout
+     * (0xAARRGGBB), which swaps red and blue and always zeroes red when the
+     * source alpha is 0 (LevelRenderer clears the main target with alpha 0).
+     */
+    private static int packRgba(Vector4fc color) {
+        int r = channelToByte(color.x());
+        int g = channelToByte(color.y());
+        int b = channelToByte(color.z());
+        int a = channelToByte(color.w());
+        return (a << 24) | (b << 16) | (g << 8) | r;
+    }
+
+    private static int channelToByte(float value) {
+        return Math.max(0, Math.min(255, (int) (value * 255.0f)));
+    }
+
     @Override
     public void clearColorTexture(@NonNull GpuTexture colorTexture, @NonNull Vector4fc clearColor) {
         if (System.getenv("WGPU_MC_PASS_LOG") != null && CLEAR_LOGGED.getAndIncrement() < 20) {
@@ -126,12 +145,7 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
         WM.clear_color_texture(
                 this.nativeCommandEncoder,
                 ((WgpuTextureView) view).getNative(),
-                ARGB.color(
-                        (int) (clearColor.x() * 255.0f),
-                        (int) (clearColor.y() * 255.0f),
-                        (int) (clearColor.z() * 255.0f),
-                        (int) (clearColor.w() * 255.0f)
-                )
+                packRgba(clearColor)
         );
     }
 
@@ -146,12 +160,7 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
         WM.clear_color_and_depth_region(
                 this.nativeCommandEncoder,
                 ((WgpuTexture) colorTexture).texture,
-                ARGB.color(
-                        (int) (clearColor.x() * 255.0f),
-                        (int) (clearColor.y() * 255.0f),
-                        (int) (clearColor.z() * 255.0f),
-                        (int) (clearColor.w() * 255.0f)
-                ),
+                packRgba(clearColor),
                 ((WgpuTexture) depthTexture).texture,
                 (float) clearDepth,
                 regionX,
