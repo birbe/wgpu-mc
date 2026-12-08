@@ -193,6 +193,7 @@ public class SectionCompilerMixin {
         byte[] bytes = new byte[end];
         payload.rewind();
         payload.get(bytes);
+        dev.birb.wgpu.compat.DynamicBlockModels.capture(sectionPos, region);
         WmNative.bakeSectionSimple(
                 sectionPos.x(),
                 sectionPos.y(),

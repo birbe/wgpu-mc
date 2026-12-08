@@ -4,7 +4,8 @@
   "package": "dev.birb.wgpu.mixin.neoforge",
   "compatibilityLevel": "JAVA_8",
   "client": [
-    "BlockEntityRenderDispatcherMixin"
+    "BlockEntityRenderDispatcherMixin",
+    "LevelRendererDynamicBlocksMixin"
   ],
   "injectors": {
     "defaultRequire": 1
