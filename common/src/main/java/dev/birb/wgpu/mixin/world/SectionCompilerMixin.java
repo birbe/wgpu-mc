@@ -43,17 +43,57 @@ public class SectionCompilerMixin {
     private static final int HALO_CELLS = HALO * HALO * HALO;
     private static final int MAX_TINTS = 7;
 
-    @Inject(method = "compile", at = @At("HEAD"), cancellable = true)
-    private void wgpu$feedSection(
+    @Inject(
+            method = "compile(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;",
+            at = @At("HEAD"),
+            cancellable = true,
+            require = 0
+    )
+    private void wgpu$feedSection4(
             SectionPos sectionPos,
             RenderSectionRegion region,
             com.mojang.blaze3d.vertex.VertexSorting sorting,
             net.minecraft.client.renderer.SectionBufferBuilderPack builders,
             CallbackInfoReturnable<SectionCompiler.Results> cir
     ) {
+        SectionCompiler.Results result = wgpu$feed(sectionPos, region);
+        if (result != null) {
+            cir.setReturnValue(result);
+            cir.cancel();
+        }
+    }
+
+    // NeoForge calls the five-argument overload directly; the four-argument
+    // method above only delegates to it. Inject into both so the feed runs on
+    // Fabric and NeoForge without duplicating the payload code.
+    @Inject(
+            method = "compile(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;Ljava/util/List;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;",
+            at = @At("HEAD"),
+            cancellable = true,
+            require = 0
+    )
+    private void wgpu$feedSection5(
+            SectionPos sectionPos,
+            RenderSectionRegion region,
+            com.mojang.blaze3d.vertex.VertexSorting sorting,
+            net.minecraft.client.renderer.SectionBufferBuilderPack builders,
+            List<?> additionalRenderers,
+            CallbackInfoReturnable<SectionCompiler.Results> cir
+    ) {
+        SectionCompiler.Results result = wgpu$feed(sectionPos, region);
+        if (result != null) {
+            cir.setReturnValue(result);
+            cir.cancel();
+        }
+    }
+
+    private static SectionCompiler.Results wgpu$feed(
+            SectionPos sectionPos,
+            RenderSectionRegion region
+    ) {
         WgpuDevice device = WgpuDevice.getInstance();
         if (device == null || device.getScene().address() == 0L) {
-            return;
+            return null;
         }
 
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
@@ -180,8 +220,7 @@ public class SectionCompilerMixin {
                 }
             }
         }
-        cir.setReturnValue(results);
-        cir.cancel();
+        return results;
     }
 
     /** Fluid kind in the low nibble and amount (0..9) in the high nibble. */
