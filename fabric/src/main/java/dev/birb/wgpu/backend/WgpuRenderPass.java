@@ -40,10 +40,6 @@ public class WgpuRenderPass implements RenderPassBackend {
     private final MemorySegment nativePass;
     private final WgpuDevice device;
     private final AtomicBoolean closed = new AtomicBoolean();
-    // Renderpearl's RenderArea and enableScissor() use framebuffer coordinates with a
-    // bottom-left origin (the Vulkan/GL convention): y = targetHeight - (top + height).
-    // wgpu's set_scissor_rect() uses top-left viewport coordinates, so every scissor
-    // rect passed to the native pass must be flipped vertically first.
     private final int scissorX;
     private final int scissorY;
     private final int scissorWidth;
@@ -217,38 +213,15 @@ public class WgpuRenderPass implements RenderPassBackend {
         WM.rp_set_viewport(this.nativePass, x, y, width, height);
     }
 
-    /**
-     * Translates a Renderpearl scissor rect (bottom-left origin) into wgpu's
-     * top-left viewport coordinates. The render area height is the framebuffer
-     * height the frontend computed its y values against.
-     */
-    private void applyScissor(int x, int y, int width, int height) {
-        if (width <= 0 || height <= 0) {
-            return;
-        }
-        int targetHeight = this.scissorHeight;
-        int flippedY = targetHeight - (y + height);
-        if (flippedY < 0) {
-            height += flippedY;
-            flippedY = 0;
-        }
-        // Keep the rect inside the render target; wgpu validates the bounds.
-        height = Math.min(height, targetHeight - flippedY);
-        if (height <= 0) {
-            return;
-        }
-        WM.rp_set_scissor(this.nativePass, x, flippedY, width, height);
-    }
-
     @Override
     public void enableScissor(int x, int y, int width, int height) {
-        applyScissor(x, y, width, height);
+        WM.rp_set_scissor(this.nativePass, x, y, width, height);
     }
 
     @Override
     public void disableScissor() {
         if (this.scissorWidth > 0 && this.scissorHeight > 0) {
-            applyScissor(this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
+            WM.rp_set_scissor(this.nativePass, this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
         }
     }
 
