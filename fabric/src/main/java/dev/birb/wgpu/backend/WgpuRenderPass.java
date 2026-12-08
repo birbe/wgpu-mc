@@ -44,6 +44,12 @@ public class WgpuRenderPass implements RenderPassBackend {
     private final int scissorY;
     private final int scissorWidth;
     private final int scissorHeight;
+    /**
+     * Offscreen item-atlas passes receive GL-style (bottom-left) scissor rects;
+     * wgpu expects top-left. Screen GUI passes are already top-left, so the
+     * flip must not be applied globally (doing so hides the whole GUI).
+     */
+    private final boolean flipScissor;
     private static volatile WgpuRenderPass current;
     private static final java.util.concurrent.atomic.AtomicInteger LOGGED = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -71,6 +77,14 @@ public class WgpuRenderPass implements RenderPassBackend {
             this.scissorWidth = width;
             this.scissorHeight = height;
         }
+
+        String label = null;
+        try {
+            label = descriptor.label() == null ? null : descriptor.label().get();
+        } catch (Throwable ignored) {
+        }
+        this.flipScissor = label != null
+                && label.toLowerCase(java.util.Locale.ROOT).contains("item atlas");
 
         RpSpecWriter writer = new RpSpecWriter();
         if (System.getenv("WGPU_MC_PASS_LOG") != null && LOGGED.getAndIncrement() < 60) {
@@ -213,15 +227,40 @@ public class WgpuRenderPass implements RenderPassBackend {
         WM.rp_set_viewport(this.nativePass, x, y, width, height);
     }
 
+    /**
+     * Offscreen item-atlas passes get GL-style bottom-left rects; flip them to
+     * wgpu's top-left framebuffer coordinates. Other passes are passed through.
+     */
+    private void applyScissor(int x, int y, int width, int height) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        if (!this.flipScissor) {
+            WM.rp_set_scissor(this.nativePass, x, y, width, height);
+            return;
+        }
+        int targetHeight = this.scissorHeight;
+        int flippedY = targetHeight - (y + height);
+        if (flippedY < 0) {
+            height += flippedY;
+            flippedY = 0;
+        }
+        height = Math.min(height, targetHeight - flippedY);
+        if (height <= 0) {
+            return;
+        }
+        WM.rp_set_scissor(this.nativePass, x, flippedY, width, height);
+    }
+
     @Override
     public void enableScissor(int x, int y, int width, int height) {
-        WM.rp_set_scissor(this.nativePass, x, y, width, height);
+        applyScissor(x, y, width, height);
     }
 
     @Override
     public void disableScissor() {
         if (this.scissorWidth > 0 && this.scissorHeight > 0) {
-            WM.rp_set_scissor(this.nativePass, this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
+            applyScissor(this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
         }
     }
 
