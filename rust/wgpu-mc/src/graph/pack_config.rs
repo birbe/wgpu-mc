@@ -180,6 +180,12 @@ pub struct PipelineConfig {
     #[serde(default = "default_true")]
     pub depth_write: bool,
 
+    /// Whether the pipeline tests fragments against the depth attachment.
+    /// Set false (with `depth_write: false`) for translucent passes that must
+    /// draw over everything without reading or writing depth.
+    #[serde(default = "default_true")]
+    pub depth_read: bool,
+
     #[serde(default)]
     pub clear: bool,
 

@@ -46,6 +46,7 @@ pipelines:
     geometry: "@geo_terrain_translucent"
     depth: "@texture_depth"
     depth_write: false
+    depth_read: false
     output: ["@framebuffer_texture"]
     blending: alpha_blending
     bind_groups:

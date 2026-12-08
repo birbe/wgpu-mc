@@ -146,7 +146,7 @@ impl RenderGraph {
                 conservative: false,
             };
 
-            let depth_stencil = pipeline_config.depth.as_ref().map(|_| {
+            let depth_stencil = pipeline_config.depth.as_ref().and_then(|_| {
                 // Diagnostic: keep the depth attachment but make the
                 // engine terrain ignore it, without disabling depth
                 // for Minecraft's own pipelines.
@@ -155,22 +155,29 @@ impl RenderGraph {
                     pipeline_config.geometry.as_str(),
                     "@geo_sky_scatter" | "@geo_sky_fog" | "@geo_sun_moon"
                 ) || pipeline_name.starts_with("debug_");
-                wgpu::DepthStencilState {
+                let depth_write = !engine_no_depth && pipeline_config.depth_write;
+                let depth_read = pipeline_config.depth_read;
+                // Neither read nor write: omit the depth state entirely so the
+                // pipeline cannot be rejected by (or write) the depth buffer.
+                if !depth_read && !depth_write {
+                    return None;
+                }
+                Some(wgpu::DepthStencilState {
                     format: self.depth_format,
-                    depth_write_enabled: Some(!engine_no_depth && pipeline_config.depth_write),
+                    depth_write_enabled: Some(depth_write),
                     // Terrain models contain coplanar overlay faces
                     // (e.g. grass_block_side_overlay). They must pass
                     // the depth test after the base face writes, so
                     // compare with or-equal. The direction comes from
                     // the target pass (reversed-Z in Minecraft).
-                    depth_compare: Some(if engine_no_depth || sky_overlay {
+                    depth_compare: Some(if engine_no_depth || sky_overlay || !depth_read {
                         wgpu::CompareFunction::Always
                     } else {
                         self.depth_compare
                     }),
                     stencil: wgpu::StencilState::default(),
                     bias: Default::default(),
-                }
+                })
             });
 
             let fragment_targets: Vec<Option<wgpu::ColorTargetState>> = pipeline_config
