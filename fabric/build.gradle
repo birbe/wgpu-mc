@@ -119,6 +119,9 @@ java {
 sourcesJar {
     duplicatesStrategy = DuplicatesStrategy.INCLUDE
     dependsOn(":wgpu-mc-rust:copyBindings")
+    // The generated Slang resources are a source dir, so the sources jar must
+    // wait for copySlangShaders instead of reading its output opportunistically.
+    dependsOn("copySlangShaders")
 }
 
 jar {
