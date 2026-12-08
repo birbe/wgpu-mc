@@ -164,7 +164,7 @@ fn get_sprite_uv(
             270 => ((uv[1], tw.0 - uv[0]), (uv[3], tw.0 - uv[2])),
             _ => unreachable!(),
         };
-        (((uvs.0.0, uvs.0.1), (uvs.1.0, uvs.1.1)), sprite.layer)
+        (((uvs.0.0, uvs.0.1), (uvs.1.0, uvs.1.1)), sprite.index)
     })
 }
 

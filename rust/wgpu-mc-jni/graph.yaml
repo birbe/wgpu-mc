@@ -17,6 +17,7 @@ pipelines:
       1:
         0: "@texture_block_array"
         1: "@sampler"
+        2: "@texture_block_array_1"
   # Full redraw: every section is Hi-Z tested (section-level in the task
   # shader, quad-level in the mesh shader) and the survivors are recorded into
   # the current visibility buffer for next frame's prepass. Group 0 is reserved
@@ -35,6 +36,7 @@ pipelines:
         1: "@sampler"
         2: "@texture_lightmap"
         3: "@lightmap_sampler"
+        4: "@texture_block_array_1"
   # Translucent terrain still uses the non-mesh WGSL path: the GPU compaction
   # and sort produce one sorted index buffer, drawn here with one draw call.
   terrain_translucent:
@@ -55,4 +57,5 @@ pipelines:
         4: "@sampler"
         5: "@texture_lightmap"
         6: "@lightmap_sampler"
+        7: "@texture_block_array_1"
       1: "@bg_translucent"

@@ -355,16 +355,21 @@ impl RenderGraph {
 
         let block_textures = textures.get(BLOCK_TEXTURES).unwrap();
 
-        graph.resources.extend([
-            (
-                "@texture_block_array".into(),
-                ResourceBacking::Texture2D(block_textures.texture.clone()),
-            ),
-            (
-                "@sampler".into(),
-                ResourceBacking::Sampler(wm.mc.texture_manager.default_sampler.clone()),
-            ),
-        ]);
+        let mut block_resources: Vec<(String, ResourceBacking)> = vec![(
+            "@texture_block_array".into(),
+            ResourceBacking::Texture2D(block_textures.texture.clone()),
+        )];
+        for (page, view) in block_textures.pages().iter().enumerate().skip(1) {
+            block_resources.push((
+                format!("@texture_block_array_{page}"),
+                ResourceBacking::Texture2D(view.clone()),
+            ));
+        }
+        block_resources.push((
+            "@sampler".into(),
+            ResourceBacking::Sampler(wm.mc.texture_manager.default_sampler.clone()),
+        ));
+        graph.resources.extend(block_resources);
 
         // The Hi-Z debug pipelines declare mip textures that only exist once
         // the occlusion culler is created. Give them 1x1 placeholders so the

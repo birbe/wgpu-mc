@@ -23,6 +23,19 @@ struct ChunkOffset {
 @group(0) @binding(4) var t_sampler: sampler;
 @group(0) @binding(5) var t_lightmap: texture_2d<f32>;
 @group(0) @binding(6) var t_lightmap_sampler: sampler;
+@group(0) @binding(7) var t_texture1: texture_2d_array<f32>;
+
+fn sample_sprite(uv: vec2<f32>, index: u32, bias: f32) -> vec4<f32> {
+    let slot = index & 3u;
+    let layer = (index >> 2u) & 0x7ffu;
+    let page = index >> 13u;
+    let offset = vec2<f32>(f32(slot & 1u), f32(slot >> 1u)) * 64.0;
+    let atlas_uv = (uv + offset) * (1.0 / 128.0);
+    if (page == 1u) {
+        return textureSampleBias(t_texture1, t_sampler, atlas_uv, i32(layer), bias);
+    }
+    return textureSampleBias(t_texture, t_sampler, atlas_uv, i32(layer), bias);
+}
 
 @group(1) @binding(0) var<storage> chunk_data: array<u32>;
 // One section position per compacted vertex. The GPU sorter bakes these into a
@@ -270,21 +283,9 @@ fn frag(
     // UNORM data, so it is used without an sRGB conversion.
     let lightmap = textureSample(t_lightmap, t_lightmap_sampler, in.light_coords).rgb;
 
-    let uv = flow_uv(in.tex_coords * 64.0, in.sprite_size, in.flow_angle) * (1.0 / 64.0);
-    let tex1 = textureSampleBias(
-        t_texture,
-        t_sampler,
-        uv,
-        in.sprite_layer,
-        -0.5
-    );
-    let tex2 = textureSampleBias(
-        t_texture,
-        t_sampler,
-        uv,
-        in.sprite_layer2,
-        -0.5
-    );
+    let uv = flow_uv(in.tex_coords * 64.0, in.sprite_size, in.flow_angle);
+    let tex1 = sample_sprite(uv, u32(in.sprite_layer), -0.5);
+    let tex2 = sample_sprite(uv, u32(in.sprite_layer2), -0.5);
     let tex = mix(tex1, tex2, in.sprite_blend);
     if (tex.a < 0.05) {
         discard;

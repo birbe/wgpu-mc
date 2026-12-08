@@ -106,9 +106,10 @@ impl TextureAndView {
         layer_size: u32,
         layers: u32,
         label: Option<&str>,
+        mip_level_count: u32,
     ) -> Result<Self, anyhow::Error> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mip_level_count = layer_size.max(1).ilog2() + 1;
+        let mip_level_count = mip_level_count.max(1);
         let texture = wgpu_state.device.create_texture(&wgpu::TextureDescriptor {
             label,
             size: Extent3d {

@@ -453,13 +453,14 @@ impl GpuFace {
         let w0 =
             v0[0] | (v0[1] << 5) | (v0[2] << 10) | (v1[0] << 15) | (v1[1] << 20) | (v1[2] << 25);
         let w1 = v2[0] | (v2[1] << 5) | (v2[2] << 10) | (u0 << 15) | (v0uv << 23);
-        let w2 = u1 | (v1uv << 8) | ((sprite_layer & 0xfff) << 16) | ((tint & 7) << 28);
+        let w2 = u1 | (v1uv << 8) | ((sprite_layer & 0xffff) << 16);
         let w3 = (rot & 3)
             | (((cull_face as u32) & 7) << 2)
             | (((normal_code as u32) & 7) << 5)
             | ((skip_ao as u32) << 8)
             | (((render_layer as u32) & 3) << 9)
-            | ((depth_bias as u32) << 11);
+            | ((depth_bias as u32) << 11)
+            | ((tint & 7) << 12);
         Some(Self { w0, w1, w2, w3 })
     }
 
@@ -509,11 +510,11 @@ impl GpuFace {
     }
 
     pub fn sprite_layer(self) -> u32 {
-        (self.w2 >> 16) & 0xfff
+        (self.w2 >> 16) & 0xffff
     }
 
     pub fn tint_index(self) -> i32 {
-        let tint = ((self.w2 >> 28) & 7) as i32;
+        let tint = ((self.w3 >> 12) & 7) as i32;
         if tint == 0 { NO_TINT } else { tint - 1 }
     }
 
@@ -523,7 +524,7 @@ impl GpuFace {
         } else {
             ((tint_index as u32) + 1).min(7)
         };
-        self.w2 = (self.w2 & !(7 << 28)) | (tint << 28);
+        self.w3 = (self.w3 & !(7 << 12)) | (tint << 12);
         self
     }
 

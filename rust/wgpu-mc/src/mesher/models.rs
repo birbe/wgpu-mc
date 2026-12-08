@@ -47,7 +47,7 @@ impl BlockModels {
                                 "unsupported model tint index"
                             );
                             assert!(
-                                face.sprite_layer <= 0xfff,
+                                face.sprite_layer <= 0x3fff,
                                 "sprite layer exceeds packed GPU face format"
                             );
                             let mut positions = [0; 12];
@@ -198,9 +198,9 @@ fn build_fluid_visuals(manager: &BlockManager) -> Box<[GpuFluidVisual]> {
         };
         let overlay = visual.overlay;
         visuals[kind] = GpuFluidVisual {
-            still_layer: visual.still.layer as u32,
-            flowing_layer: visual.flowing.layer as u32,
-            overlay_layer: overlay.map_or(u32::MAX, |sprite| sprite.layer as u32),
+            still_layer: visual.still.index as u32,
+            flowing_layer: visual.flowing.index as u32,
+            overlay_layer: overlay.map_or(u32::MAX, |sprite| sprite.index as u32),
             render_layer: visual.render_layer as u32,
             flags: u32::from(visual.tint) | 2,
             still_width: visual.still.width as u32,

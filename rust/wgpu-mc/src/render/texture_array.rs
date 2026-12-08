@@ -3,7 +3,7 @@
 //! Each sprite gets one layer. This replaces the old atlas allocator: no packing,
 //! no UV remapping, and no atlas-sized row-pitch bugs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use image::RgbaImage;
@@ -18,16 +18,21 @@ use crate::mc::resource::ResourcePath;
 use crate::texture::TextureAndView;
 use crate::{Gpu, WmRenderer};
 
-/// All sprite layers currently share this size. 64x64 covers vanilla and most
-/// common packs; larger packs can be paged later.
-pub const LAYER_SIZE: u32 = 64;
-/// Device texture-array layer limit is 2048 on the Metal backend. Animated
-/// textures consume one layer per frame, so the allocator reports when full.
+/// Each array layer is 128x128 and holds four 64x64 sprite slots.
+pub const LAYER_SIZE: u32 = 128;
+pub const SLOT_SIZE: u32 = 64;
+pub const SLOTS_PER_LAYER: u32 = 4;
+/// Device texture-array layer limit is 2048 on the Metal backend.
 pub const MAX_LAYERS: u32 = 2048;
+/// Packed pages; 2 * 8192 = 16384 sprites.
+pub const MAX_PAGES: u32 = 2;
+/// Mip chain stops at 2x2 so the four slots never blend into one another.
+pub const MIP_LEVELS: u32 = 7;
 
 #[derive(Copy, Clone, Debug)]
 pub struct Sprite {
-    pub layer: u16,
+    /// Global packed sprite index (page, layer and slot combined).
+    pub index: u16,
     pub width: u16,
     pub height: u16,
     pub render_layer: RenderLayer,
@@ -117,8 +122,12 @@ fn default_frame_time() -> u32 {
 
 struct Builder {
     sprites: HashMap<String, Sprite>,
-    pending: Vec<(u16, RgbaImage)>,
+    /// (page, layer, slot, sprite image)
+    pending: Vec<(u16, u16, u8, RgbaImage)>,
+    next_page: u16,
     next_layer: u16,
+    next_slot: u8,
+    uploaded_layers: HashSet<(u16, u16)>,
     animation_entries: Vec<AnimationEntry>,
     animation_ticks: Vec<AnimationTick>,
 }
@@ -126,32 +135,50 @@ struct Builder {
 pub struct TextureArray {
     builder: Mutex<Builder>,
     animations: Mutex<Option<Arc<AnimationBuffers>>>,
+    /// Page 0 view, kept for compatibility with single-texture bind groups.
     pub texture: Arc<TextureAndView>,
+    pages: Vec<Arc<TextureAndView>>,
 }
 
 impl TextureArray {
-    pub fn new(gpu: &Gpu, label: &str) -> Self {
+    pub fn new(gpu: &Gpu, label: &str, page_count: u32) -> Self {
         let zeroed = vec![0u8; (LAYER_SIZE * LAYER_SIZE * MAX_LAYERS * 4) as usize];
-        let texture = TextureAndView::from_rgba_bytes_array(
-            gpu,
-            &zeroed,
-            LAYER_SIZE,
-            MAX_LAYERS,
-            Some(label),
-        )
-        .expect("failed to create texture array");
+        let pages: Vec<Arc<TextureAndView>> = (0..page_count.max(1))
+            .map(|page| {
+                Arc::new(
+                    TextureAndView::from_rgba_bytes_array(
+                        gpu,
+                        &zeroed,
+                        LAYER_SIZE,
+                        MAX_LAYERS,
+                        Some(&format!("{label}/{page}")),
+                        MIP_LEVELS,
+                    )
+                    .expect("failed to create texture array"),
+                )
+            })
+            .collect();
+        let texture = Arc::clone(&pages[0]);
 
         Self {
             builder: Mutex::new(Builder {
                 sprites: HashMap::new(),
                 pending: Vec::new(),
+                next_page: 0,
                 next_layer: 0,
+                next_slot: 0,
+                uploaded_layers: HashSet::new(),
                 animation_entries: Vec::new(),
                 animation_ticks: Vec::new(),
             }),
             animations: Mutex::new(None),
-            texture: Arc::new(texture),
+            texture,
+            pages,
         }
+    }
+
+    pub fn pages(&self) -> &[Arc<TextureAndView>] {
+        &self.pages
     }
 
     pub fn get_sprite(&self, path: &str) -> Option<Sprite> {
@@ -183,7 +210,7 @@ impl TextureArray {
             // Vanilla animated textures are vertical strips. If `.mcmeta`
             // does not specify a frame size, use the texture width as both
             // frame dimensions.
-            let implied_strip = image_width <= LAYER_SIZE
+            let implied_strip = image_width <= SLOT_SIZE
                 && image_height > image_width
                 && image_height % image_width == 0;
             let frame_width = metadata
@@ -196,8 +223,8 @@ impl TextureArray {
                 .unwrap_or(if implied_strip { image_width } else { image_height });
             if frame_width == 0
                 || frame_height == 0
-                || frame_width > LAYER_SIZE
-                || frame_height > LAYER_SIZE
+                || frame_width > SLOT_SIZE
+                || frame_height > SLOT_SIZE
                 || frame_width > image_width
                 || image_height % frame_height != 0
             {
@@ -248,20 +275,60 @@ impl TextureArray {
             if builder.sprites.contains_key(&path.0) {
                 continue;
             }
-            if builder.next_layer as u32 + frame_count > MAX_LAYERS {
-                log::warn!("texture array is full; skipping {}", path.0);
+            // Allocate one 64x64 slot per animation frame. A layer holds four
+            // slots and pages hold 2048 layers.
+            let mut page = builder.next_page;
+            let mut layer = builder.next_layer;
+            let mut slot = builder.next_slot;
+            let mut frame_indices: Vec<u32> = Vec::with_capacity(frame_count as usize);
+            for frame in frames {
+                loop {
+                    if page as usize >= self.pages.len() {
+                        break;
+                    }
+                    if layer as u32 >= MAX_LAYERS {
+                        page += 1;
+                        layer = 0;
+                        slot = 0;
+                        continue;
+                    }
+                    if slot >= SLOTS_PER_LAYER as u8 {
+                        layer += 1;
+                        slot = 0;
+                        continue;
+                    }
+                    if builder.uploaded_layers.contains(&(page, layer)) {
+                        layer += 1;
+                        slot = 0;
+                        continue;
+                    }
+                    break;
+                }
+                if page as usize >= self.pages.len() {
+                    log::warn!("texture array is full; skipping {}", path.0);
+                    break;
+                }
+                let index = page as u32 * (MAX_LAYERS * SLOTS_PER_LAYER)
+                    + layer as u32 * SLOTS_PER_LAYER
+                    + slot as u32;
+                builder.pending.push((page, layer, slot, frame));
+                frame_indices.push(index);
+                slot += 1;
+                if slot >= SLOTS_PER_LAYER as u8 {
+                    layer += 1;
+                    slot = 0;
+                }
+            }
+            builder.next_page = page;
+            builder.next_layer = layer;
+            builder.next_slot = slot;
+            if frame_indices.len() != frame_count as usize {
                 continue;
             }
-            let first_layer = builder.next_layer;
-            for (frame_index, frame) in frames.into_iter().enumerate() {
-                builder
-                    .pending
-                    .push((first_layer + frame_index as u16, frame));
-            }
-            builder.next_layer += frame_count as u16;
             *self.animations.lock() = None;
 
-            let first_layer_index = first_layer as usize;
+            let first_index = frame_indices[0];
+            let first_global = first_index as usize;
             if frame_count > 1 {
                 let frametime = metadata
                     .as_ref()
@@ -292,9 +359,9 @@ impl TextureArray {
                 let mut cycle_ticks = 0u32;
                 for (index, (frame_index, duration)) in frame_defs.iter().enumerate() {
                     let next_index = frame_defs[(index + 1) % frame_defs.len()].0;
-                    let layer1 = first_layer as u32 + *frame_index;
+                    let layer1 = frame_indices[*frame_index as usize];
                     let layer2 = if interpolate {
-                        first_layer as u32 + next_index
+                        frame_indices[next_index as usize]
                     } else {
                         layer1
                     };
@@ -311,13 +378,13 @@ impl TextureArray {
                 }
                 builder
                     .animation_entries
-                    .resize(first_layer_index + frame_count as usize, AnimationEntry::default());
+                    .resize(first_global + frame_count as usize, AnimationEntry::default());
                 for frame in 0..frame_count as usize {
-                    let entry = &mut builder.animation_entries[first_layer_index + frame];
+                    let entry = &mut builder.animation_entries[first_global + frame];
                     entry.width = frame_width;
                     entry.height = frame_height;
                 }
-                builder.animation_entries[first_layer_index] = AnimationEntry {
+                builder.animation_entries[first_global] = AnimationEntry {
                     timeline_offset,
                     cycle_ticks,
                     flags: u32::from(interpolate),
@@ -328,8 +395,8 @@ impl TextureArray {
             } else {
                 builder
                     .animation_entries
-                    .resize(first_layer_index + 1, AnimationEntry::default());
-                let entry = &mut builder.animation_entries[first_layer_index];
+                    .resize(first_global + 1, AnimationEntry::default());
+                let entry = &mut builder.animation_entries[first_global];
                 entry.width = frame_width;
                 entry.height = frame_height;
             }
@@ -337,7 +404,7 @@ impl TextureArray {
             builder.sprites.insert(
                 path.0.clone(),
                 Sprite {
-                    layer: first_layer,
+                    index: first_index as u16,
                     width: frame_width as u16,
                     height: frame_height as u16,
                     render_layer,
@@ -349,62 +416,71 @@ impl TextureArray {
     /// Upload queued sprites to their array layers.
     pub fn upload(&self, wm: &WmRenderer) {
         let mut builder = self.builder.lock();
-        for (layer, mut image) in builder.pending.drain(..) {
-            // Alpha-0 texels contribute no colour, but the hardware still
-            // linearly filters their RGB. Give them the sprite's average
-            // opaque colour so cutout/leaves do not darken at distance.
-            let mut bleed = [0u32; 3];
-            let mut bleed_count = 0u32;
-            for pixel in image.pixels() {
-                let alpha = pixel[3] as u32;
-                if alpha != 0 {
-                    bleed[0] += pixel[0] as u32;
-                    bleed[1] += pixel[1] as u32;
-                    bleed[2] += pixel[2] as u32;
-                    bleed_count += 1;
-                }
-            }
-            let bleed = if bleed_count == 0 {
-                [0, 0, 0]
-            } else {
-                [
-                    (bleed[0] / bleed_count) as u8,
-                    (bleed[1] / bleed_count) as u8,
-                    (bleed[2] / bleed_count) as u8,
-                ]
-            };
-            for pixel in image.pixels_mut() {
-                if pixel[3] == 0 {
-                    pixel[0] = bleed[0];
-                    pixel[1] = bleed[1];
-                    pixel[2] = bleed[2];
-                }
-            }
 
-            // Edge-extend the sprite across the whole 64x64 layer. Leaving the
-            // rest transparent-black made bilinear filtering and mip generation
-            // average the block texture with black, producing dark fringes.
+        let pending: Vec<(u16, u16, u8, RgbaImage)> = builder.pending.drain(..).collect();
+        let mut layers: HashMap<(u16, u16), Vec<(u8, RgbaImage)>> = HashMap::new();
+        for (page, layer, slot, image) in pending {
+            layers.entry((page, layer)).or_default().push((slot, image));
+        }
+
+        for ((page, layer), entries) in layers {
             let mut padded = vec![0u8; (LAYER_SIZE * LAYER_SIZE * 4) as usize];
-            let width = image.width();
-            let height = image.height();
-            let source = image.as_raw();
-            for y in 0..LAYER_SIZE {
-                let sy = y.min(height.saturating_sub(1));
-                for x in 0..LAYER_SIZE {
-                    let sx = x.min(width.saturating_sub(1));
-                    let src = ((sy * width + sx) * 4) as usize;
-                    let dst = ((y * LAYER_SIZE + x) * 4) as usize;
-                    padded[dst..dst + 4].copy_from_slice(&source[src..src + 4]);
+            for (slot, mut image) in entries {
+                // Alpha-0 texels contribute no colour, but the hardware still
+                // linearly filters their RGB. Give them the sprite's average
+                // opaque colour so cutout/leaves do not darken at distance.
+                let mut bleed = [0u32; 3];
+                let mut bleed_count = 0u32;
+                for pixel in image.pixels() {
+                    let alpha = pixel[3] as u32;
+                    if alpha != 0 {
+                        bleed[0] += pixel[0] as u32;
+                        bleed[1] += pixel[1] as u32;
+                        bleed[2] += pixel[2] as u32;
+                        bleed_count += 1;
+                    }
+                }
+                let bleed = if bleed_count == 0 {
+                    [0, 0, 0]
+                } else {
+                    [
+                        (bleed[0] / bleed_count) as u8,
+                        (bleed[1] / bleed_count) as u8,
+                        (bleed[2] / bleed_count) as u8,
+                    ]
+                };
+                for pixel in image.pixels_mut() {
+                    if pixel[3] == 0 {
+                        pixel[0] = bleed[0];
+                        pixel[1] = bleed[1];
+                        pixel[2] = bleed[2];
+                    }
+                }
+
+                let width = image.width();
+                let height = image.height();
+                let source = image.as_raw();
+                let slot_x = (slot as u32 & 1) * SLOT_SIZE;
+                let slot_y = (slot as u32 >> 1) * SLOT_SIZE;
+                for y in 0..SLOT_SIZE {
+                    let sy = y.min(height.saturating_sub(1));
+                    for x in 0..SLOT_SIZE {
+                        let sx = x.min(width.saturating_sub(1));
+                        let src = ((sy * width + sx) * 4) as usize;
+                        let dst = (((slot_y + y) * LAYER_SIZE + slot_x + x) * 4) as usize;
+                        padded[dst..dst + 4].copy_from_slice(&source[src..src + 4]);
+                    }
                 }
             }
 
-            let mip_levels = self.texture.texture.mip_level_count();
+            let page_texture = &self.pages[page as usize];
+            let mip_levels = MIP_LEVELS.min(page_texture.texture.mip_level_count());
             let mut mip_data = padded;
             let mut mip_size = LAYER_SIZE;
             for mip_level in 0..mip_levels {
                 wm.gpu.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.texture.texture,
+                        texture: &page_texture.texture,
                         mip_level,
                         origin: wgpu::Origin3d {
                             x: 0,
@@ -428,14 +504,19 @@ impl TextureArray {
 
                 if mip_level + 1 < mip_levels {
                     let next_size = (mip_size / 2).max(1);
-                    mip_data = mip_downsample(&mip_data, mip_size, next_size, bleed);
+                    mip_data = mip_downsample(&mip_data, mip_size, next_size, [0, 0, 0]);
                     mip_size = next_size;
                 }
             }
+            builder.uploaded_layers.insert((page, layer));
         }
 
         if self.animations.lock().is_none() {
-            let entry_count = (builder.next_layer as usize)
+            let next_global = builder.next_page as usize
+                * (MAX_LAYERS * SLOTS_PER_LAYER) as usize
+                + builder.next_layer as usize * SLOTS_PER_LAYER as usize
+                + builder.next_slot as usize;
+            let entry_count = next_global
                 .max(builder.animation_entries.len())
                 .max(1);
             let mut entries = builder.animation_entries.clone();
@@ -446,8 +527,8 @@ impl TextureArray {
             }
             let tick_count = ticks.len() as u32;
             log::info!(
-                "texture animation table: {} layers, {} entries, {} ticks",
-                builder.next_layer,
+                "texture animation table: {} sprites, {} entries, {} ticks",
+                next_global,
                 entry_count,
                 tick_count
             );
@@ -477,9 +558,6 @@ impl TextureArray {
     }
 }
 
-/// Alpha-weighted 2x2 box reduction. Averaging RGBA components independently
-/// makes cutout/translucent textures darker at every mip because transparent
-/// black pixels contribute RGB=0.
 fn mip_downsample(source: &[u8], src_size: u32, dst_size: u32, bleed: [u8; 3]) -> Vec<u8> {
     let mut output = vec![0u8; (dst_size * dst_size * 4) as usize];
     for y in 0..dst_size {

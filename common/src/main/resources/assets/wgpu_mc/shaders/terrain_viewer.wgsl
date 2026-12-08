@@ -38,6 +38,21 @@ fn flow_uv(uv: vec2<f32>, size: vec2<f32>, angle_byte: f32) -> vec2<f32> {
 @group(1) @binding(1) var t_sampler: sampler;
 @group(1) @binding(2) var t_lightmap: texture_2d<f32>;
 @group(1) @binding(3) var t_lightmap_sampler: sampler;
+@group(1) @binding(4) var t_texture1: texture_2d_array<f32>;
+
+// Sprites are packed four per 128x128 array layer. Each index selects a
+// page (bit 13), a layer (bits 2..12) and a 64x64 slot (bits 0..1).
+fn sample_sprite(uv: vec2<f32>, index: u32, bias: f32) -> vec4<f32> {
+    let slot = index & 3u;
+    let layer = (index >> 2u) & 0x7ffu;
+    let page = index >> 13u;
+    let offset = vec2<f32>(f32(slot & 1u), f32(slot >> 1u)) * 64.0;
+    let atlas_uv = (uv + offset) * (1.0 / 128.0);
+    if (page == 1u) {
+        return textureSampleBias(t_texture1, t_sampler, atlas_uv, i32(layer), bias);
+    }
+    return textureSampleBias(t_texture, t_sampler, atlas_uv, i32(layer), bias);
+}
 
 fn ao_corner(value: u32) -> f32 {
     // Vanilla averages four corner cells whose shade brightness is 0.2 for a
@@ -63,10 +78,9 @@ fn face_shade(normal_code: u32) -> f32 {
 
 @fragment
 fn frag(in: VertexOut) -> @location(0) vec4<f32> {
-    // The block array stores one edge-extended sprite per 64px layer.
-    let uv = flow_uv(in.uv, in.sprite_size, in.flow_angle) * (1.0 / 64.0);
-    let tex1 = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer1), -0.5);
-    let tex2 = textureSampleBias(t_texture, t_sampler, uv, i32(in.sprite_layer2), -0.5);
+    let uv = flow_uv(in.uv, in.sprite_size, in.flow_angle);
+    let tex1 = sample_sprite(uv, in.sprite_layer1, -0.5);
+    let tex2 = sample_sprite(uv, in.sprite_layer2, -0.5);
     let tex = mix(tex1, tex2, in.sprite_blend);
     if (tex.a < 0.05) {
         discard;

@@ -32,6 +32,21 @@ struct VertexOut {
 @group(1) @binding(1) var t_sampler: sampler;
 @group(1) @binding(2) var t_lightmap: texture_2d<f32>;
 @group(1) @binding(3) var t_lightmap_sampler: sampler;
+@group(1) @binding(4) var t_texture1: texture_2d_array<f32>;
+
+// Sprites are packed four per 128x128 array layer. Each index selects a
+// page (bit 13), a layer (bits 2..12) and a 64x64 slot (bits 0..1).
+fn sample_sprite(uv: vec2<f32>, index: u32, bias: f32) -> vec4<f32> {
+    let slot = index & 3u;
+    let layer = (index >> 2u) & 0x7ffu;
+    let page = index >> 13u;
+    let offset = vec2<f32>(f32(slot & 1u), f32(slot >> 1u)) * 64.0;
+    let atlas_uv = (uv + offset) * (1.0 / 128.0);
+    if (page == 1u) {
+        return textureSampleBias(t_texture1, t_sampler, atlas_uv, i32(layer), bias);
+    }
+    return textureSampleBias(t_texture, t_sampler, atlas_uv, i32(layer), bias);
+}
 
 // Vanilla's directional face shade. The engine normal codes are
 // 1=west, 2=east, 3=up, 4=down, 5=north, 6=south.

@@ -52,7 +52,7 @@ use wgpu::{BindGroupLayout, Surface};
 use crate::mc::MinecraftState;
 use crate::mc::resource::ResourceProvider;
 use crate::render::pipeline::{BLOCK_TEXTURES, ENTITY_TEXTURES, create_bind_group_layouts};
-use crate::render::texture_array::TextureArray;
+use crate::render::texture_array::{TextureArray, MAX_PAGES};
 
 pub mod mc;
 pub mod mesher;
@@ -122,7 +122,10 @@ impl WmRenderer {
     pub fn init(&self) {
         let textures = [BLOCK_TEXTURES, ENTITY_TEXTURES]
             .iter()
-            .map(|&name| (name.into(), TextureArray::new(&self.gpu, name)))
+            .map(|&name| {
+                let pages = if name == BLOCK_TEXTURES { MAX_PAGES } else { 1 };
+                (name.into(), TextureArray::new(&self.gpu, name, pages))
+            })
             .collect();
 
         let _ = self.mc.texture_manager.textures.set(textures);
