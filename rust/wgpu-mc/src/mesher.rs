@@ -1414,6 +1414,7 @@ fn emit_fluid_face<S: MeshSink, T: ModelSource, N: NeighborhoodView>(
     color: u32,
     render_layer: u32,
     flow: u32,
+    flipped: bool,
 ) {
     let mut v = 0;
     while v < 4 {
@@ -1436,11 +1437,19 @@ fn emit_fluid_face<S: MeshSink, T: ModelSource, N: NeighborhoodView>(
     }
 
     const QUAD_INDICES: [u32; 6] = [1, 3, 0, 2, 3, 1];
+    // Same quad with both triangles reversed, so it faces the opposite way.
+    // Used for the underside of a fluid surface (visible from underwater).
+    const QUAD_INDICES_FLIPPED: [u32; 6] = [0, 3, 1, 1, 3, 2];
+    let indices = if flipped {
+        QUAD_INDICES_FLIPPED
+    } else {
+        QUAD_INDICES
+    };
     let mut i = 0;
     while i < 6 {
         sink.write_index(
             index_base + i as u32,
-            vertex_base + QUAD_INDICES[i],
+            vertex_base + indices[i],
             render_layer,
         );
         i += 1;
@@ -1568,7 +1577,38 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             color,
             render_layer,
             angle,
+            false,
         );
+
+        // The top face is culled from below. For water, emit a reversed copy
+        // at the same spot so the surface is also visible while underwater.
+        if kind == 1 {
+            let Some((vertex_base, index_base)) = sink.reserve_face(render_layer) else {
+                return;
+            };
+            emit_fluid_face(
+                neighborhood,
+                table,
+                pos,
+                sink,
+                vertex_base,
+                index_base,
+                [
+                    [0, nw, 0],
+                    [0, sw, 16],
+                    [16, se, 16],
+                    [16, ne, 0],
+                ],
+                uv,
+                sprite_layer,
+                3,
+                [0, 1, 0],
+                color,
+                render_layer,
+                angle,
+                true,
+            );
+        }
     }
 
     // Bottom always uses the still material, matching FluidRenderer.
@@ -1596,6 +1636,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             color,
             render_layer,
             255,
+            false,
         );
     }
 
@@ -1636,6 +1677,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             color,
             render_layer,
             255,
+            false,
         );
     }
 
@@ -1674,6 +1716,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             color,
             render_layer,
             255,
+            false,
         );
     }
 
@@ -1712,6 +1755,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             color,
             render_layer,
             255,
+            false,
         );
     }
 
@@ -1750,6 +1794,7 @@ pub fn mesh_fluid<S: MeshSink, T: ModelSource, C: TintSource, N: NeighborhoodVie
             color,
             render_layer,
             255,
+            false,
         );
     }
 }

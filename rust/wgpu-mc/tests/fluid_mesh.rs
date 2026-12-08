@@ -63,11 +63,12 @@ impl NeighborhoodView for TestNeighborhood {
 #[derive(Default)]
 struct TestSink {
     vertices: Vec<[u32; VERTEX_WORDS]>,
+    indices: Vec<u32>,
 }
 
 impl MeshSink for TestSink {
     fn reserve_face(&mut self, _layer: u32) -> Option<(u32, u32)> {
-        Some((self.vertices.len() as u32, 0))
+        Some((self.vertices.len() as u32, self.indices.len() as u32))
     }
 
     fn write_vertex(&mut self, index: u32, words: [u32; VERTEX_WORDS], _layer: u32) {
@@ -78,7 +79,13 @@ impl MeshSink for TestSink {
         self.vertices[index] = words;
     }
 
-    fn write_index(&mut self, _index: u32, _value: u32, _layer: u32) {}
+    fn write_index(&mut self, index: u32, value: u32, _layer: u32) {
+        let index = index as usize;
+        if self.indices.len() <= index {
+            self.indices.resize(index + 1, 0);
+        }
+        self.indices[index] = value;
+    }
 }
 
 fn top_heights(sink: &TestSink, block_y: i32) -> Vec<i32> {
@@ -110,6 +117,34 @@ fn flat_pool_has_a_level_surface() {
         &fluid_visuals(),
     );
     assert_eq!(top_heights(&sink, 5), vec![14, 14, 14, 14]);
+}
+
+#[test]
+fn water_top_emits_a_reversed_underside() {
+    let mut cells = HashMap::new();
+    for z in 4..=6 {
+        for x in 4..=6 {
+            cells.insert([x, 5, z], pack_fluid_word(1, 8, 255, 0));
+        }
+    }
+    let neighborhood = TestNeighborhood { cells };
+    let mut sink = TestSink::default();
+    mesh_fluid(
+        &neighborhood,
+        &TestTable,
+        block_index(5, 5, 5),
+        &mut sink,
+        &FlatTint,
+        2,
+        &fluid_visuals(),
+    );
+
+    // The center cell has a top face, its underwater duplicate, and a bottom
+    // face (12 vertices / 18 indices in that order).
+    assert_eq!(sink.vertices.len(), 12);
+    // Duplicate quad starts at vertex 4 and must be wound the opposite way
+    // from QUAD_INDICES [1, 3, 0, 2, 3, 1].
+    assert_eq!(&sink.indices[6..12], &[4, 7, 5, 5, 7, 6]);
 }
 
 #[test]
