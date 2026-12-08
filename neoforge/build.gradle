@@ -1,0 +1,45 @@
+plugins {
+    id 'multiloader-loader'
+    id 'net.neoforged.moddev'
+}
+
+version = mod_version
+group = maven_group
+
+neoForge {
+    version = neoforge_version
+
+    runs {
+        client {
+            client()
+            gameDirectory = this.mkdir(this.file('run'))
+            ideName = "NeoForge Client (${project.path})"
+        }
+        server {
+            server()
+            gameDirectory = this.mkdir(this.file('run-server'))
+            ideName = "NeoForge Server (${project.path})"
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet sourceSets.main
+        }
+    }
+}
+
+dependencies {
+
+    compileOnly("org.projectlombok:lombok:1.18.46")
+    annotationProcessor("org.projectlombok:lombok:1.18.46")
+    compileOnly 'org.jspecify:jspecify:1.0.0'
+    compileOnly 'org.jetbrains:annotations:26.0.2'
+}
+
+processResources {
+    dependsOn(':wgpu-mc-rust:copyToResources')
+    dependsOn(':common:copySlangShaders')
+    from(project(':common').layout.buildDirectory.dir('generated/slang'))
+}
+

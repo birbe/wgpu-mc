@@ -1,0 +1,67 @@
+plugins {
+    id 'multiloader-common'
+    id 'net.neoforged.moddev'
+}
+
+version = mod_version
+group = maven_group
+
+neoForge {
+    neoFormVersion = neo_form_version
+}
+
+dependencies {
+    compileOnly project(':bindings')
+
+    // Both loaders bundle Mixin/MixinExtras.
+    compileOnly 'net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7'
+
+    compileOnly 'org.projectlombok:lombok:1.18.46'
+    annotationProcessor 'org.projectlombok:lombok:1.18.46'
+    compileOnly 'org.jspecify:jspecify:1.0.0'
+    compileOnly 'org.jetbrains:annotations:26.0.2'
+    compileOnly 'com.google.code.gson:gson:2.11.0'
+}
+
+configurations {
+    commonJava {
+        canBeResolved = false
+        canBeConsumed = true
+    }
+    commonResources {
+        canBeResolved = false
+        canBeConsumed = true
+    }
+}
+
+artifacts {
+    commonJava sourceSets.main.java.sourceDirectories.singleFile
+    commonResources sourceSets.main.resources.sourceDirectories.singleFile
+}
+
+// Implement mcgradleconventions loader attribute
+def loaderAttribute = Attribute.of('io.github.mcgradleconventions.loader', String)
+['apiElements', 'runtimeElements', 'sourcesElements'].each { variant ->
+    configurations.named(variant) {
+        attributes {
+            attribute(loaderAttribute, 'common')
+        }
+    }
+}
+sourceSets.configureEach {
+    [it.compileClasspathConfigurationName, it.runtimeClasspathConfigurationName].each { variant ->
+        configurations.named(variant) {
+            attributes {
+                attribute(loaderAttribute, 'common')
+            }
+        }
+    }
+}
+
+tasks.register('copySlangShaders', Copy) {
+    dependsOn(':wgpu-mc-rust:copyBindings')
+    from(rootProject.file('rust/wgpu-mc/shaders/gen')) {
+        include '*.spv', '*.msl'
+    }
+    into(layout.buildDirectory.dir('generated/slang/assets/wgpu_mc/shaders'))
+}

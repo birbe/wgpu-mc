@@ -128,7 +128,7 @@ pub unsafe extern "C" fn drop_surface(wm: &WmRenderer) {
 }
 
 #[jni_fn("dev.birb.wgpu.rust.WgpuNative")]
-pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
+pub fn create_device(mut env: JNIEnv, wgpu_native_class: JClass) -> jlong {
     let _ = env_logger::builder().parse_default_env().try_init();
     {
         static CREATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -200,7 +200,11 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
         queue,
     };
 
-    let wgpu_native_class = env.find_class("dev/birb/wgpu/rust/WgpuNative").unwrap();
+    // Use the JClass this static native method was invoked on. Calling
+    // FindClass here can resolve a copy of WgpuNative from the application
+    // classpath (NeoForge puts the mod folder there), which yields the parent
+    // classloader and later causes a duplicate class definition when the
+    // transformer layer loads WgpuResourceProvider.
     let class_loader = env
         .call_static_method(
             wgpu_native_class,

@@ -176,6 +176,17 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
         WM.clear_depth_texture(this.nativeCommandEncoder, ((WgpuTexture) depthTexture).texture, (float) clearDepth);
     }
 
+    /**
+     * NeoForge's patched RenderPearl adds this method to
+     * {@code CommandEncoderBackend}; the vanilla/Fabric interface does not have
+     * it. The engine only creates depth-only targets, so stencil clears are not
+     * currently reachable. Implemented as a no-op to satisfy both interfaces
+     * without changing the native ABI.
+     */
+    public void clearStencilTexture(@NonNull GpuTexture stencilTexture, int clearStencil) {
+        // Intentionally empty; see the method comment.
+    }
+
     @Override
     public void writeToBuffer(@NonNull GpuBufferSlice destination, @NonNull ByteBuffer data) {
         long offset = destination.offset();

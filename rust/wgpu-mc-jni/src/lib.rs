@@ -47,10 +47,14 @@ pub fn call_static_from_class_loader<'env>(
         .upgrade_local(&*env)?
         .expect("class loader was collected");
     let arg = env.new_string(class)?;
+    // Use loadClass rather than findClass: NeoForge's transforming loader is
+    // parent-first, and findClass would bypass the parent and try to define a
+    // second copy of the mod class (duplicate class definition). loadClass
+    // resolves the existing parent copy on both Fabric and NeoForge.
     let class_obj: JClass = env
         .call_method(
             class_loader,
-            "findClass",
+            "loadClass",
             "(Ljava/lang/String;)Ljava/lang/Class;",
             &[JValue::Object(&arg)],
         )?

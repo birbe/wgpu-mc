@@ -1,10 +1,5 @@
 package dev.birb.wgpu;
 
-import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
-import net.fabricmc.fabric.api.resource.ResourceManagerHelper;
-import net.minecraft.server.packs.PackType;
 import org.lwjgl.sdl.SDLMouse;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyMapping;
@@ -19,7 +14,9 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
-public class WgpuMcMod implements ClientModInitializer {
+public final class WgpuMcMod {
+
+    public static final String MOD_ID = "wgpu_mc";
 
     public static final Logger LOGGER = LoggerFactory.getLogger("electrum");
 
@@ -339,40 +336,37 @@ public class WgpuMcMod implements ClientModInitializer {
         }
     }
 
-    @Override
-    public void onInitializeClient() {
+    public static void initCommon() {
         // The built-in registry is populated before client initializers run.
         RegistryCapture.captureAll();
-        ResourceManagerHelper.get(PackType.CLIENT_RESOURCES)
-                .registerReloadListener(new EngineReloadListener());
-        KeyMappingHelper.registerKeyMapping(DUMP_FRAME);
-        ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            while (DUMP_FRAME.consumeClick()) {
-                dev.birb.wm.WM.request_frame_dump();
-            }
+    }
 
-            maintainCursorCapture(client);
-            invalidateOnWorldJoin(client);
-            checkLargeTeleport(client);
-            tickCaptureSequence(client);
+    public static void onClientTick(Minecraft client) {
+        while (DUMP_FRAME.consumeClick()) {
+            dev.birb.wm.WM.request_frame_dump();
+        }
 
-            boolean inScreen = client.gui.screen() != null;
-            if (inScreen != wasInScreen) {
-                wasInScreen = inScreen;
-                WM.set_in_screen(inScreen);
-            }
+        maintainCursorCapture(client);
+        invalidateOnWorldJoin(client);
+        checkLargeTeleport(client);
+        tickCaptureSequence(client);
 
-            // Dev convenience: `WGPU_MC_AUTOJOIN=<save folder>` jumps straight
-            // into a world from the title screen.
-            String autoJoin = System.getenv("WGPU_MC_AUTOJOIN");
-            if (autoJoin != null && !autoJoinAttempted && client.level == null
-                    && client.gui.screen() instanceof net.minecraft.client.gui.screens.TitleScreen) {
-                autoJoinAttempted = true;
-                LOGGER.info("wgpu-mc auto-joining world '{}'", autoJoin);
-                client.createWorldOpenFlows().openWorld(autoJoin, () -> {
-                    LOGGER.warn("wgpu-mc auto-join failed for '{}'", autoJoin);
-                });
-            }
-        });
+        boolean inScreen = client.gui.screen() != null;
+        if (inScreen != wasInScreen) {
+            wasInScreen = inScreen;
+            WM.set_in_screen(inScreen);
+        }
+
+        // Dev convenience: `WGPU_MC_AUTOJOIN=<save folder>` jumps straight
+        // into a world from the title screen.
+        String autoJoin = System.getenv("WGPU_MC_AUTOJOIN");
+        if (autoJoin != null && !autoJoinAttempted && client.level == null
+                && client.gui.screen() instanceof net.minecraft.client.gui.screens.TitleScreen) {
+            autoJoinAttempted = true;
+            LOGGER.info("wgpu-mc auto-joining world '{}'", autoJoin);
+            client.createWorldOpenFlows().openWorld(autoJoin, () -> {
+                LOGGER.warn("wgpu-mc auto-join failed for '{}'", autoJoin);
+            });
+        }
     }
 }

@@ -19,7 +19,7 @@
   "environment": "*",
   "entrypoints": {
     "client": [
-      "dev.birb.wgpu.WgpuMcMod"
+      "dev.birb.wgpu.fabric.WgpuMcFabric"
     ]
   },
   "mixins": [

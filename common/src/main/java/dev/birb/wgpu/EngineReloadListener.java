@@ -1,7 +1,6 @@
 package dev.birb.wgpu;
 
 import dev.birb.wm.WM;
-import net.fabricmc.fabric.api.resource.IdentifiableResourceReloadListener;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.PreparableReloadListener;
 import net.minecraft.server.packs.resources.ResourceManager;
@@ -18,14 +17,9 @@ import java.util.concurrent.Executor;
  * first bake and shader load are only a bootstrap. This listener repeats both
  * at the end of every client resource reload.</p>
  */
-public final class EngineReloadListener implements IdentifiableResourceReloadListener {
+public final class EngineReloadListener implements PreparableReloadListener {
 
-    private static final Identifier ID = Identifier.fromNamespaceAndPath("wgpu_mc", "engine_reload");
-
-    @Override
-    public Identifier getFabricId() {
-        return ID;
-    }
+    public static final Identifier ID = Identifier.fromNamespaceAndPath("wgpu_mc", "engine_reload");
 
     @Override
     public CompletableFuture<Void> reload(

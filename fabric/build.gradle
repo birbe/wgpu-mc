@@ -1,21 +1,15 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version "${loom_version}"
-    id 'maven-publish'
-    id 'de.infolektuell.jextract'  version "1.5.0"
+    id 'multiloader-loader'
+    id 'net.fabricmc.fabric-loom'
 }
 
-version = project.mod_version
-group = project.maven_group
+version = mod_version
+group = maven_group
 
 def isArm64Linux = System.getProperty("os.name").toLowerCase().contains("linux") &&
         System.getProperty("os.arch") in ["aarch64", "arm64"]
 
 repositories {
-    // Add repositories to retrieve artifacts from in here.
-    // You should only use this when depending on other mods because
-    // Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
-    // See https://docs.gradle.org/current/userguide/declaring_repositories.html
-    // for more information about repositories.
     // Loom normally forces all org.lwjgl artifacts to Maven Central, but 26.3
     // uses Mojang's patched LWJGL build which only exists on Mojang's maven.
     // Loom skips its override if a repository with this exact name is present.
@@ -43,112 +37,37 @@ configurations.configureEach {
 }
 
 dependencies {
+    minecraft "com.mojang:minecraft:${minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${fabric_loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${fabric_version}"
+
+
     compileOnly("org.projectlombok:lombok:1.18.46")
     annotationProcessor("org.projectlombok:lombok:1.18.46")
+    compileOnly 'org.jspecify:jspecify:1.0.0'
+    compileOnly 'org.jetbrains:annotations:26.0.2'
+}
 
-    testCompileOnly("org.projectlombok:lombok:1.18.46")
-    testAnnotationProcessor("org.projectlombok:lombok:1.18.46")
-
-    // To change the versions see the gradle.properties file
-    minecraft "com.mojang:minecraft:${project.minecraft_version}"
-
-    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
-
-    // Fabric API. This is technically optional, but you probably want it anyway.
-    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-    implementation files().builtBy(":wgpu-mc-rust:copyToResources")
+loom {
+    runs {
+        client {
+            client()
+            setConfigName('Fabric Client')
+            ideConfigGenerated(true)
+            runDir('run')
+        }
+        server {
+            server()
+            setConfigName('Fabric Server')
+            ideConfigGenerated(true)
+            runDir('run-server')
+        }
+    }
 }
 
 processResources {
-    dependsOn(":wgpu-mc-rust:copyToResources")
-
-    def version = project.version
-    inputs.property "version", version
-
-    filesMatching("fabric.mod.json") {
-        expand "version": version
-    }
-}
-
-// Publish the Slang-compiled mesh shaders alongside the WGSL ones so the
-// engine can request them through the mod's ResourceProvider (and resource
-// packs can override them) instead of embedding them in the native library.
-def slangResources = file("$buildDir/generated/slang")
-sourceSets.main.resources.srcDir(slangResources)
-
-tasks.register("copySlangShaders", Copy) {
-    dependsOn(":wgpu-mc-rust:copyBindings")
-    from("../rust/wgpu-mc/shaders/gen") {
-        include "*.spv", "*.msl"
-    }
-    into("$slangResources/assets/wgpu_mc/shaders")
-}
-
-processResources.dependsOn("copySlangShaders")
-jar.dependsOn("copySlangShaders")
-
-tasks.withType(JavaCompile).configureEach {
-    it.options.release = 25
-}
-
-jextract.libraries {
-    def greeting = register('wgpu_mc_jni') {
-        header = layout.projectDirectory.file("src/main/wgpu-mc.h")
-        headerClassName = "WM"
-        targetPackage = "dev.birb.wm"
-    }
-    sourceSets.main {
-        jextract.libraries.addLater(greeting)
-    }
-}
-
-generateWgpu_mc_jniBindings {
-    dependsOn(":wgpu-mc-rust:copyToResources")
-}
-
-java {
-    // Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
-    // if it is present.
-    // If you remove this line, sources will not be generated.
-    withSourcesJar()
-
-    sourceCompatibility = JavaVersion.VERSION_25
-    targetCompatibility = JavaVersion.VERSION_25
-}
-
-sourcesJar {
-    duplicatesStrategy = DuplicatesStrategy.INCLUDE
-    dependsOn(":wgpu-mc-rust:copyBindings")
-    // The generated Slang resources are a source dir, so the sources jar must
-    // wait for copySlangShaders instead of reading its output opportunistically.
-    dependsOn("copySlangShaders")
-}
-
-jar {
-    def projectName = project.name
-    inputs.property "projectName", projectName
-
-    from("LICENSE") {
-        rename { "${it}_$projectName"}
-    }
-
-    dependsOn(":wgpu-mc-rust:copyToResources")
-}
-
-// configure the maven publication
-publishing {
-    publications {
-        create("mavenJava", MavenPublication) {
-            from components.java
-        }
-    }
-
-    // See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
-    repositories {
-        // Add repositories to publish to here.
-        // Notice: This block does NOT have the same function as the block in the top level.
-        // The repositories here will be used for publishing your artifact, not for
-        // retrieving dependencies.
-    }
+    dependsOn(':wgpu-mc-rust:copyToResources')
+    dependsOn(':common:copySlangShaders')
+    from(project(':common').layout.buildDirectory.dir('generated/slang'))
 }
 

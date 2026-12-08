@@ -1,0 +1,33 @@
+plugins {
+    id 'java-library'
+    id 'de.infolektuell.jextract'
+}
+
+version = mod_version
+group = maven_group
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(java_version)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = java_version as int
+    options.encoding = 'UTF-8'
+}
+
+jextract.libraries {
+    def wm = register('wgpu_mc_jni') {
+        header = layout.projectDirectory.file('src/main/wgpu-mc.h')
+        headerClassName = 'WM'
+        targetPackage = 'dev.birb.wm'
+    }
+    sourceSets.main {
+        jextract.libraries.addLater(wm)
+    }
+}
+
+tasks.named('generateWgpu_mc_jniBindings') {
+    dependsOn(':wgpu-mc-rust:copyBindings')
+}
+
+compileJava.dependsOn(':wgpu-mc-rust:copyBindings')

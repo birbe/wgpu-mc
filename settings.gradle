@@ -1,19 +1,37 @@
 pluginManagement {
     repositories {
-        maven {
-            name = 'Fabric'
-            url = 'https://maven.fabricmc.net/'
-        }
-        mavenCentral()
         gradlePluginPortal()
+        mavenCentral()
+        maven {
+            name = 'NeoForged'
+            url = uri('https://maven.neoforged.net/releases')
+        }
+        exclusiveContent {
+            forRepository {
+                maven {
+                    name = 'Fabric'
+                    url = uri('https://maven.fabricmc.net')
+                }
+            }
+            filter {
+                includeGroupAndSubgroups('net.fabricmc')
+            }
+        }
     }
 }
 
-rootProject.name = "wgpu-mc"
+plugins {
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
+}
 
-def subProject(String name) {
+rootProject.name = 'wgpu-mc'
+
+includeBuild('build-logic')
+include('common', 'bindings', 'fabric', 'neoforge')
+
+def subProject(String name, String dir) {
     setupSubproject("wgpu-mc-$name") {
-        projectDir = file(name)
+        projectDir = file(dir)
     }
 }
 
@@ -22,5 +40,4 @@ def setupSubproject(String name, Closure block) {
     project(":$name").with(block)
 }
 
-subProject("rust")
-subProject("fabric")
+subProject("rust", "rust")

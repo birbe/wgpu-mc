@@ -1,0 +1,7 @@
+plugins {
+    // https://maven.fabricmc.net/fabric-loom/fabric-loom.gradle.plugin/maven-metadata.xml
+    id 'net.fabricmc.fabric-loom' version '1.17.21' apply false
+    // https://projects.neoforged.net/neoforged/moddevgradle
+    id 'net.neoforged.moddev' version '2.0.147' apply false
+    id 'de.infolektuell.jextract' version '1.5.0' apply false
+}

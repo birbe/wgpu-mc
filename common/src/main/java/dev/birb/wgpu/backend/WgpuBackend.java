@@ -126,8 +126,9 @@ public class WgpuBackend implements GpuBackend {
         try {
             return new FrontendGpuDevice(new WgpuDevice(debugOptions));
         } catch (Throwable t) {
+            t.printStackTrace();
             throw new BackendCreationException(
-                    "Failed to create wgpu device: " + t.getMessage(),
+                    "Failed to create wgpu device: " + t,
                     BackendCreationException.Reason.PLATFORM_ERROR
             );
         }

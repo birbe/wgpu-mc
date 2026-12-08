@@ -1,0 +1,50 @@
+plugins {
+    id 'multiloader-common'
+}
+
+configurations {
+    commonJava {
+        canBeResolved = true
+    }
+    commonResources {
+        canBeResolved = true
+    }
+}
+
+dependencies {
+    compileOnly(project(':common')) {
+        def loaderAttribute = Attribute.of('io.github.mcgradleconventions.loader', String)
+        attributes {
+            attribute(loaderAttribute, 'common')
+        }
+    }
+    commonJava(project(path: ':common', configuration: 'commonJava'))
+    commonResources(project(path: ':common', configuration: 'commonResources'))
+}
+
+// Compile jextract's generated FFM bindings into the loader's own module.
+// Loading them from a separate jar puts them on the application classpath,
+// where SymbolLookup.loaderLookup() cannot see the native library loaded by
+// the mod's classloader (notably on NeoForge).
+sourceSets.main.java.srcDir(project(':bindings').layout.buildDirectory.dir('generated/sources/jextract/java/wgpu_mc_jni'))
+
+tasks.named('compileJava', JavaCompile) {
+    dependsOn(':bindings:generateWgpu_mc_jniBindings')
+    dependsOn(configurations.commonJava)
+    source(configurations.commonJava)
+    options.release = java_version as int
+    options.encoding = 'UTF-8'
+}
+
+processResources {
+    dependsOn(configurations.commonResources)
+    from(configurations.commonResources)
+}
+
+tasks.named('sourcesJar', Jar) {
+    dependsOn(':bindings:generateWgpu_mc_jniBindings')
+    dependsOn(configurations.commonJava)
+    from(configurations.commonJava)
+    dependsOn(configurations.commonResources)
+    from(configurations.commonResources)
+}

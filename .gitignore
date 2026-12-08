@@ -44,3 +44,5 @@ result
 
 # generated slang -> MSL output
 rust/wgpu-mc/shaders/gen/
+
+bindings/src/main/wgpu-mc.h
