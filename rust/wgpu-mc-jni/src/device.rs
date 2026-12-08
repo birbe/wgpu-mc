@@ -1,5 +1,5 @@
 use crate::rp;
-use crate::{BLITTER, CLEAR_COLOR_PIPELINE, MinecraftResourceManagerAdapter, RENDERER};
+use crate::{BLITTER, CLEAR_COLOR_PIPELINE, CLEAR_REGION_PIPELINE, MinecraftResourceManagerAdapter, RENDERER};
 use futures::executor::block_on;
 use jni::JNIEnv;
 use jni::objects::JClass;
@@ -312,6 +312,59 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
                 cache: None,
             });
 
+    let clear_region_shader = wm
+        .gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wgpu-mc clear region shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                "../res/clear_region.wgsl"
+            ))),
+        });
+    let clear_region_layout = wm
+        .gpu
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wgpu-mc clear region layout"),
+            bind_group_layouts: &[],
+            // { u32 color, f32 depth }
+            immediate_size: 8,
+        });
+    let clear_region_pipeline =
+        wm.gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("wgpu-mc clear region pipeline"),
+                layout: Some(&clear_region_layout),
+                vertex: wgpu::VertexState {
+                    module: &clear_region_shader,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &clear_region_shader,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: Default::default(),
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+
     let sampler = wm.gpu.device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("wgpu-mc blitter"),
         address_mode_u: Default::default(),
@@ -328,6 +381,7 @@ pub fn create_device(mut env: JNIEnv, _: JClass) -> jlong {
     });
 
     drop(CLEAR_COLOR_PIPELINE.set(clear_color_pipeline));
+    drop(CLEAR_REGION_PIPELINE.set(clear_region_pipeline));
     drop(BLITTER.set((blitter, sampler)));
 
     wm.init();
@@ -572,6 +626,86 @@ pub extern "C" fn clear_color_texture(
 
     pass.set_pipeline(CLEAR_COLOR_PIPELINE.get().unwrap());
     pass.set_immediates(0, &col.to_ne_bytes());
+    pass.draw(0..3, 0..1);
+}
+
+/// Clear a rectangular region of a colour+depth render target without
+/// touching the rest of it (used when the GUI item atlas recycles a slot).
+///
+/// A render pass with `Load` and a scissored fullscreen triangle writes both
+/// the clear colour and depth only inside the region.
+#[unsafe(no_mangle)]
+pub extern "C" fn clear_color_and_depth_region(
+    encoder: &mut wgpu::CommandEncoder,
+    color_texture: &wgpu::Texture,
+    col: u32,
+    depth_texture: &wgpu::Texture,
+    depth: f32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    mip: u32,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("clear region color"),
+        format: Some(color_texture.format()),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        aspect: wgpu::TextureAspect::All,
+        base_mip_level: mip,
+        mip_level_count: Some(1),
+        base_array_layer: 0,
+        array_layer_count: None,
+        swizzle: Default::default(),
+    });
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("clear region depth"),
+        format: Some(depth_texture.format()),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        aspect: wgpu::TextureAspect::DepthOnly,
+        base_mip_level: mip,
+        mip_level_count: Some(1),
+        base_array_layer: 0,
+        array_layer_count: None,
+        swizzle: Default::default(),
+    });
+
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("wgpu-mc clear region"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &color_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+
+    let mut params = [0u8; 8];
+    params[0..4].copy_from_slice(&col.min(u32::MAX - 1).to_ne_bytes());
+    params[4..8].copy_from_slice(&depth.to_ne_bytes());
+
+    pass.set_pipeline(CLEAR_REGION_PIPELINE.get().unwrap());
+    pass.set_scissor_rect(x, y, width, height);
+    pass.set_immediates(0, &params);
     pass.draw(0..3, 0..1);
 }
 

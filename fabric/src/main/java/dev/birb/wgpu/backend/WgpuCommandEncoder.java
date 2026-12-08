@@ -143,7 +143,23 @@ public class WgpuCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void clearColorAndDepthTextures(@NonNull GpuTexture colorTexture, @NonNull Vector4fc clearColor, @NonNull GpuTexture depthTexture, double clearDepth, int regionX, int regionY, int regionWidth, int regionHeight, int mipLevel) {
-        this.clearColorAndDepthTextures(colorTexture, clearColor, depthTexture, clearDepth);
+        WM.clear_color_and_depth_region(
+                this.nativeCommandEncoder,
+                ((WgpuTexture) colorTexture).texture,
+                ARGB.color(
+                        (int) (clearColor.x() * 255.0f),
+                        (int) (clearColor.y() * 255.0f),
+                        (int) (clearColor.z() * 255.0f),
+                        (int) (clearColor.w() * 255.0f)
+                ),
+                ((WgpuTexture) depthTexture).texture,
+                (float) clearDepth,
+                regionX,
+                regionY,
+                regionWidth,
+                regionHeight,
+                mipLevel
+        );
     }
 
     @Override
