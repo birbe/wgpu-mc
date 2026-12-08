@@ -44,6 +44,19 @@ struct DemoResources;
 impl ResourceProvider for DemoResources {
     fn get_bytes(&self, id: &ResourcePath) -> Option<Vec<u8>> {
         let (namespace, path) = id.0.split_once(':').unwrap_or(("minecraft", &id.0));
+        // Slang-generated mesh shaders live in the engine's gen directory on
+        // the demo's filesystem; the Fabric build copies them into resources.
+        if namespace == "wgpu_mc"
+            && path.starts_with("shaders/")
+            && (path.ends_with(".spv") || path.ends_with(".msl"))
+        {
+            let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../wgpu-mc/shaders/gen")
+                .join(&path["shaders/".len()..]);
+            if generated.is_file() {
+                return std::fs::read(generated).ok();
+            }
+        }
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("res")
             .join(if namespace == "wgpu_mc" {

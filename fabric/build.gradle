@@ -70,6 +70,23 @@ processResources {
     }
 }
 
+// Publish the Slang-compiled mesh shaders alongside the WGSL ones so the
+// engine can request them through the mod's ResourceProvider (and resource
+// packs can override them) instead of embedding them in the native library.
+def slangResources = file("$buildDir/generated/slang")
+sourceSets.main.resources.srcDir(slangResources)
+
+tasks.register("copySlangShaders", Copy) {
+    dependsOn(":wgpu-mc-rust:copyBindings")
+    from("../rust/wgpu-mc/shaders/gen") {
+        include "*.spv", "*.msl"
+    }
+    into("$slangResources/assets/wgpu_mc/shaders")
+}
+
+processResources.dependsOn("copySlangShaders")
+jar.dependsOn("copySlangShaders")
+
 tasks.withType(JavaCompile).configureEach {
     it.options.release = 25
 }
