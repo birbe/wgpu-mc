@@ -2162,15 +2162,37 @@ impl Mesher {
         // Keep the task-shader section table coherent with what was just
         // installed/removed.
         scene.sync_mesh_shader(wm);
-        while state.block.pending() < 8 {
+        // Feed the sections closest to the player first. Rebuilds arrive in
+        // arbitrary order (and a teleport can queue thousands), so the
+        // per-frame budget should fill in nearby terrain before distant
+        // chunks.
+        let mut candidates = Vec::new();
+        if self.budget.load(Ordering::Relaxed) > 0 && state.block.pending() < 8 {
+            let section = scene.camera_section_pos;
+            let camera = crate::graph::camera_world_position().unwrap_or([
+                section.x as f32 * 16.0,
+                0.0,
+                section.y as f32 * 16.0,
+            ]);
+            let [cx, cy, cz] = camera;
+            candidates.reserve(state.waiting.len());
+            for &pos in state.waiting.keys() {
+                let dx = (pos.x * 16 + 8) as f32 - cx;
+                let dy = (pos.y * 16 + 8) as f32 - cy;
+                let dz = (pos.z * 16 + 8) as f32 - cz;
+                let distance = (dx * dx + dy * dy + dz * dz) as i64;
+                candidates.push(((distance, pos.x, pos.y, pos.z), pos));
+            }
+            candidates.sort_unstable_by_key(|(key, _)| *key);
+        }
+        for (_, pos) in candidates {
             // Strict per-frame budget, shared by every submit call this frame.
-            if self.budget.load(Ordering::Relaxed) == 0 {
+            if self.budget.load(Ordering::Relaxed) == 0 || state.block.pending() >= 8 {
                 break;
             }
-            let Some(pos) = state.waiting.keys().next().copied() else {
-                break;
+            let Some((request, input)) = state.waiting.remove(&pos) else {
+                continue;
             };
-            let (request, input) = state.waiting.remove(&pos).unwrap();
             if Arc::ptr_eq(&input.manager, current) {
                 self.budget.fetch_sub(1, Ordering::Relaxed);
                 state.block.mesh_section(&wm.gpu, request, input);
