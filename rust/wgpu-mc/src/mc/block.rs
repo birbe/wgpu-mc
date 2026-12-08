@@ -154,10 +154,9 @@ fn resolve_model(
     model: schemas::Model,
     resource_provider: &dyn ResourceProvider,
 ) -> schemas::Model {
-    if model.parent.is_none() {
-        return model;
-    }
-
+    // Run ModelResolver even for parentless models: it resolves `#texture`
+    // references in element faces, which simple models such as redstone dust
+    // rely on. Returning early here left those faces unresolved.
     let mut parent_paths = Vec::new();
     recurse_model_parents(&model, resource_provider, &mut parent_paths);
 
