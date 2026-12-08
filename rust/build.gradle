@@ -27,7 +27,18 @@ tasks.register('copyToResources') {
     dependsOn 'copyBindings', 'copyNativeFabric', 'copyNativeNeoForge'
 }
 
+def isWindows = System.getProperty('os.name').toLowerCase().contains('windows')
+def cargoBin = new File(System.getProperty('user.home'), isWindows ? '.cargo/bin/cargo.exe' : '.cargo/bin/cargo')
+// IntelliJ's Gradle daemon may not inherit the shell PATH, so `cargo` is not
+// found even though it works in a terminal. Resolve it explicitly and put the
+// rustup bin directory on PATH for cargo's child processes (rustc/build.rs).
+def cargo = System.getenv('CARGO') ?: (cargoBin.isFile() ? cargoBin.absolutePath : 'cargo')
+def cargoHome = cargoBin.parentFile.absolutePath
+def pathSep = isWindows ? ';' : ':'
+def childPath = cargoHome + pathSep + (System.getenv('PATH') ?: '')
+
 tasks.register("build", Exec) {
     environment 'CARGO_BUILD_JOBS', '8'
-    commandLine "cargo", "build", "--release"
+    environment 'PATH', childPath
+    commandLine cargo, "build", "--release"
 }
