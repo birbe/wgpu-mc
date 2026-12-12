@@ -44,8 +44,8 @@ pipelines:
     frag_shader: terrain_translucent
     geometry: "@geo_terrain_translucent"
     depth: "@texture_depth"
-    depth_write: false
-    depth_read: false
+    depth_write: true
+    depth_read: true
     output: ["@framebuffer_texture"]
     blending: alpha_blending
     bind_groups:
